@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("playtime_chat_launcher", SOURCE / "run-strata.py")
@@ -231,6 +232,43 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         self.assertIn("GYRO_RELEASE", self.owner_input())
         self.assertTrue((self.root / "restored").exists())
 
+    def test_hold_listens_on_the_chosen_address_of_this_host(self):
+        # 127.0.0.2 is on Linux's loopback interface, and differs from the default.
+        process = self.start_hold("", "--listen", "127.0.0.2", "--full-verify")
+        held = self.hold_event(process)
+        self.assertEqual(held["event"], "held")
+        self.assertRegex(held["endpoint"], r"^http://127\.0\.0\.2:\d+/v1$")
+        port = held["endpoint"].split(":")[2].split("/")[0]
+        self.assertIn(f"127.0.0.2:{port}:127.0.0.1:8080", json.loads((self.root / "owner-args").read_text()))
+        self.assertIn("--full-verify", json.loads((self.root / "verify-args").read_text()))
+        process.stdin.write(b"release\n")
+        process.stdin.close()
+        self.assertEqual(self.hold_event(process)["ending"], "released")
+        self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_hold_refuses_a_listen_address_that_is_public_or_not_this_hosts(self):
+        for args in (("--listen", "0.0.0.0"), ("--listen", "8.8.8.8"), ("--listen", "localhost"),
+                     ("--listen", "::1"), ("--listen", "172.32.0.1"), ("--listen",),
+                     ("--listen", "127.0.0.1", "--listen", "127.0.0.1")):
+            with self.subTest(args=args):
+                result = self.run_fixture("", "--hold", *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+        llama = subprocess.run(self.command("local-llama-qwen3-1.7b", "--hold", "--listen", "127.0.0.1"),
+                               env=self.env, cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual((llama.returncode, llama.stdout), (1, ""))
+        self.assertIn("listens only on loopback", llama.stderr)
+        # Each refusal came before the status check, so nothing was acquired.
+        self.assertFalse((self.root / "status").exists())
+        self.assertFalse((self.root / "started").exists())
+        # A private address must also belong to one of this host's interfaces.
+        with mock.patch.object(launcher.socket.socket, "bind", side_effect=OSError(99, "unassigned")):
+            with self.assertRaisesRegex(RuntimeError, "not an address of this host"):
+                launcher.listen_address("10.1.2.3")
+        for address in ("10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.7.8", "127.0.0.1"):
+            with self.subTest(address=address), mock.patch.object(launcher.socket.socket, "bind"):
+                self.assertEqual(launcher.listen_address(address), address)
+
     def test_hold_closed_or_misused_by_its_caller_stops_the_server(self):
         for mode, caller_input, ending, owner, code in (
                 ("", b"", "closed", "confirmed", 0), ("", b"stop\n", "protocol_error", "confirmed", 1),
@@ -355,7 +393,12 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         self.assertEqual(json.loads(result.stdout),
                          {"schema_version": 1, "protocol": "hold_v1", "profile": "framework-gyro-m-fast",
                           "model_lock": "framework-strata-gyro-m-fast-v3.lock.json", "startup_timeout": 930,
-                          "verify_timeout": 600, "cleanup_timeout": 160})
+                          "verify_timeout": 600, "cleanup_timeout": 160, "listen": "loopback-or-private-ipv4"})
+        # A local llama-server listens only on loopback, so its holds don't offer --listen.
+        llama = subprocess.run(self.command("local-llama-qwen3-1.7b", "--describe-hold"), env=self.env,
+                               cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(llama.returncode, 0, llama.stderr)
+        self.assertNotIn("listen", json.loads(llama.stdout))
         for args in (("--describe-hold", "extra"), ("--hold", "--prompt", "hi")):
             with self.subTest(args=args):
                 result = self.run_fixture("", *args)

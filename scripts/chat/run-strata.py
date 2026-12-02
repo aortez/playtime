@@ -29,6 +29,7 @@ if __name__ == "__main__":
                 exec(compile(_source.read(), _path, "exec"), _module.__dict__)
 
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,11 @@ VERIFY_TIMEOUT = 600
 HOLD_PROTOCOL = "hold_v1"
 # A hold caller's only command. EOF or any other input ends the hold without it.
 HOLD_RELEASE = b"release\n"
+# What --hold --listen accepts besides loopback: RFC 1918 addresses, such as a
+# container network's gateway on this host.
+PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(network)
+                         for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+HOLD_LISTEN = "loopback-or-private-ipv4"
 
 
 def log(message):
@@ -72,8 +78,10 @@ class Hold:
     signal ends the hold without it, so the helper stops the server.
     """
 
-    def __init__(self, profile):
+    def __init__(self, profile, listen):
         self.profile = profile
+        # The address the forwarded endpoint listens on.
+        self.listen = listen
         self.source = sys.stdin.fileno()
         self.received = b""
         self.reported = False
@@ -523,15 +531,17 @@ def session(preset, profile, args, launch=None, signals=None, hold=None):
     interactive = not headless and launch is None and hold is None and not options & {"--prompt", "--prompt-file"}
     if interactive:
         client_environment["PLAYTIME_CHAT_RESTART_FILE"] = str(restart_file)
+    # Only a hold may listen on another address, which `hold` has checked.
+    listen = "127.0.0.1" if hold is None else hold.listen
     with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
+        reservation.bind((listen, 0))
         port = reservation.getsockname()[1]
     if "llama" in preset:
         # A local llama-server listens on the reserved port itself.
         command = helper(preset, profile, "--port", str(port))
     else:
         remote_port = preset.get("port", 8080)
-        command = ssh(preset) + ["-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{port}:127.0.0.1:{remote_port}"]
+        command = ssh(preset) + ["-o", "ExitOnForwardFailure=yes", "-L", f"{listen}:{port}:127.0.0.1:{remote_port}"]
         command += remote(preset, "python3", preset["helper"], profile)
     owner = child = verification = heartbeats = None
     events = queue.Queue(maxsize=256)
@@ -662,7 +672,7 @@ def session(preset, profile, args, launch=None, signals=None, hold=None):
         verified = (f"verified in {verification_seconds:.1f}s; {stats['reused_files']} cached, "
                     f"{stats['hashed_files']} hashed ({stats['hashed_bytes'] / 1e9:.2f} GB read)")
         if hold is not None:
-            endpoint = f"http://127.0.0.1:{port}/v1"
+            endpoint = f"http://{listen}:{port}/v1"
             log(f"{verified}; holding {profile} at {endpoint} for the caller")
             hold.held(endpoint=endpoint, model_lock=preset["model_lock"],
                       model_lock_sha256=hashlib.sha256(lock_bytes).hexdigest(), ready=ready,
@@ -802,17 +812,52 @@ def resume_arguments(args, destination):
 
 def describe_hold(preset, profile):
     """Advertise hold mode and the deadlines a caller should budget for."""
-    print(json.dumps({"schema_version": 1, "protocol": HOLD_PROTOCOL, "profile": profile,
-                      "model_lock": preset["model_lock"], "startup_timeout": preset["startup_timeout"],
-                      "verify_timeout": VERIFY_TIMEOUT, "cleanup_timeout": preset["cleanup_timeout"]}))
+    description = {"schema_version": 1, "protocol": HOLD_PROTOCOL, "profile": profile,
+                   "model_lock": preset["model_lock"], "startup_timeout": preset["startup_timeout"],
+                   "verify_timeout": VERIFY_TIMEOUT, "cleanup_timeout": preset["cleanup_timeout"]}
+    # A local llama-server listens only on loopback, so its holds take no --listen.
+    if "llama" not in preset:
+        description["listen"] = HOLD_LISTEN
+    print(json.dumps(description))
     return 0
+
+
+def listen_address(value):
+    """The address a hold's forward listens on: a loopback address, or a private
+    IPv4 address of one of this host's interfaces, such as a container network's
+    gateway. Any process that can reach it can use the model while it's held."""
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise RuntimeError(f"--listen needs an IPv4 address, not {value!r}") from None
+    if not address.is_loopback and not any(address in network for network in PRIVATE_NETWORKS):
+        raise RuntimeError(f"--listen accepts only a loopback or private address, not {address}")
+    # Linux binds only an address that one of its interfaces has.
+    with socket.socket() as probe:
+        try:
+            probe.bind((str(address), 0))
+        except OSError as error:
+            raise RuntimeError(f"--listen {address} is not an address of this host: {error}") from None
+    return str(address)
 
 
 def hold(preset, profile, args):
     """Lend the verified host to a calling process until it releases or closes the hold."""
-    if args not in ([], ["--full-verify"]):
-        raise RuntimeError("usage: run-strata.py PROFILE --hold [--full-verify]")
-    state = Hold(profile)
+    usage = "usage: run-strata.py PROFILE --hold [--full-verify] [--listen ADDRESS]"
+    full_verify, listen = False, None
+    while args:
+        if args[0] == "--full-verify" and not full_verify:
+            full_verify, args = True, args[1:]
+        elif args[0] == "--listen" and listen is None and len(args) > 1:
+            listen, args = args[1], args[2:]
+        else:
+            raise RuntimeError(usage)
+    if listen is not None and "llama" in preset:
+        raise RuntimeError(f"{profile} runs a local llama-server, which listens only on loopback; "
+                           "its holds take no --listen")
+    listen = "127.0.0.1" if listen is None else listen_address(listen)
+    args = ["--full-verify"] if full_verify else []
+    state = Hold(profile, listen)
     # Record signals from the start, so that every hold ends with one terminal event.
     signals = []
     previous = {sig: signal.signal(sig, lambda signum, _frame: signals.append(signum))

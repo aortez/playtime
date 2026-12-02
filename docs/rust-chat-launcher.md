@@ -480,16 +480,28 @@ instead of starting chat:
 
 ```sh
 run-strata.py framework-gyro-m-fast --describe-hold
-run-strata.py framework-gyro-m-fast --hold [--full-verify]
+run-strata.py framework-gyro-m-fast --hold [--full-verify] [--listen ADDRESS]
 ```
 
 `--describe-hold` reads only the local package. It prints the `hold_v1` protocol,
 the profile's model lock and the startup, verification and cleanup timeouts a
-caller should budget for.
+caller should budget for. For a profile whose holds accept `--listen`, it also
+prints `"listen": "loopback-or-private-ipv4"`.
+
+The forward listens on `127.0.0.1` unless `--listen ADDRESS` names another
+address of this host: a loopback address, or a private IPv4 address in
+10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16. The address must belong to one of
+the host's interfaces, so `0.0.0.0`, public addresses and host names are refused.
+This lets a client in a container on this host reach the model through its
+network's gateway, such as `172.17.0.1` on Docker's default bridge, which can't
+reach the host's loopback. Any process that can reach the address can use the
+model while it's held, so choose a container network's gateway, never an address
+on a LAN. A profile with a local llama-server refuses `--listen`, because the
+server itself listens only on loopback. A refused address is a usage error.
 
 `--hold` first reads the helper's read-only status and refuses a busy or
 unreachable host before owning it. It then acquires the host through the same
-helper, readiness check, verifier and loopback forward as chat, and keeps the
+helper, readiness check, verifier and forward as chat, and keeps the
 heartbeat while it holds the host. Its stdout carries only JSON events, one per
 line, each with `schema_version: 1`, `protocol: "hold_v1"`, `event` and `profile`.
 Helper messages and the wrapper's own status lines go to stderr, and the
