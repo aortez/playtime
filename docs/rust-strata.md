@@ -8,7 +8,9 @@ remain outside the adapter. The live developer example connects it to
 `playtime-harness::Session` and the existing isolated Docker workshop.
 
 Supported profiles are a single-slot Strata server or a one/two-slot Basalt server reached through
-loopback HTTP, normally an independently owned SSH forward. Requests use the
+loopback HTTP, normally an independently owned SSH forward. Only an
+[in-place worker](rust-inplace-tools.md#endpoint) may instead name one private
+IPv4 address, such as a container network's gateway. Requests use the
 stateless `/v1/responses` dialect with complete history, `store:false`, streaming
 and a strictly positive output limit. No Responses state is stored remotely;
 `previous_response_id`, hosted tools, images and background responses are not

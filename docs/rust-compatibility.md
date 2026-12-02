@@ -49,6 +49,25 @@ fall below one `tokens_per_call` allowance, and report `token_limit` rather than
 `generated_tokens` budget. Continuous/memento experiment policies and behavioral
 goldens are unchanged.
 
+## Opt-in in-place project tools (2026-12-01)
+
+`playtime-task --tool-backend in-place --environment-identity ID` adds
+`project-inplace-v1`: the Docker bridge's tools and result keys, run without a
+sandbox where the task runs, through the existing driver, evidence records,
+project lease and `active` fence. Its frozen configuration uses the new
+`in_place_v1` tool profile and binds the checkout's path and identity, the
+account and the caller's environment identity; a changed binding needs a fresh
+session. New sessions save `inplace-execution.json`. Docker stays the default,
+and Docker and native instructions, configurations, records, events and fences
+keep their bytes and meanings. No archive or session golden is regenerated.
+
+Capability descriptions add `"in-place": "project-inplace-v1"` to the worker's
+and the contract invocation's `tool_backends`; read-only roles keep native only.
+The selected `tools` value names in-place tools when they are selected. Strata
+endpoints stay loopback-only unless an in-place worker names one private IPv4
+address with `--allow-private-endpoint`, and the existing loopback refusal keeps
+its message. See [in-place tools](rust-inplace-tools.md).
+
 ## Chat console limits (2026-11-25)
 
 New `playtime-chat` sessions allow 16,384 output tokens and 600 seconds per model

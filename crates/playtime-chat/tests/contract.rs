@@ -652,7 +652,7 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
             "report":"structured-result-v1","output_contract":"json-schema-subset-v1",
             "evidence":"evidence-ref-v1","continuation":"completed-session-only","repair_turns":1,
             "caller_deadline":"unix-ms-v1","transport":"strata-responses-v1",
-            "tool_backends":{"docker":"project-docker-v1","native":"project-native-v1"}})
+            "tool_backends":{"docker":"project-docker-v1","in-place":"project-inplace-v1","native":"project-native-v1"}})
     );
     let helper = worker["native_helper_sha256"].clone();
     let readonly = worker
@@ -664,7 +664,7 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
         worker,
         json!({"protocol":"playtime-worker","version":1,"roles":["worker"],
             "tools":"project-native-v1",
-            "tool_backends":{"docker":"project-docker-v1","native":"project-native-v1"},
+            "tool_backends":{"docker":"project-docker-v1","in-place":"project-inplace-v1","native":"project-native-v1"},
             "native_policy_schema":1,"native_helper_sha256":helper,
             "report":"worker-report-v1","continuation":"completed-session-only"})
     );

@@ -1,7 +1,7 @@
 //! Editing-worker invocations whose result shape the caller supplies. The
 //! version-one worker keeps its compiled report; nothing here changes it.
 use crate::{
-    Result, native_project,
+    Result, inplace, native_project,
     readonly::{Contract, digest},
     worker::{self, CommittedEvidence},
 };
@@ -26,7 +26,8 @@ pub fn capability() -> Value {
         "evidence":EVIDENCE,"continuation":"completed-session-only",
         "repair_turns":MAX_REPAIR_TURNS,"caller_deadline":"unix-ms-v1",
         "transport":"strata-responses-v1",
-        "tool_backends":{"docker":"project-docker-v1","native":native_project::CAPABILITY}})
+        "tool_backends":{"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
+            "native":native_project::CAPABILITY}})
 }
 
 pub fn session_id(value: &str) -> Result<()> {
@@ -150,19 +151,46 @@ pub fn binding(
 /// Replace the version-one report instructions on a worker configuration. The
 /// exact contract and evidence property enter the fingerprint through this text.
 pub fn configure(
-    mut config: ConversationConfig,
+    config: ConversationConfig,
     native: Option<&native_project::Policy>,
     spec: &Spec,
 ) -> Result<ConversationConfig> {
-    let (location, conduct) = match native {
+    let location = match native {
         Some(policy) if policy.mode != "edit" => {
             return Err("worker contract invocations require an edit policy; inspection uses the read-only protocol".into());
         }
-        Some(policy) => (
-            format!(
-                "Project paths use the actual host checkout {}.",
-                policy.workspace.display()
-            ),
+        Some(policy) => Some(format!(
+            "Project paths use the actual host checkout {}.",
+            policy.workspace.display()
+        )),
+        None => None,
+    };
+    compose(config, location, spec)
+}
+
+/// The same instructions for in-place tools, at the checkout's actual path.
+pub fn configure_in_place(
+    config: ConversationConfig,
+    checkout: &std::path::Path,
+    spec: &Spec,
+) -> Result<ConversationConfig> {
+    let location = format!(
+        "Project paths use the actual checkout {}.",
+        checkout.display()
+    );
+    compose(config, Some(location), spec)
+}
+
+/// Docker tools see the project at /work; other backends use its actual path
+/// and may download dependencies.
+fn compose(
+    mut config: ConversationConfig,
+    location: Option<String>,
+    spec: &Spec,
+) -> Result<ConversationConfig> {
+    let (location, conduct) = match location {
+        Some(location) => (
+            location,
             "Do not commit or publish. Network access is permitted only for task dependency downloads; do not access unrelated services or attempt to read host credentials.",
         ),
         None => (

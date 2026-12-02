@@ -521,7 +521,7 @@ pub fn with_long_work(
     }
     if let Some(ctx) = long_work {
         config.instructions.push_str(
-            " Pinned mission, standing rules, and ledger stay verbatim in context across compactions. Use update_ledger to add or update tracked items; closing an item as done requires verified evidence from this session (ref:<evidence_log_path>, file:<path>, cmd:<exit_0_command>, or commit:<sha>), and closed items cannot be reopened.",
+            " Pinned mission, standing rules, and ledger stay verbatim in context across compactions. Use update_ledger to add or update tracked items; closing an item as done requires verified evidence from this session (ref:<evidence_log_path>, read:<read_path>, file:<written_path>, cmd:<exit_0_command>, or commit:<sha>), and closed items cannot be reopened.",
         );
         config.compaction.long_work = Some(ctx);
     }
@@ -577,6 +577,7 @@ pub fn save_long_work_artifacts(
         "in_force": state.map(playtime_protocol::long_work::LongWorkState::in_force),
         "observed_counts": state.map(|s| json!({
             "evidence_refs": s.observed.evidence_refs.len(),
+            "files_read": s.observed.files_read.len(),
             "files_written": s.observed.files_written.len(),
             "passed_commands": s.observed.passed_commands.len(),
             "commits": s.observed.commits.len(),
@@ -591,8 +592,88 @@ pub fn save_long_work_artifacts(
     Ok(())
 }
 
+/// The in-place capability, checkout and caller's environment identity are part
+/// of the frozen conversation identity. Playtime enforces none of the workshop
+/// limits here; fixed nominal values keep the binding independent of the host.
+pub fn inplace_config(
+    lock: &playtime_strata::ModelLock,
+    workspace: &crate::inplace::Workspace,
+    wall_seconds: u64,
+) -> Result<playtime_engine::chat::ConversationConfig> {
+    use crate::inplace::{COMMAND_SECONDS, OUTPUT_BYTES};
+    use playtime_core::{CommonLimits, CommonParameters, RunMode, Sha256Digest, WorkshopLimits};
+    use playtime_engine::{
+        ToolPolicy,
+        compaction::CompactionSettings,
+        execution::{ExecutionConfig, ToolProfile},
+    };
+    let binding = serde_json::to_vec(&workspace.binding())?;
+    let workspace_id = Sha256Digest::new(
+        Sha256::digest(&binding)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )?;
+    let instructions = INSTRUCTIONS
+        .replace(
+            "Project paths are inside /work.",
+            &format!(
+                "Project paths use the actual checkout {}.",
+                workspace.root().display()
+            ),
+        )
+        .replace(
+            "Do not commit, publish, access external services or attempt to read host credentials.",
+            "Do not commit or publish. Network access is permitted only for task dependency downloads; do not access unrelated services or attempt to read host credentials.",
+        )
+        .replace("outside the container", "outside the project");
+    let mut execution = ExecutionConfig::workshop(
+        CommonParameters {
+            sampling_seed: 1042,
+            limits: CommonLimits {
+                wall_seconds: wall_seconds.try_into()?,
+                generated_tokens: 32768.try_into()?,
+                tokens_per_call: 8192.try_into()?,
+                context_tokens: lock.identity.context_tokens.try_into()?,
+                model_seconds: 300.try_into()?,
+                command_seconds: COMMAND_SECONDS.try_into()?,
+                output_bytes: u64::from(OUTPUT_BYTES).try_into()?,
+                log_bytes: (16 * 1024 * 1024).try_into()?,
+            },
+            workshop: WorkshopLimits {
+                cpu_cores: 1.0,
+                memory_bytes: (4 * 1024 * 1024 * 1024).try_into()?,
+                workspace_bytes: (1024 * 1024).try_into()?,
+                tmp_bytes: (256 * 1024 * 1024).try_into()?,
+                pids: 256.try_into()?,
+            },
+        },
+        ToolPolicy::ConfirmedExternal {
+            return_overhead_ms: 1000,
+        },
+    );
+    execution.tool_profile = ToolProfile::InPlaceV1;
+    let config = playtime_engine::chat::ConversationConfig {
+        schema_version: 1,
+        model: lock.fingerprint()?,
+        workspace: workspace_id,
+        instructions,
+        inventory: workspace.inventory(),
+        mode: RunMode::LiveSmoke,
+        execution,
+        compaction: CompactionSettings {
+            allow_finish_run: false,
+            summary_tokens: 4096.try_into()?,
+            ..Default::default()
+        },
+    };
+    config.validate()?;
+    Ok(config)
+}
+
 pub enum ProjectEffects {
     Docker(Box<crate::native::NativeEffects>),
+    InPlace(Box<crate::inplace::ProjectEffects<crate::native::ModelEffects>>),
     Native(Box<crate::native_project::ProjectEffects<crate::native::ModelEffects>>),
 }
 #[async_trait]
@@ -606,12 +687,14 @@ impl Effects for ProjectEffects {
     ) -> Outcome {
         match self {
             Self::Docker(effects) => effects.execute(effect, deadline, cancel, chunks).await,
+            Self::InPlace(effects) => effects.execute(effect, deadline, cancel, chunks).await,
             Self::Native(effects) => effects.execute(effect, deadline, cancel, chunks).await,
         }
     }
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
         match self {
             Self::Docker(effects) => effects.cleanup(deadline).await,
+            Self::InPlace(effects) => effects.cleanup(deadline).await,
             Self::Native(effects) => effects.cleanup(deadline).await,
         }
     }

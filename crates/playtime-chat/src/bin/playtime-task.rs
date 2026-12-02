@@ -2,7 +2,7 @@
 //! stays in run-strata.py.
 use clap::{Parser, ValueEnum};
 use playtime_chat::{
-    Result, contract,
+    Result, contract, inplace,
     native::{Journal, Model, NativeEffects},
     native_project,
     readonly::{self, Role},
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
+    net::Ipv4Addr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum ToolBackend {
     Docker,
+    InPlace,
     Native,
 }
 
@@ -54,6 +56,10 @@ struct Args {
     tool_backend: ToolBackend,
     #[arg(long)]
     native_policy: Option<PathBuf>,
+    /// Where in-place tools run, such as a container image: an opaque identity
+    /// that binds the session.
+    #[arg(long)]
+    environment_identity: Option<String>,
     #[arg(long)]
     describe_protocol: bool,
     #[arg(long)]
@@ -62,6 +68,10 @@ struct Args {
     protocol_version: u32,
     #[arg(long)]
     endpoint: Option<String>,
+    /// The one private IPv4 address, besides loopback, that an in-place
+    /// worker's endpoint may use, such as a container network's gateway.
+    #[arg(long)]
+    allow_private_endpoint: Option<Ipv4Addr>,
     #[arg(long)]
     model_lock: Option<PathBuf>,
     #[arg(long)]
@@ -171,14 +181,16 @@ async fn record_invocation(
 async fn connect(
     _recorded: &Recorded,
     endpoint: Option<&str>,
+    private: Option<Ipv4Addr>,
     lock: ModelLock,
     cancel: &CancellationToken,
 ) -> Result<Client> {
-    let mut client = Client::new(
-        Endpoint::parse(endpoint.ok_or("missing endpoint")?)?,
-        lock,
-        Default::default(),
-    )?;
+    let endpoint = endpoint.ok_or("missing endpoint")?;
+    let endpoint = match private {
+        Some(address) => Endpoint::parse_private(endpoint, address)?,
+        None => Endpoint::parse(endpoint)?,
+    };
+    let mut client = Client::new(endpoint, lock, Default::default())?;
     client
         .verify(Instant::now() + Duration::from_secs(20), cancel)
         .await?;
@@ -306,16 +318,18 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         } else {
             json!({"protocol":"playtime-worker","version":worker::PROTOCOL,"roles":["worker"],"report":"worker-report-v1","continuation":"completed-session-only", "readonly_invocation":readonly::capability(), "contract_invocation":contract::capability()})
         };
-        description["tools"] = if read_only || args.tool_backend == ToolBackend::Native {
-            native_project::CAPABILITY
-        } else {
-            "project-docker-v1"
+        description["tools"] = match args.tool_backend {
+            _ if read_only => native_project::CAPABILITY,
+            ToolBackend::Docker => "project-docker-v1",
+            ToolBackend::InPlace => inplace::CAPABILITY,
+            ToolBackend::Native => native_project::CAPABILITY,
         }
         .into();
         description["tool_backends"] = if read_only {
             json!({"native":native_project::CAPABILITY})
         } else {
-            json!({"docker":"project-docker-v1","native":native_project::CAPABILITY})
+            json!({"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
+                "native":native_project::CAPABILITY})
         };
         description["native_policy_schema"] = 1.into();
         description["native_helper_sha256"] = native_project::helper_sha256().into();
@@ -406,6 +420,20 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             && (args.native_policy.is_some() || args.image_lock.is_none()))
     {
         return Err("select Docker with --image-lock or native with --native-policy; no mixed backend configuration".into());
+    }
+    let in_place = args.tool_backend == ToolBackend::InPlace;
+    if in_place != args.environment_identity.is_some()
+        || (in_place && (args.image_lock.is_some() || args.native_policy.is_some()))
+    {
+        return Err("select in-place tools with --environment-identity and neither --image-lock nor --native-policy; no mixed backend configuration".into());
+    }
+    if let Some(address) = args.allow_private_endpoint
+        && (!in_place || !address.is_private())
+    {
+        return Err(
+            "--allow-private-endpoint takes one private IPv4 address, for in-place tools only"
+                .into(),
+        );
     }
     let image_path = args.image_lock;
     let state = args.state_dir.unwrap_or(
@@ -524,6 +552,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         seed: 1042,
     };
     let mut native_workspace = None;
+    let mut inplace_workspace = None;
     let mut docker_environment = None;
     let config = if args.tool_backend == ToolBackend::Native {
         let policy = args.native_policy.ok_or("missing native policy")?;
@@ -543,6 +572,24 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             }
         };
         native_workspace = Some(native);
+        config
+    } else if in_place {
+        let identity = args
+            .environment_identity
+            .clone()
+            .ok_or("missing environment identity")?;
+        let root = workspace.clone();
+        let private = state.clone();
+        let tools = tokio::task::spawn_blocking(move || {
+            inplace::Workspace::open(&root, &private, &protected, &identity)
+        })
+        .await??;
+        let config = worker::inplace_config(&lock, &tools, args.wall_seconds)?;
+        let config = match &spec {
+            Some(spec) => contract::configure_in_place(config, tools.root(), spec)?,
+            None => config,
+        };
+        inplace_workspace = Some(tools);
         config
     } else {
         let image_path = image_path.ok_or("missing image lock")?;
@@ -609,6 +656,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     let execution = native_workspace
         .as_ref()
         .map(native_project::Workspace::binding)
+        .or(inplace_workspace.as_ref().map(inplace::Workspace::binding))
         .unwrap_or(json!({"capability":"project-docker-v1"}));
     let invocation = match (&contract, &spec) {
         (Some(contract), _) => Some(readonly::binding(
@@ -694,7 +742,14 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         }
         None => None,
     };
-    let client = connect(&recorded, args.endpoint.as_deref(), lock, &cancel).await?;
+    let client = connect(
+        &recorded,
+        args.endpoint.as_deref(),
+        args.allow_private_endpoint,
+        lock,
+        &cancel,
+    )
+    .await?;
     let saved_path = session_path.clone();
     let session = tokio::task::spawn_blocking(move || {
         if resume {
@@ -708,8 +763,13 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         if let Some((_, _, _, image_bytes)) = &docker {
             playtime_chat::environment::save(&session_path, image_bytes)?;
         } else {
+            let name = if inplace_workspace.is_some() {
+                "inplace-execution.json"
+            } else {
+                "native-execution.json"
+            };
             PrivateDirectory::open(&session_path, false)?
-                .write_new("native-execution.json", &serde_json::to_vec(&execution)?)?;
+                .write_new(name, &serde_json::to_vec(&execution)?)?;
         }
     }
     let model = Arc::new(Mutex::new(Model {
@@ -719,6 +779,11 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     let mut docker_tools = None;
     let backend = if let Some(workspace) = native_workspace {
         worker::ProjectEffects::Native(Box::new(native_project::ProjectEffects {
+            inner: playtime_chat::native::ModelEffects(model.clone()),
+            workspace,
+        }))
+    } else if let Some(workspace) = inplace_workspace {
+        worker::ProjectEffects::InPlace(Box::new(inplace::ProjectEffects {
             inner: playtime_chat::native::ModelEffects(model.clone()),
             workspace,
         }))

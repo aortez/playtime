@@ -2,13 +2,18 @@
 # Install a self-contained chat launcher outside project tool roots. With
 # --hold-only, install only what a daemon's Strata holds use: the wrapper,
 # verifier, presets and reviewed locks, without building the chat binaries.
+# With --static-task, playtime-task is a static musl build, which also runs
+# inside a project's container.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 hold_only=0
+static_task=0
 if [[ $# == 1 && $1 == --hold-only ]]; then
   hold_only=1
+elif [[ $# == 1 && $1 == --static-task ]]; then
+  static_task=1
 elif [[ $# != 0 ]]; then
-  echo 'usage: scripts/install-chat-launcher.sh [--hold-only]' >&2
+  echo 'usage: scripts/install-chat-launcher.sh [--hold-only | --static-task]' >&2
   exit 2
 fi
 destination="${PLAYTIME_CHAT_INSTALL_DIR:-$HOME/.local/lib/playtime-chat}"
@@ -19,10 +24,40 @@ esac
 if (( ! hold_only )); then
   cargo build --release --locked -p playtime-chat
 fi
+task=target/release/playtime-task
+if (( static_task )); then
+  # The musl target links statically by default. Check the result anyway.
+  cargo build --release --locked --target x86_64-unknown-linux-musl -p playtime-chat --bin playtime-task
+  task=target/x86_64-unknown-linux-musl/release/playtime-task
+  python3 -I - "$task" <<'EOF'
+import struct
+import sys
+
+# A static ELF64 file has no program interpreter and needs no shared library.
+data = open(sys.argv[1], "rb").read()
+if data[:6] != b"\x7fELF\x02\x01":
+    sys.exit("playtime-task is not a little-endian ELF64 file")
+(table,) = struct.unpack_from("<Q", data, 0x20)
+size, count = struct.unpack_from("<HH", data, 0x36)
+for header in range(table, table + size * count, size):
+    (kind,) = struct.unpack_from("<I", data, header)
+    if kind == 3:  # PT_INTERP
+        sys.exit("playtime-task is not static: it names a program interpreter")
+    if kind == 2:  # PT_DYNAMIC
+        (start,) = struct.unpack_from("<Q", data, header + 8)
+        (length,) = struct.unpack_from("<Q", data, header + 32)
+        for entry in range(start, start + length, 16):
+            (tag,) = struct.unpack_from("<q", data, entry)
+            if tag == 0:  # DT_NULL
+                break
+            if tag == 1:  # DT_NEEDED
+                sys.exit("playtime-task is not static: it needs a shared library")
+EOF
+fi
 install -d -m 700 "$destination"
 if (( ! hold_only )); then
   install -m 755 target/release/playtime-chat "$destination/playtime-chat"
-  install -m 755 target/release/playtime-task "$destination/playtime-task"
+  install -m 755 "$task" "$destination/playtime-task"
 fi
 install -m 755 scripts/chat/run-strata.py scripts/chat/verify-strata-host.py scripts/chat/project_environment.py \
     scripts/chat/llama-session.py "$destination/"

@@ -316,12 +316,14 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
         ToolProfile::Workshop,
         ToolProfile::HostV1,
         ToolProfile::NativeV1,
+        ToolProfile::InPlaceV1,
     ] {
         cfg.execution.tool_profile = profile;
         let suffix = match profile {
             ToolProfile::Workshop => "",
             ToolProfile::HostV1 => ",\"tool_profile\":\"host_v1\"",
             ToolProfile::NativeV1 => ",\"tool_profile\":\"native_v1\"",
+            ToolProfile::InPlaceV1 => ",\"tool_profile\":\"in_place_v1\"",
         };
         let expected = format!(
             "{{\"schema_version\":1,\"model\":{},\"workspace\":{},\"instructions\":{},\"inventory\":{},\"mode\":\"simulation\",\"tool_policy\":{},\"parameters\":{},\"compaction\":{{\"schema_version\":1,\"trigger_percent\":75,\"recent_exchanges\":2,\"summary_tokens\":256,\"instructions\":{},\"allow_finish_run\":false{suffix}}}}}",
@@ -361,6 +363,25 @@ fn native_tools_describe_the_sandbox_with_the_workshop_vocabulary() {
     let text = serde_json::to_string(&native).unwrap();
     assert!(!text.contains("/work") && !text.contains("workshop"));
     assert!(text.contains("background processes stop when it returns"));
+}
+
+#[test]
+fn in_place_tools_promise_no_sandbox_with_the_workshop_vocabulary() {
+    use playtime_engine::execution::ToolProfile;
+    let workshop = ToolProfile::Workshop.tools(false);
+    let in_place = ToolProfile::InPlaceV1.tools(false);
+    for (workshop, in_place) in workshop.iter().zip(&in_place) {
+        assert_eq!(workshop["function"]["name"], in_place["function"]["name"]);
+        assert_eq!(
+            workshop["function"]["parameters"],
+            in_place["function"]["parameters"]
+        );
+    }
+    assert_eq!(workshop.len(), in_place.len());
+    let text = serde_json::to_string(&in_place).unwrap();
+    assert!(!text.contains("/work") && !text.contains("workshop"));
+    assert!(text.contains("no sandbox") && !text.contains("namespace"));
+    assert!(text.contains("keep running until this turn ends"));
 }
 
 #[test]

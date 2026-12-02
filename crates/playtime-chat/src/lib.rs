@@ -3,6 +3,7 @@
 pub mod contract;
 pub mod environment;
 pub mod host;
+pub mod inplace;
 pub mod native;
 pub mod output;
 pub mod prompt;
