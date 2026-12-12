@@ -485,6 +485,9 @@ pub async fn execute(
             Failure::new(2, "invalid_command", "unknown command; see --help")
         });
     }
+    if let Command::PairRecords(pair_args) = &args.command {
+        return export_pair_records(pair_args, output).await;
+    }
     let options = config::Options {
         connection_file: args.connection_file.clone(),
         endpoint: args.endpoint.clone(),
@@ -660,7 +663,53 @@ pub async fn execute(
                 .await?;
             output.emit("result", json!({"run_id":run_id,"artifact":artifact,"output":path,"verified_bytes":bytes})).await?;
         }
-        Command::Launches(Launches::List(_)) | Command::Reserved(_) => unreachable!(),
+        Command::Launches(Launches::List(_)) | Command::PairRecords(_) | Command::Reserved(_) => {
+            unreachable!()
+        }
     }
+    Ok(0)
+}
+
+async fn export_pair_records(args: &PairRecords, output: Output) -> Result<i32, Failure> {
+    let source = args.source.clone();
+    let out_dir = args.out_dir.clone();
+    let stem = args.stem.clone();
+    let summary = blocking(move || {
+        let (source_kind, bundle) = if source.join("archive.json").is_file() {
+            let bundle = playtime_storage::pair_records::extract_archive(&source)
+                .map_err(|error| Failure::new(6, "pair_records", error.to_string()))?;
+            ("archive", bundle)
+        } else if source.join("config.json").is_file() {
+            let bundle = playtime_harness::pair_records::extract_session(&source)
+                .map_err(|error| Failure::new(6, "pair_records", error.to_string()))?;
+            ("session", bundle)
+        } else {
+            return Err(Failure::new(
+                5,
+                "not_found",
+                format!(
+                    "{} is neither a Playtime archive (archive.json) nor a saved session (config.json)",
+                    source.display()
+                ),
+            ));
+        };
+        let written =
+            playtime_storage::pair_records::write_bundle(&bundle, &out_dir, stem.as_deref())
+                .map_err(|error| Failure::new(7, "io", error.to_string()))?;
+        Ok(json!({
+            "schema": playtime_protocol::pair_record::SCHEMA,
+            "source": bundle.stats.log,
+            "source_kind": source_kind,
+            "stem": written.stem,
+            "pairs_count": written.pairs_count,
+            "messages_count": written.messages_count,
+            "counts": bundle.stats.counts,
+            "pairs_path": written.pairs_path,
+            "messages_path": written.messages_path,
+            "stats_path": written.stats_path,
+        }))
+    })
+    .await?;
+    output.emit("result", summary).await?;
     Ok(0)
 }

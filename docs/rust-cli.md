@@ -32,7 +32,8 @@ fixture invocation starts fresh state. Do not reuse old launch receipts as if a
 fresh fixture instance preserved an earlier ledger.
 
 For normal development the executable is `target/debug/playtime`. Help/version,
-reserved-command explanations, and local receipt listing work offline.
+reserved-command explanations, local receipt listing, and offline pair-record
+export work offline.
 
 | Command | Result |
 | --- | --- |
@@ -50,6 +51,7 @@ reserved-command explanations, and local receipt listing work offline.
 | `checkpoints list ID`; `checkpoints show ID SESSION` | Published checkpoint metadata and content references |
 | `artifacts list ID`; `artifacts show ID ARTIFACT` | Published/frozen-content catalog and metadata |
 | `artifacts download ID ARTIFACT --output FILE [--force]` | Bounded, verified, atomic content download |
+| `pair-records PATH --out-dir DIR [--stem NAME]` | Offline `pair-record-v1` export from a local Playtime run archive or saved chat/task session |
 
 All list commands support `--cursor` and `--limit` (1–1,000, default 200).
 Local receipt listing uses a key cursor; HTTP cursors remain opaque. Only events

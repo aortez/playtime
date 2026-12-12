@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod interruption;
 pub use interruption::{InterruptionReport, ToolObservation};
+pub mod pair_records;
 mod recovery;
 pub use recovery::RecoveredCompaction;
 

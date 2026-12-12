@@ -3380,8 +3380,10 @@ dependencies = [
  "clap",
  "playtime-client",
  "playtime-core",
+ "playtime-harness",
  "playtime-local",
  "playtime-protocol",
+ "playtime-storage",
  "playtime-test-support",
  "serde",
  "serde_json",
@@ -3451,8 +3453,10 @@ dependencies = [
  "playtime-core",
  "playtime-engine",
  "playtime-local",
+ "playtime-protocol",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

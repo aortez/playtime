@@ -90,6 +90,8 @@ pub enum Command {
     Checkpoints(Checkpoints),
     #[command(subcommand)]
     Artifacts(Artifacts),
+    /// Extract pair-record-v1 files from a local Playtime archive or saved chat/task session.
+    PairRecords(PairRecords),
     #[command(external_subcommand)]
     Reserved(Vec<OsString>),
 }
@@ -235,6 +237,17 @@ pub enum Checkpoints {
         #[arg(value_parser = session_id)]
         session_id: SessionId,
     },
+}
+#[derive(Debug, Args)]
+pub struct PairRecords {
+    /// Path to a Playtime run archive directory or saved chat/task session directory.
+    pub source: PathBuf,
+    /// Directory to write <stem>.pairs.jsonl, <stem>.messages.jsonl and <stem>.stats.json.
+    #[arg(long)]
+    pub out_dir: PathBuf,
+    /// Optional output filename stem override.
+    #[arg(long)]
+    pub stem: Option<String>,
 }
 #[derive(Debug, Subcommand)]
 pub enum Artifacts {

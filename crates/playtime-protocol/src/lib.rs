@@ -10,6 +10,7 @@ pub mod conversation;
 pub mod events;
 pub mod execution;
 pub mod observations;
+pub mod pair_record;
 mod read;
 pub mod recovery;
 pub mod storage;

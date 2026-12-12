@@ -1,5 +1,23 @@
 # Rust compatibility and goldens
 
+## Pair-record-v1 export for compactions and memento handoffs (2026-12-11)
+
+`playtime-protocol::pair_record`, `playtime-storage::pair_records`,
+`playtime-harness::pair_records`, and the offline `playtime pair-records`
+subcommand derive `pair-record-v1` bundles (`<stem>.pairs.jsonl`,
+`<stem>.messages.jsonl`, `<stem>.stats.json`) from Playtime's verified records:
+
+- Continuous-compaction archives (`execution_v2`) emit one `kind: "compaction"`
+  record per `compaction_applied` event, resolving externalized observation
+  artifacts via `ArchiveReader::read_content`.
+- Memento archives emit one `kind: "restart"` record per published checkpoint,
+  reading verified `CheckpointIndex.changes` and incoming/outgoing mementos.
+- Saved `playtime-harness` chat/task sessions emit one `kind: "compaction"`
+  record per `compaction_applied` event without taking an exclusive write lock.
+
+Existing archive schemas, saved-session schemas, HTTP contracts, receipts, and
+behavioral goldens are unchanged.
+
 ## Repair-turn tool evidence and turn token budgets (2026-12-11)
 
 Repair turns in `playtime-task` reuse the same invocation's `EvidenceEffects`

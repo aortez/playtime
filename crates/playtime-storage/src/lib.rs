@@ -10,6 +10,7 @@ mod error;
 mod files;
 pub mod fixture;
 mod log;
+pub mod pair_records;
 mod reader;
 mod writer;
 
