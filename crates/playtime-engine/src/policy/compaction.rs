@@ -764,32 +764,71 @@ impl History for CompactionHistory<'_> {
 fn summarize_retained_actions(retained: &[Exchange]) -> Vec<String> {
     const MAX_ACTIONS: usize = 16;
     const MAX_CMD_CHARS: usize = 120;
+    const MAX_ERR_CHARS: usize = 120;
     let mut actions = Vec::new();
     for exchange in retained {
-        for msg in &exchange.messages {
+        for (msg_idx, msg) in exchange.messages.iter().enumerate() {
             let Some(calls) = msg["tool_calls"].as_array() else {
                 continue;
             };
-            for call in calls {
+            let tool_results = &exchange.messages[msg_idx + 1..];
+            for (call_idx, call) in calls.iter().enumerate() {
                 if actions.len() >= MAX_ACTIONS {
                     return actions;
                 }
                 let name = call["function"]["name"].as_str().unwrap_or("unknown");
                 let args = &call["function"]["arguments"];
+                let parsed_result: Option<Value> = tool_results
+                    .get(call_idx)
+                    .filter(|m| m["role"] == "tool")
+                    .and_then(|m| m["content"].as_str())
+                    .and_then(|s| serde_json::from_str(s).ok());
                 let summary = match name {
-                    "write_file" => format!(
-                        "write_file {}",
-                        args["path"].as_str().unwrap_or("(unknown path)")
-                    ),
-                    "read_file" => format!(
-                        "read_file {}",
-                        args["path"].as_str().unwrap_or("(unknown path)")
-                    ),
-                    "update_ledger" => format!(
-                        "update_ledger {} -> {}",
-                        args["id"].as_str().unwrap_or("?"),
-                        args["status"].as_str().unwrap_or("?")
-                    ),
+                    "write_file" => {
+                        let path = args["path"].as_str().unwrap_or("(unknown path)");
+                        if parsed_result
+                            .as_ref()
+                            .is_some_and(|r| r.get("error").is_some())
+                        {
+                            format!("write_file {path} (ERROR)")
+                        } else {
+                            format!("write_file {path} (ok)")
+                        }
+                    }
+                    "read_file" => {
+                        let path = args["path"].as_str().unwrap_or("(unknown path)");
+                        if parsed_result
+                            .as_ref()
+                            .is_some_and(|r| r.get("error").is_some())
+                        {
+                            format!("read_file {path} (ERROR)")
+                        } else {
+                            format!("read_file {path} (ok)")
+                        }
+                    }
+                    "update_ledger" => {
+                        let id = args["id"].as_str().unwrap_or("?");
+                        let status = args["status"].as_str().unwrap_or("?");
+                        match parsed_result.as_ref() {
+                            Some(res) if res["ok"] == true => {
+                                format!("update_ledger {id} -> {status} (accepted)")
+                            }
+                            Some(res) => {
+                                let err = res["error"].as_str().unwrap_or("rejected");
+                                let clipped: String = err.chars().take(MAX_ERR_CHARS).collect();
+                                if err.chars().count() > MAX_ERR_CHARS {
+                                    format!(
+                                        "update_ledger {id} -> {status} (REJECTED — NOT applied: {clipped}…)"
+                                    )
+                                } else {
+                                    format!(
+                                        "update_ledger {id} -> {status} (REJECTED — NOT applied: {clipped})"
+                                    )
+                                }
+                            }
+                            None => format!("update_ledger {id} -> {status}"),
+                        }
+                    }
                     "exec" => {
                         let cmd = args["command"]
                             .as_str()
@@ -798,10 +837,25 @@ fn summarize_retained_actions(retained: &[Exchange]) -> Vec<String> {
                             .collect::<Vec<_>>()
                             .join(" ");
                         let clipped: String = cmd.chars().take(MAX_CMD_CHARS).collect();
-                        if cmd.chars().count() > MAX_CMD_CHARS {
+                        let base = if cmd.chars().count() > MAX_CMD_CHARS {
                             format!("exec {clipped}…")
                         } else {
                             format!("exec {clipped}")
+                        };
+                        match parsed_result.as_ref() {
+                            Some(res) if res.get("error").is_some() => format!("{base} (ERROR)"),
+                            Some(res) if res["exit_code"].as_i64() == Some(0) => {
+                                if let Some(ev) = res["evidence_log_path"].as_str() {
+                                    format!("{base} (exit 0, ref:{ev})")
+                                } else {
+                                    format!("{base} (exit 0)")
+                                }
+                            }
+                            Some(res) if res["exit_code"].as_i64().is_some() => format!(
+                                "{base} (FAILED exit {})",
+                                res["exit_code"].as_i64().unwrap()
+                            ),
+                            _ => base,
                         }
                     }
                     other => other.to_owned(),

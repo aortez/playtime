@@ -44,6 +44,7 @@ Reply with Markdown using these exact seven `## ` headings, keyed to ledger IDs:
 ## Free notes
 
 Requirements:
+- The pinned `## Ledger` is authoritative: if any previous summary or rejected `update_ledger` call disagrees with the pinned Ledger status, follow the pinned Ledger.
 - Keep every `open`, `in_progress`, or `blocked` ledger ID listed under `## Open items` or `## Work in progress`.
 - Only list a ledger ID under `## Items done` if its status in the pinned `## Ledger` is already `done`; never move an `open`, `in_progress`, or `blocked` ledger ID into `## Items done`.
 - Never list a `done` ledger ID under `## Open items` or `## Work in progress`; closed items stay closed.
@@ -441,7 +442,7 @@ impl ObservedEvidence {
                 Ok("read")
             } else {
                 Err(format!(
-                    "unverified read evidence {trimmed:?}: path was not successfully read via read_file in this session"
+                    "unverified read evidence {trimmed:?}: path was not successfully read via read_file in this session (if inspected via exec such as sed/grep/tail, cite its exit-0 evidence_log_path as `ref:<evidence_log_path>` instead)"
                 ))
             };
         }
@@ -465,7 +466,7 @@ impl ObservedEvidence {
                 Ok("cmd")
             } else {
                 Err(format!(
-                    "unverified command evidence {trimmed:?}: command did not exit 0 in this session"
+                    "unverified command evidence {trimmed:?}: exact command string did not exit 0 in this session (prefer citing `ref:<evidence_log_path>` from an exit-0 exec result)"
                 ))
             };
         }
@@ -751,7 +752,7 @@ pub fn update_ledger_tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": "update_ledger",
-            "description": "Add or update a tracked item in the pinned long-work ledger. Closing an item (`status: \"done\"`) requires verified evidence citations from this session (`ref:<evidence_log_path>`, `read:<read_path>`, `file:<written_path>`, `cmd:<exit_0_command>`, or `commit:<sha>`). Closed items cannot be reopened; add a new follow-up ID instead.",
+            "description": "Add or update a tracked item in the pinned long-work ledger. Closing an item (`status: \"done\"`) requires verified evidence citations from this session: `ref:<evidence_log_path>` from an exit-0 exec result, `read:<path>` for paths read via read_file (if inspected via exec such as sed/grep/tail, cite `ref:<evidence_log_path>` instead), `file:<path>` for paths written via write_file, `cmd:<exact_exit_0_command>`, or `commit:<sha>`. Closed items cannot be reopened; add a new follow-up ID instead.",
             "parameters": {
                 "type": "object",
                 "properties": {

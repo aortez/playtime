@@ -483,3 +483,100 @@ fn legacy_config_without_long_work_omits_b2_fields() {
             .any(|t| t["function"]["name"] == "update_ledger")
     );
 }
+
+#[test]
+fn retained_actions_preserve_rejected_update_ledger_and_exec_outcomes() {
+    let cfg = chat_config(Some(sample_long_work()));
+    let mut chat = Chat::new(cfg, None, "Start audit.", 0);
+
+    // Build context with reads/execs so the retained exchange triggers compaction.
+    chat.response(
+        json!({
+            "role": "assistant",
+            "content": "a".repeat(2200),
+            "tool_calls": [
+                {"function": {"name": "read_file", "arguments": {"path": "/work/STATE.md"}}},
+                {"function": {"name": "exec", "arguments": {"command": "echo ok"}}}
+            ]
+        }),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content": "s".repeat(1200)})));
+    chat.complete(Outcome::Tool(json!({
+        "exit_code": 0,
+        "timed_out": false,
+        "stdout": "x".repeat(1200),
+        "evidence_log_path": "tool-11112222-4.json"
+    })));
+
+    // Push near compaction threshold, then trigger compaction right after a mixed
+    // update_ledger batch (L1 rejected, L2 accepted) so that batch is the retained exchange.
+    let mut compacted = false;
+    for step in 0..8 {
+        if chat.request().purpose == RequestPurpose::Compaction {
+            compacted = true;
+            break;
+        }
+        if step == 1 {
+            chat.response(
+                json!({
+                    "role": "assistant",
+                    "content": "b".repeat(3600),
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "update_ledger",
+                                "arguments": {
+                                    "id": "L1",
+                                    "status": "done",
+                                    "evidence": ["read:UNREAD.md"]
+                                }
+                            }
+                        },
+                        {
+                            "function": {
+                                "name": "update_ledger",
+                                "arguments": {
+                                    "id": "L2",
+                                    "status": "done",
+                                    "evidence": ["read:STATE.md"]
+                                }
+                            }
+                        }
+                    ]
+                }),
+                "tool_calls",
+            );
+            if chat.request().purpose == RequestPurpose::Compaction {
+                compacted = true;
+                break;
+            }
+            continue;
+        }
+        chat.response(
+            json!({
+                "role": "assistant",
+                "content": format!("Step {step} {}", "c".repeat(900)),
+                "tool_calls": [{
+                    "function": {"name": "exec", "arguments": {"command": format!("echo {step}")}}
+                }]
+            }),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "y".repeat(1000)
+        })));
+    }
+    assert!(compacted, "expected compaction request");
+    let summary_prompt = chat.request().messages[1]["content"].as_str().unwrap();
+    assert!(
+        summary_prompt.contains("update_ledger L1 -> done (REJECTED"),
+        "expected rejected update_ledger marker in retained actions:\n{summary_prompt}"
+    );
+    assert!(
+        summary_prompt.contains("update_ledger L2 -> done (accepted)"),
+        "expected accepted update_ledger marker in retained actions:\n{summary_prompt}"
+    );
+}

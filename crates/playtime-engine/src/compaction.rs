@@ -134,7 +134,7 @@ fn transcript(
         }
     }
     if !retained_actions.is_empty() {
-        text.push_str("\n\nActions already present in retained recent exchanges (kept verbatim after this summary; do not list them as still pending):");
+        text.push_str("\n\nActions already present in retained recent exchanges (kept verbatim after this summary; respect accepted vs REJECTED/FAILED outcomes and do not list completed ones as still pending):");
         for action in retained_actions {
             text.push_str(&format!("\n- {action}"));
         }
