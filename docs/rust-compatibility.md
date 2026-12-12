@@ -61,10 +61,13 @@ session. New sessions save `inplace-execution.json`. Docker stays the default,
 and Docker and native instructions, configurations, records, events and fences
 keep their bytes and meanings. No archive or session golden is regenerated.
 
-Capability descriptions add `"in-place": "project-inplace-v1"` to the worker's
-and the contract invocation's `tool_backends`; read-only roles keep native only.
+Capability descriptions add `"in-place": "project-inplace-v1"` to the worker's,
+contract invocation's, and read-only invocation's `tool_backends`. Read-only
+roles (`setup`, `supervisor`, `reviewer`) also accept `--tool-backend in-place`
+with `--environment-identity`, denying `write_file` and recording `"read_only": true`
+in their execution binding (editing in-place bindings omit `"read_only"`).
 The selected `tools` value names in-place tools when they are selected. Strata
-endpoints stay loopback-only unless an in-place worker names one private IPv4
+endpoints stay loopback-only unless an in-place invocation names one private IPv4
 address with `--allow-private-endpoint`, and the existing loopback refusal keeps
 its message. See [in-place tools](rust-inplace-tools.md).
 

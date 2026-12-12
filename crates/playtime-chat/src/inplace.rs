@@ -49,6 +49,7 @@ pub struct Workspace {
     root: PathBuf,
     identity: (u64, u64),
     environment: String,
+    read_only: bool,
     state: Arc<PrivateDirectory>,
     _lease: File,
     /// The private `active` fence is written: this turn has started commands.
@@ -57,6 +58,11 @@ pub struct Workspace {
     residual: bool,
     /// Commands that outlived SIGKILL's grace. Tokio still owns their statuses.
     stuck: Vec<Child>,
+}
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = self._lease.unlock();
+    }
 }
 impl Workspace {
     /// Admit the checkout and take the project lease that every backend shares.
@@ -67,6 +73,27 @@ impl Workspace {
         state: &Path,
         protected: &[PathBuf],
         environment: &str,
+    ) -> Result<Self> {
+        Self::open_with_mode(workspace, state, protected, environment, false)
+    }
+
+    /// Admit the checkout for a read-only in-place role. `write_file` is
+    /// denied; callers running inside a container mount the checkout read-only.
+    pub fn open_readonly(
+        workspace: &Path,
+        state: &Path,
+        protected: &[PathBuf],
+        environment: &str,
+    ) -> Result<Self> {
+        Self::open_with_mode(workspace, state, protected, environment, true)
+    }
+
+    fn open_with_mode(
+        workspace: &Path,
+        state: &Path,
+        protected: &[PathBuf],
+        environment: &str,
+        read_only: bool,
     ) -> Result<Self> {
         if environment.is_empty()
             || environment.len() > 256
@@ -112,6 +139,7 @@ impl Workspace {
             root,
             identity: (metadata.dev(), metadata.ino()),
             environment: environment.into(),
+            read_only,
             state: Arc::new(directory),
             _lease: lease,
             active: false,
@@ -122,13 +150,28 @@ impl Workspace {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub fn binding(&self) -> Value {
-        json!({"capability":CAPABILITY,"workspace":self.root,
+        let mut binding = json!({"capability":CAPABILITY,"workspace":self.root,
             "workspace_identity":{"device":self.identity.0,"inode":self.identity.1},
             "uid":rustix::process::geteuid().as_raw(),"gid":rustix::process::getegid().as_raw(),
-            "environment":self.environment})
+            "environment":self.environment});
+        if self.read_only {
+            binding["read_only"] = true.into();
+        }
+        binding
     }
     pub fn inventory(&self) -> String {
+        if self.read_only {
+            return format!(
+                "In-place read-only inspection tools run where this harness runs, as uid {} gid {}, with the harness's environment and the account's normal filesystem, network and process permissions. write_file is denied. The project checkout is {}; relative paths and the default working directory use it. Commands use Bash without profile or rc files, with the inherited PATH and HOME. Each exec has its own process group, which is killed if the command times out. exec returns once the command has exited and its output is closed, and any background processes are stopped when this turn ends. Do not edit source, persistent state, harness records or the running installation.",
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+                self.root.display()
+            );
+        }
         format!(
             "In-place project tools run where this harness runs, as uid {} gid {}, with the harness's environment and the account's normal filesystem, network and process permissions. There is no sandbox, and Playtime sets no memory, disk, CPU or process limits. The project checkout is {}; relative paths and the default working directory use it, and write_file stays inside it. Commands use Bash without profile or rc files, with the inherited PATH and HOME; discover the installed toolchains rather than guessing. Each exec has its own process group, which is killed if the command times out. exec returns once the command has exited and its output is closed, so redirect the output of background processes. Background processes keep running until this turn ends, when the harness stops them. Harness records live outside the checkout but are not isolated from these tools; do not edit them or the running installation.",
             rustix::process::geteuid().as_raw(),
@@ -171,6 +214,8 @@ impl Workspace {
         }
         let reply = if let Some(message) = native_project::argument_error(&request.arguments) {
             error(message)
+        } else if self.read_only && request.name == "write_file" {
+            error("write_file is denied in read-only mode")
         } else if request.name == "exec" {
             self.exec(&request.arguments, deadline, cancel).await?
         } else {
@@ -823,6 +868,9 @@ mod tests {
         let refused = Workspace::open(&checkout, &state, &[], "env")
             .err()
             .unwrap();
-        assert!(refused.to_string().contains("no automatic recovery"));
+        assert!(
+            refused.to_string().contains("no automatic recovery"),
+            "unexpected refusal: {refused}"
+        );
     }
 }

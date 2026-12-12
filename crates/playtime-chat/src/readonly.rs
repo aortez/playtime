@@ -35,7 +35,8 @@ pub fn capability() -> Value {
         "roles":["setup","supervisor","reviewer"],"report":"structured-result-v1",
         "output_contract":"json-schema-subset-v1","continuation":"none",
         "repair_turns":MAX_REPAIR_TURNS,"caller_deadline":"unix-ms-v1",
-        "transport":"strata-responses-v1","tools":"project-native-v1"})
+        "transport":"strata-responses-v1","tools":"project-native-v1",
+        "tool_backends":{"in-place":crate::inplace::CAPABILITY,"native":native_project::CAPABILITY}})
 }
 
 pub fn require_policy(role: Role, mode: &str) -> Result<()> {
@@ -76,6 +77,23 @@ pub fn config(
     require_policy(role, &workspace.policy().mode)?;
     configure(
         worker::native_config(lock, workspace, wall_seconds)?,
+        role,
+        contract,
+    )
+}
+
+pub fn inplace_config(
+    lock: &playtime_strata::ModelLock,
+    workspace: &crate::inplace::Workspace,
+    wall_seconds: u64,
+    role: Role,
+    contract: &Contract,
+) -> Result<ConversationConfig> {
+    if !role.is_readonly() || !workspace.is_read_only() {
+        return Err("read-only model roles require a read-only in-place workspace".into());
+    }
+    configure(
+        worker::inplace_config(lock, workspace, wall_seconds)?,
         role,
         contract,
     )

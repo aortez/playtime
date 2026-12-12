@@ -43,10 +43,12 @@ characters, naming where the tools run, such as the container image's digest.
 Playtime doesn't interpret it, but it is part of the session binding, so a saved
 session resumes only under the same identity. In-place mode refuses
 `--image-lock` and `--native-policy`, and the other backends refuse
-`--environment-identity`. Read-only roles remain native-only. Worker protocol 1
-and the [contract invocation](rust-headless-worker.md#caller-supplied-output-contract)
-both work in place; their instructions name the actual checkout, and they may
-download task dependencies.
+`--environment-identity`. Worker protocol 1, the
+[contract invocation](rust-headless-worker.md#caller-supplied-output-contract),
+and read-only roles (`--role setup|supervisor|reviewer`) all work in place;
+editing roles name the actual checkout and may download task dependencies, while
+read-only roles deny `write_file`, record `"read_only": true` in `execution`,
+and expect callers running inside a container to mount the checkout read-only.
 
 The checkout must be a directory owned by the account and not world-writable,
 and must not contain the state directory, run directory, request, model lock,
@@ -58,8 +60,8 @@ left by any backend.
 model with [`--hold`](rust-chat-launcher.md#hold-mode) runs `playtime-task`
 directly with the lent endpoint. `--describe-protocol` reports
 `"tools": "project-inplace-v1"` when this backend is selected, and lists
-`"in-place": "project-inplace-v1"` in `tool_backends` and in the contract
-invocation's `tool_backends`.
+`"in-place": "project-inplace-v1"` in `tool_backends`, `contract_invocation`,
+and `readonly_invocation`.
 
 ### Endpoint
 

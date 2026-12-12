@@ -681,7 +681,7 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
             "output_contract":"json-schema-subset-v1","continuation":"none",
             "repair_turns":1,"caller_deadline":"unix-ms-v1",
             "transport":"strata-responses-v1","tools":"project-native-v1",
-            "tool_backends":{"native":"project-native-v1"},
+            "tool_backends":{"in-place":"project-inplace-v1","native":"project-native-v1"},
             "native_policy_schema":1,"native_helper_sha256":helper})
     );
 }

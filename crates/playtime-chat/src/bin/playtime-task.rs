@@ -319,14 +319,14 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             json!({"protocol":"playtime-worker","version":worker::PROTOCOL,"roles":["worker"],"report":"worker-report-v1","continuation":"completed-session-only", "readonly_invocation":readonly::capability(), "contract_invocation":contract::capability()})
         };
         description["tools"] = match args.tool_backend {
-            _ if read_only => native_project::CAPABILITY,
+            ToolBackend::Docker if read_only => native_project::CAPABILITY,
             ToolBackend::Docker => "project-docker-v1",
             ToolBackend::InPlace => inplace::CAPABILITY,
             ToolBackend::Native => native_project::CAPABILITY,
         }
         .into();
         description["tool_backends"] = if read_only {
-            json!({"native":native_project::CAPABILITY})
+            json!({"in-place":inplace::CAPABILITY,"native":native_project::CAPABILITY})
         } else {
             json!({"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
                 "native":native_project::CAPABILITY})
@@ -361,13 +361,15 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     };
     match kind {
         Kind::Readonly => {
-            if args.tool_backend != ToolBackend::Native
-                || args.worker_session.is_some()
+            if !matches!(
+                args.tool_backend,
+                ToolBackend::Native | ToolBackend::InPlace
+            ) || args.worker_session.is_some()
                 || args.output_contract.is_none()
                 || args.output_contract_sha256.is_none()
                 || args.request_sha256.is_none()
             {
-                return Err("read-only roles need native tools, output contract/hash and request hash; fresh invocations only".into());
+                return Err("read-only roles need native or in-place tools, output contract/hash and request hash; fresh invocations only".into());
             }
         }
         Kind::Contract => {
@@ -581,13 +583,21 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         let root = workspace.clone();
         let private = state.clone();
         let tools = tokio::task::spawn_blocking(move || {
-            inplace::Workspace::open(&root, &private, &protected, &identity)
+            if read_only {
+                inplace::Workspace::open_readonly(&root, &private, &protected, &identity)
+            } else {
+                inplace::Workspace::open(&root, &private, &protected, &identity)
+            }
         })
         .await??;
-        let config = worker::inplace_config(&lock, &tools, args.wall_seconds)?;
-        let config = match &spec {
-            Some(spec) => contract::configure_in_place(config, tools.root(), spec)?,
-            None => config,
+        let config = if let Some(contract) = &contract {
+            readonly::inplace_config(&lock, &tools, args.wall_seconds, args.role, contract)?
+        } else {
+            let config = worker::inplace_config(&lock, &tools, args.wall_seconds)?;
+            match &spec {
+                Some(spec) => contract::configure_in_place(config, tools.root(), spec)?,
+                None => config,
+            }
         };
         inplace_workspace = Some(tools);
         config

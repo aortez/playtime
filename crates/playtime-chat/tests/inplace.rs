@@ -49,6 +49,7 @@ fn references(body: &str) -> Vec<String> {
 
 enum Step {
     Exec(Value),
+    Call(&'static str, Value),
     /// A final message, given the first evidence reference.
     Answer(fn(&str) -> String),
 }
@@ -63,6 +64,18 @@ fn model(steps: Vec<Step>) -> Server {
             (step, Step::Exec(arguments)) => {
                 stream.named("function_call", "exec", &arguments.to_string(), "completed");
                 // Each call in the conversation needs its own ID.
+                for item in stream
+                    .events
+                    .iter_mut()
+                    .map(|event| &mut event["item"])
+                    .chain(stream.output.iter_mut())
+                    .filter(|item| item.get("call_id").is_some())
+                {
+                    item["call_id"] = json!(format!("call_{step}"));
+                }
+            }
+            (step, Step::Call(name, arguments)) => {
+                stream.named("function_call", name, &arguments.to_string(), "completed");
                 for item in stream
                     .events
                     .iter_mut()
@@ -199,6 +212,27 @@ fn in_place_is_described_and_only_selected_explicitly() {
     );
     assert_eq!(
         description["contract_invocation"]["tool_backends"]["in-place"],
+        "project-inplace-v1"
+    );
+    assert_eq!(
+        description["readonly_invocation"]["tool_backends"]["in-place"],
+        "project-inplace-v1"
+    );
+    let ro_output = Command::new(env!("CARGO_BIN_EXE_playtime-task"))
+        .args([
+            "--role",
+            "reviewer",
+            "--tool-backend",
+            "in-place",
+            "--describe-protocol",
+        ])
+        .output()
+        .unwrap();
+    succeeded(&ro_output);
+    let ro_description: Value = serde_json::from_slice(&ro_output.stdout).unwrap();
+    assert_eq!(ro_description["tools"], "project-inplace-v1");
+    assert_eq!(
+        ro_description["tool_backends"]["in-place"],
         "project-inplace-v1"
     );
 
@@ -485,5 +519,123 @@ fn a_cancelled_worker_stops_its_command_and_what_it_left() {
         );
     }
     // Cleanup was confirmed, so no fence needs manual inspection.
+    assert!(!fixture.project().join("active").exists());
+}
+
+#[test]
+fn a_readonly_role_runs_in_place_denies_write_file_and_supports_repair() {
+    let contract = serde_json::to_vec(&json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["decision", "notes"],
+        "properties": {
+            "decision": {"type": "string", "enum": ["approved", "changes_requested"]},
+            "notes": {"type": "string", "minLength": 1}
+        }
+    }))
+    .unwrap();
+    let fixture = Fixture::new();
+    std::fs::write(fixture.checkout().join("README.md"), "hello review\n").unwrap();
+    let server = model(vec![
+        Step::Call("read_file", json!({"path": "README.md"})),
+        Step::Call(
+            "write_file",
+            json!({"path": "forbidden.txt", "content": "nope"}),
+        ),
+        Step::Answer(|_| "not json".into()),
+        Step::Answer(|_| {
+            json!({"decision": "approved", "notes": "verified read-only"}).to_string()
+        }),
+    ]);
+    let run = fixture.run(&[("schema.json", &contract)]);
+    let output = fixture
+        .task(
+            &run,
+            &server.endpoint,
+            &[
+                "--role",
+                "reviewer",
+                "--environment-identity",
+                "image@sha256:ro",
+                "--output-contract",
+                "schema.json",
+                "--output-contract-sha256",
+                &digest(&contract),
+                "--request-sha256",
+                &digest(REQUEST),
+                "--repair-turns",
+                "1",
+            ],
+        )
+        .output()
+        .unwrap();
+    succeeded(&output);
+    assert!(!fixture.checkout().join("forbidden.txt").exists());
+    let results = tool_results(&server);
+    assert!(
+        results
+            .iter()
+            .any(|r| r["error"].as_str().is_some_and(|e| e.contains("denied"))),
+        "expected write_file denial in tool results: {results:?}"
+    );
+    let result = read(&run.join("invocation-result.json"));
+    assert_eq!(result["type"], "invocation_finished");
+    assert_eq!(result["repair_turns_used"], 1);
+    assert_eq!(result["invocation"]["role"], "reviewer");
+    assert_eq!(
+        result["invocation"]["execution"]["capability"],
+        "project-inplace-v1"
+    );
+    assert_eq!(result["invocation"]["execution"]["read_only"], true);
+    let response = read(&run.join("response.json"));
+    assert_eq!(response["decision"], "approved");
+    assert!(!fixture.project().join("active").exists());
+}
+
+#[test]
+fn a_long_work_worker_runs_in_place_with_ledger_and_structured_summary() {
+    let fixture = Fixture::new();
+    let ledger = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "items": [{"id": "L1", "title": "Run check", "status": "open", "owner": "worker"}]
+    }))
+    .unwrap();
+    let server = model(vec![
+        Step::Exec(json!({"command": CHECK})),
+        Step::Call(
+            "update_ledger",
+            json!({"id": "L1", "status": "done", "evidence": [format!("cmd:{CHECK}")]}),
+        ),
+        Step::Answer(report),
+    ]);
+    let run = fixture.run(&[
+        ("mission.md", b"Run the check cleanly."),
+        ("rules.md", b"R1: Obey scope."),
+        ("initial-ledger.json", &ledger),
+    ]);
+    let output = fixture
+        .task(
+            &run,
+            &server.endpoint,
+            &[
+                "--environment-identity",
+                "image@sha256:b2",
+                "--mission",
+                "mission.md",
+                "--rules",
+                "rules.md",
+                "--ledger",
+                "initial-ledger.json",
+                "--structured-summary",
+            ],
+        )
+        .output()
+        .unwrap();
+    succeeded(&output);
+    let saved_ledger = read(&run.join("ledger.json"));
+    assert_eq!(saved_ledger["items"][0]["status"], "done");
+    let summary = read(&run.join("long-work-summary.json"));
+    assert_eq!(summary["in_force"]["done_ids"], json!(["L1"]));
+    assert_eq!(summary["in_force"]["ledger_revision"], 1);
     assert!(!fixture.project().join("active").exists());
 }
