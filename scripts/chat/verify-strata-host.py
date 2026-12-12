@@ -377,7 +377,18 @@ def verify(root, expected_host, full=False):
     environment = proc.joinpath("environ").read_bytes().decode().split("\0")
     environment = dict(value.split("=", 1) for value in environment
                        if "=" in value and value.startswith(("STRATA_", "CUDA_", "HIP_", "HSA_", "ROCR_")))
-    launch = {"config": config, "argv": argv, "environment": environment}
+    # Strata 0.1.78 auto-sizes --conversation-cache-mib from free RAM on each launch.
+    # Normalize only a positive integer argument in the hashed launch config while
+    # preserving the exact observed argv in report["process"]["argv"].
+    normalized_argv = []
+    for previous, value in zip(["", *argv], argv):
+        if previous == "--conversation-cache-mib":
+            if not (value.isdigit() and int(value) > 0):
+                raise RuntimeError("invalid --conversation-cache-mib value")
+            normalized_argv.append("AUTO_CONVERSATION_CACHE_MIB")
+        else:
+            normalized_argv.append(value)
+    launch = {"config": config, "argv": normalized_argv, "environment": environment}
     release = Path(config["cwd"])
     release_files = release_manifest(release, hashes)
     host = {

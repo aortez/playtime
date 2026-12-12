@@ -8,10 +8,16 @@ use std::path::PathBuf;
 
 /// The reviewed Strata locks this build runs, by name. A lock's identity and
 /// host fields identify the model, so a refreshed lock gets a new name.
-const REVIEWED: &[(&str, &[u8])] = &[(
-    "framework-strata-gyro-m-fast-v2",
-    include_bytes!("framework-strata-gyro-m-fast-v2-lock.json"),
-)];
+const REVIEWED: &[(&str, &[u8])] = &[
+    (
+        "framework-strata-gyro-m-fast-v2",
+        include_bytes!("framework-strata-gyro-m-fast-v2-lock.json"),
+    ),
+    (
+        "framework-strata-gyro-m-fast-v3",
+        include_bytes!("framework-strata-gyro-m-fast-v3-lock.json"),
+    ),
+];
 /// The synthetic lock that the Strata fixture server's metadata produces. It
 /// is outside the profile digest, so a fixture build advertises the same profile.
 #[cfg(feature = "strata-fixture")]

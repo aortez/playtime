@@ -776,6 +776,10 @@ mod tests {
                 include_bytes!("framework-strata-gyro-m-fast-v2-lock.json"),
                 "models/framework-strata-gyro-m-fast-v2.lock.json",
             ),
+            (
+                include_bytes!("framework-strata-gyro-m-fast-v3-lock.json"),
+                "models/framework-strata-gyro-m-fast-v3.lock.json",
+            ),
         ] {
             assert!(
                 copy == std::fs::read(root.join(path)).unwrap(),

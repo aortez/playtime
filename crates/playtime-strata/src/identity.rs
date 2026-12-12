@@ -44,15 +44,22 @@ pub struct HostIdentity {
 }
 
 /// Each reviewed Strata server release, by the engine version its server reports,
-/// with the digest of its complete file manifest.
-const STRATA_RELEASES: [(&str, &str); 2] = [
+/// its `serve/responses.py` digest, and the digest of its complete file manifest.
+const STRATA_RELEASES: [(&str, &str, &str); 3] = [
     (
         "0.1.57",
+        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
         "0e18282520906d8c01153ea0f6cf14fc2746847d06bf9ed5b96ae63f1a294797",
     ),
     (
         "0.1.58",
+        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
         "f49826e2c75d33790f0bce86651e740c0b40fe34c9e63e31b1134155e79466b6",
+    ),
+    (
+        "0.1.73",
+        "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+        "a293c5e6ee062bad323ac9646a016fda57bc8d5a9c0a43f3ade30150b29b1277",
     ),
 ];
 
@@ -266,16 +273,17 @@ impl ModelLock {
             Service::Strata => {
                 self.schema_version == 1
                     && self.identity.parallel == 1
-                    && responses_source(
-                        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
-                    )
                     && self
                         .host
-                        .server_release_manifest_sha256
+                        .responses_source_sha256
                         .as_ref()
-                        .is_some_and(|release| {
-                            STRATA_RELEASES
-                                .contains(&(self.identity.engine.as_str(), release.as_str()))
+                        .zip(self.host.server_release_manifest_sha256.as_ref())
+                        .is_some_and(|(responses, release)| {
+                            STRATA_RELEASES.contains(&(
+                                self.identity.engine.as_str(),
+                                responses.as_str(),
+                                release.as_str(),
+                            ))
                         })
             }
             Service::Basalt => {

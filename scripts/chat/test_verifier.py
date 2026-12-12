@@ -310,6 +310,50 @@ class HostVerificationTests(unittest.TestCase):
                     process.terminate()
                     process.communicate(timeout=5)
 
+    def test_auto_sized_conversation_cache_mib_normalizes_for_launch_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = root / '.local/share/strata/components/engine/engine-hip-fixture'
+            engine.parent.mkdir(parents=True)
+            shutil.copyfile(sys.executable, engine)
+            engine.chmod(0o700)
+            native = root / 'native'
+            native.mkdir()
+            (native / 'dense.bin').write_bytes(b'model data')
+            release = self.release(root)
+            base_argv = [str(engine), '-c', 'import time; time.sleep(60)', '--serve',
+                         '--native', str(native), '--draft', 'dflash2', '--draft-fallback', 'none']
+            config = {'args': base_argv, 'backend': 'hip', 'drafting': 'dflash2', 'cwd': str(release)}
+            (root / 'engine-config.json').write_text(json.dumps(config))
+            with subprocess.Popen(base_argv + ['--conversation-cache-mib', '12032'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p1:
+                try:
+                    with patch.object(verifier.Path, 'home', return_value=root):
+                        first = verifier.verify(root, None)
+                finally:
+                    p1.terminate()
+                    p1.communicate(timeout=5)
+            self.assertEqual(first['process']['argv'][-2:], ['--conversation-cache-mib', '12032'])
+            self.assertEqual(first['launch']['argv'][-2:], ['--conversation-cache-mib', 'AUTO_CONVERSATION_CACHE_MIB'])
+            with subprocess.Popen(base_argv + ['--conversation-cache-mib', '11776'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p2:
+                try:
+                    with patch.object(verifier.Path, 'home', return_value=root):
+                        second = verifier.verify(root, first['host'])
+                        self.assertEqual(second['host'], first['host'])
+                finally:
+                    p2.terminate()
+                    p2.communicate(timeout=5)
+            with subprocess.Popen(base_argv + ['--conversation-cache-mib', 'bad'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p3:
+                try:
+                    with patch.object(verifier.Path, 'home', return_value=root):
+                        with self.assertRaisesRegex(RuntimeError, 'invalid --conversation-cache-mib'):
+                            verifier.verify(root, None)
+                finally:
+                    p3.terminate()
+                    p3.communicate(timeout=5)
+
 
 def gguf(path, file_type=15):
     """A tensorless GGUF v3 file whose header ends with `general.file_type`."""

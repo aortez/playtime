@@ -32,7 +32,7 @@ class LauncherTests(unittest.TestCase):
                      "launch_protocol.py", "presets.json"):
             shutil.copyfile(SOURCE / name, self.package / name)
         self.lock = {"identity": {"model": "fixture", "context_tokens": 163840}, "host": {"digest": "reviewed"}}
-        (self.package / "framework-strata-gyro-m-fast-v2.lock.json").write_text(json.dumps(self.lock))
+        (self.package / "framework-strata-gyro-m-fast-v3.lock.json").write_text(json.dumps(self.lock))
         self.bird_lock = {"identity": {"model": "fixture", "context_tokens": 131072}, "host": {"digest": "bird-reviewed"}}
         (self.package / "bird-strata-gyro-m-fast-v2.lock.json").write_text(json.dumps(self.bird_lock))
         (self.package / "general.lock.json").write_text("{}")
@@ -210,7 +210,7 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         port = held["endpoint"].split(":")[2].split("/")[0]
         self.assertIn(f"127.0.0.1:{port}:127.0.0.1:8080", json.loads((self.root / "owner-args").read_text()))
         self.assertEqual(held["report"]["host"], self.lock["host"])
-        self.assertEqual(held["model_lock"], "framework-strata-gyro-m-fast-v2.lock.json")
+        self.assertEqual(held["model_lock"], "framework-strata-gyro-m-fast-v3.lock.json")
         self.assertEqual(held["model_lock_sha256"],
                          hashlib.sha256((self.package / held["model_lock"]).read_bytes()).hexdigest())
         self.assertEqual(held["ready"]["context"], 163840)
@@ -282,7 +282,7 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
 
     def test_hold_reports_a_failure_before_the_helper_starts(self):
         # A UnicodeDecodeError has a `reason` attribute that is not a hold reason.
-        (self.package / "framework-strata-gyro-m-fast-v2.lock.json").write_bytes(b"\xff")
+        (self.package / "framework-strata-gyro-m-fast-v3.lock.json").write_bytes(b"\xff")
         process = self.start_hold()
         refused = self.hold_event(process)
         self.assertEqual((refused["event"], refused["reason"], refused["inference_owner"]),
@@ -354,7 +354,7 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout),
                          {"schema_version": 1, "protocol": "hold_v1", "profile": "framework-gyro-m-fast",
-                          "model_lock": "framework-strata-gyro-m-fast-v2.lock.json", "startup_timeout": 930,
+                          "model_lock": "framework-strata-gyro-m-fast-v3.lock.json", "startup_timeout": 930,
                           "verify_timeout": 600, "cleanup_timeout": 160})
         for args in (("--describe-hold", "extra"), ("--hold", "--prompt", "hi")):
             with self.subTest(args=args):

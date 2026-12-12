@@ -216,6 +216,6 @@ fn the_example_configuration_holds_framework_through_a_reviewed_lock() {
     let profile = framework.profile.as_deref().unwrap();
     let lock = presets["profiles"][profile]["model_lock"].as_str().unwrap();
     let name = lock.strip_suffix(".lock.json").unwrap();
-    assert_eq!(name, "framework-strata-gyro-m-fast-v2");
+    assert_eq!(name, "framework-strata-gyro-m-fast-v3");
     assert!(playtime_runner::docker::strata_lock_names().any(|n| n == name));
 }

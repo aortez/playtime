@@ -50,6 +50,22 @@ fn strata_locks_pin_their_server_release_and_keep_earlier_sessions_resumable() {
         changed.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
         assert!(changed.validate().is_err());
     }
+    // Framework Strata 0.1.73/0.1.78 v3 lock pins its responses source and release manifest.
+    let v3 = lock(include_str!(
+        "../../../models/framework-strata-gyro-m-fast-v3.lock.json"
+    ));
+    assert_eq!(
+        v3.fingerprint().unwrap(),
+        sha("7d63270f0ff50ed741632572716ba946bb9ca92574beee0f415c0b3749561277")
+    );
+    let mut wrong_engine = v3.clone();
+    wrong_engine.identity.engine = "0.1.58".into();
+    assert!(wrong_engine.validate().is_err());
+    let mut wrong_responses = v3.clone();
+    wrong_responses.host.responses_source_sha256 = Some(sha(
+        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
+    ));
+    assert!(wrong_responses.validate().is_err());
 }
 
 #[test]
