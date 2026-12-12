@@ -4,7 +4,10 @@
 use std::num::NonZeroU64;
 
 use playtime_core::{CommonLimits, CommonParameters, InvalidValue};
-use playtime_protocol::archive::ContentRef;
+use playtime_protocol::{
+    archive::ContentRef,
+    long_work::{LongWorkContext, STRUCTURED_SUMMARY_INSTRUCTIONS, update_ledger_tool_schema},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,7 +38,15 @@ pub fn summary_transcript(
     conversation: &[Value],
     instructions: &str,
 ) -> Vec<Value> {
-    transcript(prompt, summary, conversation, instructions, "controller")
+    transcript(
+        prompt,
+        None,
+        summary,
+        conversation,
+        &[],
+        instructions,
+        "controller",
+    )
 }
 
 pub(crate) fn chat_summary_transcript(
@@ -46,21 +57,52 @@ pub(crate) fn chat_summary_transcript(
 ) -> Vec<Value> {
     transcript(
         prompt,
+        None,
         summary,
         conversation,
+        &[],
         instructions,
         "user or controller notice",
     )
 }
 
-fn transcript(
+pub(crate) fn structured_summary_transcript(
     prompt: &str,
+    pinned_context: Option<&str>,
     summary: Option<&str>,
     conversation: &[Value],
+    retained_actions: &[String],
+    instructions: &str,
+    interactive: bool,
+) -> Vec<Value> {
+    transcript(
+        prompt,
+        pinned_context,
+        summary,
+        conversation,
+        retained_actions,
+        instructions,
+        if interactive {
+            "user or controller notice"
+        } else {
+            "controller"
+        },
+    )
+}
+
+fn transcript(
+    prompt: &str,
+    pinned_context: Option<&str>,
+    summary: Option<&str>,
+    conversation: &[Value],
+    retained_actions: &[String],
     instructions: &str,
     user_label: &str,
 ) -> Vec<Value> {
     let mut text = format!("The agent's task:\n{prompt}");
+    if let Some(pinned) = pinned_context {
+        text.push_str(&format!("\n\n{pinned}"));
+    }
     if let Some(summary) = summary {
         text.push_str(&format!("\n\n{summary}"));
     }
@@ -91,6 +133,12 @@ fn transcript(
             _ => text.push_str(&format!("\n\n[{user_label}]\n{content}")),
         }
     }
+    if !retained_actions.is_empty() {
+        text.push_str("\n\nActions already present in retained recent exchanges (kept verbatim after this summary; do not list them as still pending):");
+        for action in retained_actions {
+            text.push_str(&format!("\n- {action}"));
+        }
+    }
     text.push_str(&format!("\n\n{instructions}"));
     vec![message("system", SUMMARY_SYSTEM), message("user", text)]
 }
@@ -110,6 +158,14 @@ pub struct CompactionSettings {
         skip_serializing_if = "is_default_allow_finish_run"
     )]
     pub allow_finish_run: bool,
+    /// Use the 7-section structured summary template and emit `summary_checked`.
+    /// Omitted when false so existing frozen configs keep their exact bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub structured_summary: bool,
+    /// Pinned verbatim mission, standing rules, and structured ledger kept
+    /// across compactions with controller-verified `update_ledger` transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_work: Option<LongWorkContext>,
 }
 
 fn default_allow_finish_run() -> bool {
@@ -117,6 +173,9 @@ fn default_allow_finish_run() -> bool {
 }
 fn is_default_allow_finish_run(allow: &bool) -> bool {
     *allow
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for CompactionSettings {
@@ -128,6 +187,8 @@ impl Default for CompactionSettings {
             summary_tokens: NonZeroU64::new(2048).unwrap(),
             instructions: DEFAULT_INSTRUCTIONS.into(),
             allow_finish_run: true,
+            structured_summary: false,
+            long_work: None,
         }
     }
 }
@@ -146,6 +207,8 @@ impl TryFrom<&playtime_protocol::api::CompactionSettings> for CompactionSettings
                 .ok_or(InvalidValue("summary cap must be positive"))?,
             instructions: settings.instructions.clone(),
             allow_finish_run: settings.allow_finish_run,
+            structured_summary: false,
+            long_work: None,
         })
     }
 }
@@ -177,7 +240,22 @@ impl CompactionSettings {
                 "compaction instructions must contain 1..65536 UTF-8 bytes",
             ));
         }
+        if let Some(long_work) = &self.long_work {
+            long_work.validate()?;
+        }
         Ok(())
+    }
+
+    pub fn is_structured_summary(&self) -> bool {
+        self.structured_summary || self.long_work.is_some()
+    }
+
+    pub fn effective_summary_instructions(&self) -> &str {
+        if self.is_structured_summary() && self.instructions == DEFAULT_INSTRUCTIONS {
+            STRUCTURED_SUMMARY_INSTRUCTIONS
+        } else {
+            &self.instructions
+        }
     }
 
     pub fn safety_margin(context_tokens: u64) -> u64 {
@@ -227,9 +305,26 @@ impl From<&CompactionConfig> for PolicyConfig {
     }
 }
 
+impl CompactionConfig {
+    /// Preflight guard against the reserve cliff: ensures `context_tokens` minus
+    /// work reserves leaves room for a full `output_bytes` tool result and initial
+    /// context headroom before acquiring a model.
+    pub fn check_headroom(&self) -> Result<(u64, u64), String> {
+        let policy: PolicyConfig = self.into();
+        let (size, limit) =
+            crate::policy::Policy::initial_context(&policy).map_err(|e| e.0.to_owned())?;
+        check_compaction_headroom(&self.parameters.limits, &self.settings, size, limit)?;
+        Ok((size, limit))
+    }
+}
+
 impl PolicyConfig {
     pub(crate) fn tools(&self) -> Vec<Value> {
-        self.tool_profile.tools(self.settings.allow_finish_run)
+        let mut tools = self.tool_profile.tools(self.settings.allow_finish_run);
+        if self.settings.long_work.is_some() {
+            tools.push(update_ledger_tool_schema());
+        }
+        tools
     }
     pub(crate) fn recorded_settings(&self) -> Value {
         if self.legacy_host_settings {
@@ -251,10 +346,44 @@ impl PolicyConfig {
 pub(crate) fn work_reserve(limits: &CommonLimits, settings: &CompactionSettings) -> u64 {
     CompactionSettings::safety_margin(limits.context_tokens.get())
         .saturating_add(settings.summary_tokens.get())
-        .saturating_add(encoded_size(
-            &json!({"role":"user", "content":settings.instructions}),
-        ))
+        .saturating_add(encoded_size(&json!({
+            "role": "user",
+            "content": settings.effective_summary_instructions()
+        })))
         .saturating_add(limits.output_bytes.get())
+}
+
+/// Preflight guard against the reserve cliff for continuous compaction and
+/// standalone chat/task sessions.
+pub fn check_compaction_headroom(
+    limits: &CommonLimits,
+    settings: &CompactionSettings,
+    initial_size: u64,
+    initial_limit: u64,
+) -> Result<(), String> {
+    let context = limits.context_tokens.get();
+    let reply = limits.tokens_per_call.get();
+    let reserve = work_reserve(limits, settings);
+    let reserve_headroom = context.saturating_sub(reply).saturating_sub(reserve);
+    let output_bytes = limits.output_bytes.get();
+    if reserve_headroom < output_bytes {
+        return Err(format!(
+            "context reserve cliff: context_tokens ({context}) minus work reserve ({reserve}) and tokens_per_call ({reply}) leaves only {reserve_headroom} tokens, fewer than one output_bytes tool result ({output_bytes}); increase context_tokens or reduce output_bytes/summary_tokens"
+        ));
+    }
+    if initial_size >= initial_limit {
+        return Err(format!(
+            "initial context is {initial_size} encoded bytes of instructions, request and tools, and must be under {initial_limit}: until the model has replied once, each byte counts as a token, and one reply must still fit below the compaction trigger and inside the context's reserves"
+        ));
+    }
+    let min_initial_slack = output_bytes.min(4096);
+    let slack = initial_limit.saturating_sub(initial_size);
+    if slack < min_initial_slack {
+        return Err(format!(
+            "initial context leaves only {slack} bytes of headroom before the initial limit ({initial_size}/{initial_limit}); need at least {min_initial_slack} bytes so the first tool exchange can fit without immediate compaction thrashing"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn tools(allow_finish_run: bool) -> Vec<Value> {

@@ -501,6 +501,96 @@ pub fn with_turn_limits(
     Ok(config)
 }
 
+/// Apply optional Stage B2 long-work context, structured summary mode, and
+/// compaction tuning, then re-validate the frozen configuration.
+pub fn with_long_work(
+    mut config: playtime_engine::chat::ConversationConfig,
+    long_work: Option<playtime_protocol::long_work::LongWorkContext>,
+    structured_summary: bool,
+    trigger_percent: Option<u8>,
+    recent_exchanges: Option<u8>,
+) -> Result<playtime_engine::chat::ConversationConfig> {
+    if let Some(trigger) = trigger_percent {
+        config.compaction.trigger_percent = trigger;
+    }
+    if let Some(recent) = recent_exchanges {
+        config.compaction.recent_exchanges = recent;
+    }
+    if structured_summary || long_work.is_some() {
+        config.compaction.structured_summary = true;
+    }
+    if let Some(ctx) = long_work {
+        config.instructions.push_str(
+            " Pinned mission, standing rules, and ledger stay verbatim in context across compactions. Use update_ledger to add or update tracked items; closing an item as done requires verified evidence from this session (ref:<evidence_log_path>, file:<path>, cmd:<exit_0_command>, or commit:<sha>), and closed items cannot be reopened.",
+        );
+        config.compaction.long_work = Some(ctx);
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+/// Write final verified `ledger.json` and `long-work-summary.json` into `records`
+/// when long-work context or structured summaries were configured.
+pub fn save_long_work_artifacts(
+    records: &PrivateDirectory,
+    session_path: &std::path::Path,
+    turn_id: &str,
+    state: Option<&playtime_protocol::long_work::LongWorkState>,
+    structured_summary: bool,
+) -> Result<()> {
+    if state.is_none() && !structured_summary {
+        return Ok(());
+    }
+    if let Some(state) = state {
+        let ledger_bytes = serde_json::to_vec_pretty(&state.ledger)?;
+        records.write_new("ledger.json", &ledger_bytes)?;
+    }
+    let mut summary_checks = Vec::new();
+    let mut ledger_events = Vec::new();
+    if let Ok(dir) = PrivateDirectory::open(session_path, false)
+        && let Ok(mut names) = dir.names()
+    {
+        names.sort();
+        let prefix = format!("events-{turn_id}-");
+        for name in names {
+            if !name.starts_with(&prefix) || !name.ends_with(".jsonl") {
+                continue;
+            }
+            if let Ok(bytes) = dir.read(&name, 16 * 1024 * 1024) {
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    if let Ok(rec) = serde_json::from_slice::<playtime_engine::Record>(line) {
+                        match rec.kind.as_str() {
+                            "summary_checked" => summary_checks.push(rec.data),
+                            "ledger_updated" | "ledger_update_rejected" => {
+                                ledger_events.push(json!({"kind": rec.kind, "data": rec.data}));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let summary = json!({
+        "schema_version": 1,
+        "structured_summary": structured_summary || state.is_some(),
+        "in_force": state.map(playtime_protocol::long_work::LongWorkState::in_force),
+        "observed_counts": state.map(|s| json!({
+            "evidence_refs": s.observed.evidence_refs.len(),
+            "files_written": s.observed.files_written.len(),
+            "passed_commands": s.observed.passed_commands.len(),
+            "commits": s.observed.commits.len(),
+        })),
+        "summary_checks": summary_checks,
+        "ledger_events": ledger_events,
+    });
+    records.write_new(
+        "long-work-summary.json",
+        &serde_json::to_vec_pretty(&summary)?,
+    )?;
+    Ok(())
+}
+
 pub enum ProjectEffects {
     Docker(Box<crate::native::NativeEffects>),
     Native(Box<crate::native_project::ProjectEffects<crate::native::ModelEffects>>),

@@ -405,6 +405,20 @@ impl Policy {
             _ => Vec::new(),
         }
     }
+    pub fn apply_ledger_update(&mut self, arguments: &Value) -> Value {
+        match self {
+            Self::Compaction(policy) => policy.apply_ledger_update(arguments),
+            _ => {
+                serde_json::json!({"ok": false, "error": "long-work ledger is unavailable for this policy"})
+            }
+        }
+    }
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        match self {
+            Self::Compaction(policy) => policy.long_work_state(),
+            _ => None,
+        }
+    }
     pub fn stopped(&mut self) {
         match self {
             Self::Memento(policy) => policy.stopped(),

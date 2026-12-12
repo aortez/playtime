@@ -325,4 +325,15 @@ impl SessionInput<'_> {
             .saturating_add(contract::request_context_reserve(l, false))
             .saturating_add(1)
     }
+
+    /// Required context capacity so a multi-session run can still start session 2+
+    /// with a full `memento_bytes` `MEMENTO.md` without deadlocking `context_guard`.
+    pub fn initial_context_with_memento_required(&self) -> u64 {
+        let base = self.initial_context_required();
+        if self.parameters.limits.sessions.get() > 1 {
+            base.saturating_add(self.parameters.limits.memento_bytes.get())
+        } else {
+            base
+        }
+    }
 }

@@ -900,6 +900,7 @@ pub struct PairExtractor {
     current_session_incoming: Option<RecordedMemory>,
     current_session_evidence: Option<String>,
     memento_handoff_usage: SummaryRequest,
+    in_force: Option<Value>,
 }
 
 impl PairExtractor {
@@ -940,6 +941,13 @@ impl PairExtractor {
             current_session_incoming: None,
             current_session_evidence: None,
             memento_handoff_usage: SummaryRequest::default(),
+            in_force: None,
+        }
+    }
+
+    pub fn set_in_force(&mut self, in_force: Value) {
+        if !in_force.is_null() {
+            self.in_force = Some(in_force);
         }
     }
 
@@ -1188,6 +1196,26 @@ impl PairExtractor {
             }
             "compaction_applied" => {
                 self.handle_compaction_applied(line, at, elapsed_ms, data);
+            }
+            "long_work_context" | "ledger_updated" => {
+                if let Some(in_force) = data.get("in_force").filter(|v| !v.is_null()) {
+                    self.in_force = Some(in_force.clone());
+                }
+            }
+            "summary_checked" => {
+                if let Some(report) = data.get("report").filter(|v| !v.is_null())
+                    && let Some(pending) = self.pending.as_mut()
+                {
+                    match &mut pending.record.in_force {
+                        Some(Value::Object(map)) => {
+                            map.insert("summary_check".into(), report.clone());
+                        }
+                        None => {
+                            pending.record.in_force = Some(json!({ "summary_check": report }));
+                        }
+                        _ => {}
+                    }
+                }
             }
             "controller_checkpoint" => {
                 let sid = session_id.unwrap_or("session");
@@ -1592,6 +1620,10 @@ impl PairExtractor {
             output_tokens: self.summary_request_usage.output_tokens,
         };
 
+        if let Some(in_force) = data.get("in_force").filter(|v| !v.is_null()) {
+            self.in_force = Some(in_force.clone());
+        }
+
         let span = self
             .span
             .take()
@@ -1831,7 +1863,7 @@ impl PairExtractor {
                 by_context: span.by_context,
                 wait_share,
             },
-            in_force: None,
+            in_force: self.in_force.clone(),
         }
     }
 

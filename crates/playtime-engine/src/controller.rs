@@ -361,11 +361,25 @@ impl<I: IdSource> Controller<I> {
                 "safety_margin":crate::compaction::CompactionSettings::safety_margin(config.parameters.limits.context_tokens.get()),
                 "work_context_reserve":config.work_reserve()
             }));
+            if let Some(long_work) = controller.policy.long_work_state() {
+                controller.emit(
+                    "long_work_context",
+                    json!({
+                        "in_force": long_work.in_force(),
+                        "mission_bytes": long_work.mission.len(),
+                        "rules_bytes": long_work.rules.len(),
+                        "ledger_items": long_work.ledger.items.len(),
+                    }),
+                );
+            }
         }
         controller.pump();
         Ok(controller)
     }
 
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.policy.long_work_state()
+    }
     pub fn pending(&self) -> Option<&Effect> {
         self.pending.as_ref()
     }
@@ -1481,6 +1495,18 @@ impl<I: IdSource> Controller<I> {
         if let Some(error) = error {
             self.tool = Some(active);
             self.tool_result(json!({"error": error}));
+            return;
+        }
+        if name == "update_ledger"
+            && self
+                .config
+                .compaction
+                .as_ref()
+                .is_some_and(|c| c.settings.long_work.is_some())
+        {
+            let outcome = self.policy.apply_ledger_update(&proposed.arguments);
+            self.tool = Some(active);
+            self.tool_result(outcome);
             return;
         }
         let mut identity = self.request_identity();

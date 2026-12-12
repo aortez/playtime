@@ -895,3 +895,99 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
         assert!(!check(bad).status.success(), "{bad:?}");
     }
 }
+
+#[test]
+fn playtime_task_accepts_long_work_flags_and_validates_ledger_and_readonly() {
+    let root = Root::new();
+    let workspace = root.0.join("workspace");
+    let run = root.0.join("run");
+    PrivateDirectory::open(&workspace, true).unwrap();
+    let records = PrivateDirectory::open(&run, true).unwrap();
+    records.write_new("prompt.txt", b"Work on L1.").unwrap();
+    records
+        .write_new("mission.md", b"Deliver telemetry fix.")
+        .unwrap();
+    records
+        .write_new("rules.md", b"SR1: Do not touch frozen tests.")
+        .unwrap();
+    records
+        .write_new(
+            "ledger.json",
+            br#"{"schema_version":1,"items":[{"id":"L1","title":"Fix ingest","status":"open"}]}"#,
+        )
+        .unwrap();
+    records.write_new("bad-ledger.json", b"{not json").unwrap();
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let check = |extra: &[&str]| {
+        task()
+            .arg("--check-inputs")
+            .arg("--state-dir")
+            .arg(root.0.join("state"))
+            .arg("--model-lock")
+            .arg(repository.join("models/framework-strata-gyro-m-fast-v2.lock.json"))
+            .arg("--image-lock")
+            .arg(repository.join("environments/general.lock.json"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--run-dir")
+            .arg(&run)
+            .arg("--request")
+            .arg(run.join("prompt.txt"))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mission = run.join("mission.md").display().to_string();
+    let rules = run.join("rules.md").display().to_string();
+    let ledger = run.join("ledger.json").display().to_string();
+    let bad_ledger = run.join("bad-ledger.json").display().to_string();
+
+    let ok = check(&[
+        "--mission",
+        &mission,
+        "--rules",
+        &rules,
+        "--ledger",
+        &ledger,
+        "--structured-summary",
+        "--trigger-percent",
+        "70",
+        "--recent-exchanges",
+        "2",
+    ]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Malformed ledger JSON fails preflight before contacting Docker or model.
+    assert!(!check(&["--ledger", &bad_ledger]).status.success());
+
+    // Read-only role rejects pinned ledger/update_ledger flags.
+    let ro = task()
+        .args([
+            "--check-inputs",
+            "--role",
+            "reviewer",
+            "--tool-backend",
+            "native",
+            "--mission",
+            &mission,
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .arg("--run-dir")
+        .arg(&run)
+        .arg("--request")
+        .arg(run.join("prompt.txt"))
+        .arg("--model-lock")
+        .arg(repository.join("models/framework-strata-gyro-m-fast-v2.lock.json"))
+        .output()
+        .unwrap();
+    assert!(!ro.status.success());
+}

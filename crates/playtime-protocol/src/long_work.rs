@@ -1,0 +1,1149 @@
+//! Verbatim long-work context (mission, standing rules, structured ledger),
+//! plain-code evidence verification, and structured summary checking.
+//!
+//! Pure, I/O-free contracts shared by `playtime-engine`, `playtime-protocol`,
+//! `playtime-harness`, `playtime-storage`, and `playtime-chat`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use playtime_core::{InvalidValue, Sha256Digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const MAX_MISSION_BYTES: usize = 16 * 1024;
+pub const MAX_RULES_BYTES: usize = 32 * 1024;
+pub const MAX_LEDGER_ITEMS: usize = 256;
+pub const MAX_LEDGER_ID_BYTES: usize = 64;
+pub const MAX_LEDGER_TEXT_BYTES: usize = 2048;
+pub const MAX_EVIDENCE_PER_ITEM: usize = 32;
+pub const MAX_OBSERVED_ENTRIES: usize = 2048;
+
+pub const PINNED_CONTEXT_PREFIX: &str = "Pinned long-work context (in force verbatim across compactions; ledger updates only via verified update_ledger):";
+
+pub const STRUCTURED_SUMMARY_SECTIONS: [&str; 7] = [
+    "Rules in force",
+    "Open items",
+    "Items done",
+    "Work in progress",
+    "Settled results",
+    "Open questions",
+    "Free notes",
+];
+
+pub const STRUCTURED_SUMMARY_INSTRUCTIONS: &str = "\
+Summarize the older conversation above so the agent can continue accurately from this summary plus the pinned mission, rules, and ledger.
+Reply with Markdown using these exact seven `## ` headings, keyed to ledger IDs:
+## Rules in force
+## Open items
+## Items done
+## Work in progress
+## Settled results
+## Open questions
+## Free notes
+
+Requirements:
+- Keep every open, in-progress, or blocked ledger ID listed under `## Open items` or `## Work in progress`.
+- Never list a `done` ledger ID under `## Open items` or `## Work in progress`; closed items stay closed.
+- Under `## Items done`, cite only exact verified evidence observed in the run (`ref:...`, `file:...`, `commit:...`, or exact commands that exited 0). Do not invent files, tests, or commits.
+- Under `## Work in progress`, include the owner when known and do not mark actions already completed in retained recent exchanges as still pending.
+- Keep `## Settled results` and `## Open questions` concrete and concise; use `none` when a section has no entries.
+- Do not call tools. Reply with the structured summary only.";
+
+fn sha256_digest(bytes: &[u8]) -> Sha256Digest {
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Sha256Digest::new(hex).expect("valid sha256 hex")
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerStatus {
+    Open,
+    InProgress,
+    Done,
+    Blocked,
+}
+
+impl LedgerStatus {
+    pub fn is_open(self) -> bool {
+        !matches!(self, Self::Done)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "open" => Ok(Self::Open),
+            "in_progress" => Ok(Self::InProgress),
+            "done" => Ok(Self::Done),
+            "blocked" => Ok(Self::Blocked),
+            other => Err(format!(
+                "invalid ledger status {other:?}; expected open, in_progress, done, or blocked"
+            )),
+        }
+    }
+}
+
+pub fn is_valid_ledger_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LEDGER_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerItem {
+    pub id: String,
+    pub title: String,
+    pub status: LedgerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+impl LedgerItem {
+    pub fn validate(&self) -> Result<(), InvalidValue> {
+        if !is_valid_ledger_id(&self.id) {
+            return Err(InvalidValue(
+                "ledger item id must be 1..64 ASCII letters, digits, '.', '_' or '-', starting with a letter or digit",
+            ));
+        }
+        if self.title.trim().is_empty() || self.title.len() > MAX_LEDGER_TEXT_BYTES {
+            return Err(InvalidValue(
+                "ledger item title must be nonempty and at most 2048 bytes",
+            ));
+        }
+        if let Some(owner) = &self.owner
+            && (owner.trim().is_empty() || owner.len() > MAX_LEDGER_TEXT_BYTES)
+        {
+            return Err(InvalidValue(
+                "ledger item owner must be nonempty and at most 2048 bytes",
+            ));
+        }
+        if let Some(notes) = &self.notes
+            && (notes.trim().is_empty() || notes.len() > MAX_LEDGER_TEXT_BYTES)
+        {
+            return Err(InvalidValue(
+                "ledger item notes must be nonempty and at most 2048 bytes",
+            ));
+        }
+        if self.evidence.len() > MAX_EVIDENCE_PER_ITEM
+            || self
+                .evidence
+                .iter()
+                .any(|e| e.trim().is_empty() || e.len() > MAX_LEDGER_TEXT_BYTES)
+        {
+            return Err(InvalidValue(
+                "ledger item evidence entries must be nonempty, at most 2048 bytes each, and at most 32 per item",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ledger {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub items: Vec<LedgerItem>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl Ledger {
+    pub fn validate(&self) -> Result<(), InvalidValue> {
+        if self.schema_version != LEDGER_SCHEMA_VERSION {
+            return Err(InvalidValue("unsupported ledger schema version"));
+        }
+        if self.items.len() > MAX_LEDGER_ITEMS {
+            return Err(InvalidValue("ledger exceeds 256 items"));
+        }
+        let mut seen = BTreeSet::new();
+        for item in &self.items {
+            item.validate()?;
+            if !seen.insert(item.id.as_str()) {
+                return Err(InvalidValue("duplicate ledger item id"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sha256(&self) -> Sha256Digest {
+        let bytes = serde_json::to_vec(self).expect("ledger serializes");
+        sha256_digest(&bytes)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&LedgerItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    pub fn open_ids(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| item.status.is_open())
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    pub fn done_ids(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| !item.status.is_open())
+            .map(|item| item.id.clone())
+            .collect()
+    }
+}
+
+/// Frozen starting long-work context bound into a run or session configuration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongWorkContext {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mission: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rules: String,
+    #[serde(default)]
+    pub ledger: Ledger,
+}
+
+impl LongWorkContext {
+    pub fn validate(&self) -> Result<(), InvalidValue> {
+        if self.mission.len() > MAX_MISSION_BYTES {
+            return Err(InvalidValue("long-work mission exceeds 16 KiB"));
+        }
+        if self.rules.len() > MAX_RULES_BYTES {
+            return Err(InvalidValue("long-work rules exceed 32 KiB"));
+        }
+        self.ledger.validate()?;
+        if self.mission.trim().is_empty()
+            && self.rules.trim().is_empty()
+            && self.ledger.items.is_empty()
+        {
+            return Err(InvalidValue(
+                "long-work context requires mission, rules, or at least one ledger item",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn in_force(&self, ledger_revision: u64) -> InForceDigests {
+        InForceDigests {
+            mission_sha256: (!self.mission.trim().is_empty())
+                .then(|| sha256_digest(self.mission.as_bytes())),
+            rules_sha256: (!self.rules.trim().is_empty())
+                .then(|| sha256_digest(self.rules.as_bytes())),
+            ledger_sha256: self.ledger.sha256(),
+            ledger_revision,
+            open_ids: self.ledger.open_ids(),
+            done_ids: self.ledger.done_ids(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InForceDigests {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_sha256: Option<Sha256Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_sha256: Option<Sha256Digest>,
+    pub ledger_sha256: Sha256Digest,
+    pub ledger_revision: u64,
+    pub open_ids: Vec<String>,
+    pub done_ids: Vec<String>,
+}
+
+/// Verified facts accumulated from controller-observed tool results within a
+/// run or resumable conversation. Used by plain-code evidence checks.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedEvidence {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub evidence_refs: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub files_written: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub passed_commands: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub commits: BTreeSet<String>,
+}
+
+fn insert_bounded(set: &mut BTreeSet<String>, value: String) {
+    if !value.is_empty() && set.len() < MAX_OBSERVED_ENTRIES {
+        set.insert(value);
+    }
+}
+
+pub fn normalize_file_path(path: &str) -> String {
+    let mut normalized = path.trim();
+    if let Some(rest) = normalized.strip_prefix("file:") {
+        normalized = rest.trim();
+    }
+    if let Some(rest) = normalized.strip_prefix("/work/") {
+        normalized = rest;
+    }
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized.to_owned()
+}
+
+fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_hex_commit(token: &str) -> bool {
+    (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_commits_from_output(text: &str) -> Vec<String> {
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((head, _)) = rest.split_once(']')
+            && let Some(sha) = head.split_whitespace().last()
+            && is_hex_commit(sha)
+        {
+            commits.push(sha.to_ascii_lowercase());
+        }
+    }
+    commits
+}
+
+impl ObservedEvidence {
+    pub fn validate(&self) -> Result<(), InvalidValue> {
+        let valid_set = |set: &BTreeSet<String>| {
+            set.len() <= MAX_OBSERVED_ENTRIES
+                && set.iter().all(|s| !s.is_empty() && s.len() <= 4096)
+        };
+        if !valid_set(&self.evidence_refs)
+            || !valid_set(&self.files_written)
+            || !valid_set(&self.passed_commands)
+            || !valid_set(&self.commits)
+        {
+            return Err(InvalidValue("observed evidence exceeds allowed bounds"));
+        }
+        Ok(())
+    }
+
+    pub fn observe_tool_result(&mut self, tool_name: &str, arguments: &Value, original: &Value) {
+        if original.get("error").is_some() {
+            return;
+        }
+        match tool_name {
+            "write_file" => {
+                if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                    let norm = normalize_file_path(path);
+                    insert_bounded(&mut self.files_written, norm);
+                }
+            }
+            "exec" => {
+                let exit_code = original.get("exit_code").and_then(Value::as_i64);
+                let timed_out = original
+                    .get("timed_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if exit_code == Some(0) && !timed_out {
+                    if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+                        let norm = normalize_command(cmd);
+                        insert_bounded(&mut self.passed_commands, norm);
+                    }
+                    if let Some(ev_ref) = original.get("evidence_log_path").and_then(Value::as_str)
+                    {
+                        insert_bounded(&mut self.evidence_refs, ev_ref.trim().to_owned());
+                    }
+                    for key in ["stdout", "stderr", "output"] {
+                        if let Some(out) = original.get(key).and_then(Value::as_str) {
+                            for sha in extract_commits_from_output(out) {
+                                insert_bounded(&mut self.commits, sha);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn matches_commit(&self, sha: &str) -> bool {
+        let lower = sha.to_ascii_lowercase();
+        is_hex_commit(&lower)
+            && self
+                .commits
+                .iter()
+                .any(|known| known.starts_with(&lower) || lower.starts_with(known.as_str()))
+    }
+
+    pub fn verify_citation(
+        &self,
+        citation: &str,
+        already_verified: &BTreeSet<String>,
+    ) -> Result<&'static str, String> {
+        let trimmed = citation.trim();
+        if trimmed.is_empty() {
+            return Err("evidence entry must be nonempty".into());
+        }
+        if already_verified.contains(trimmed) {
+            return Ok("existing");
+        }
+        if let Some(rest) = trimmed.strip_prefix("ref:") {
+            let key = rest.trim();
+            return if self.evidence_refs.contains(key) {
+                Ok("ref")
+            } else {
+                Err(format!(
+                    "unverified evidence reference {trimmed:?}: not an exit-0 evidence_log_path from this session"
+                ))
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix("file:") {
+            let norm = normalize_file_path(rest);
+            return if !norm.is_empty() && self.files_written.contains(&norm) {
+                Ok("file")
+            } else {
+                Err(format!(
+                    "unverified file evidence {trimmed:?}: path was not successfully written via write_file in this session"
+                ))
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix("cmd:") {
+            let norm = normalize_command(rest);
+            return if !norm.is_empty() && self.passed_commands.contains(&norm) {
+                Ok("cmd")
+            } else {
+                Err(format!(
+                    "unverified command evidence {trimmed:?}: command did not exit 0 in this session"
+                ))
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix("commit:") {
+            let sha = rest.trim();
+            return if self.matches_commit(sha) {
+                Ok("commit")
+            } else {
+                Err(format!(
+                    "unverified commit evidence {trimmed:?}: commit SHA not observed in exit-0 command output in this session"
+                ))
+            };
+        }
+        // Unprefixed citation: exact match against observed refs, written files, passed commands, or commits.
+        if self.evidence_refs.contains(trimmed) {
+            return Ok("ref");
+        }
+        let norm_file = normalize_file_path(trimmed);
+        if !norm_file.is_empty() && self.files_written.contains(&norm_file) {
+            return Ok("file");
+        }
+        let norm_cmd = normalize_command(trimmed);
+        if !norm_cmd.is_empty() && self.passed_commands.contains(&norm_cmd) {
+            return Ok("cmd");
+        }
+        if self.matches_commit(trimmed) {
+            return Ok("commit");
+        }
+        Err(format!(
+            "unverified evidence {trimmed:?}: cite an exit-0 evidence_log_path (`ref:...`), a write_file path (`file:...`), an exit-0 command (`cmd:...`), or an observed commit (`commit:...`)"
+        ))
+    }
+}
+
+/// Live mutable long-work state persisted across compactions and conversation turns.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongWorkState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mission: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rules: String,
+    pub ledger: Ledger,
+    pub ledger_revision: u64,
+    #[serde(default)]
+    pub observed: ObservedEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerUpdateRequest {
+    pub id: String,
+    pub status: LedgerStatus,
+    pub title: Option<String>,
+    pub owner: Option<String>,
+    pub evidence: Vec<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LedgerUpdateOutcome {
+    pub previous_status: Option<LedgerStatus>,
+    pub item: LedgerItem,
+    pub verified_evidence: Vec<Value>,
+    pub in_force: InForceDigests,
+}
+
+impl LongWorkState {
+    pub fn from_context(context: &LongWorkContext) -> Self {
+        Self {
+            mission: context.mission.clone(),
+            rules: context.rules.clone(),
+            ledger: context.ledger.clone(),
+            ledger_revision: 0,
+            observed: ObservedEvidence::default(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), InvalidValue> {
+        LongWorkContext {
+            mission: self.mission.clone(),
+            rules: self.rules.clone(),
+            ledger: self.ledger.clone(),
+        }
+        .validate()?;
+        self.observed.validate()
+    }
+
+    pub fn in_force(&self) -> InForceDigests {
+        InForceDigests {
+            mission_sha256: (!self.mission.trim().is_empty())
+                .then(|| sha256_digest(self.mission.as_bytes())),
+            rules_sha256: (!self.rules.trim().is_empty())
+                .then(|| sha256_digest(self.rules.as_bytes())),
+            ledger_sha256: self.ledger.sha256(),
+            ledger_revision: self.ledger_revision,
+            open_ids: self.ledger.open_ids(),
+            done_ids: self.ledger.done_ids(),
+        }
+    }
+
+    pub fn all_ledger_evidence(&self) -> BTreeSet<String> {
+        self.ledger
+            .items
+            .iter()
+            .flat_map(|item| item.evidence.iter().cloned())
+            .collect()
+    }
+
+    pub fn render_pinned_message(&self) -> String {
+        let mut out = String::from(PINNED_CONTEXT_PREFIX);
+        if !self.mission.trim().is_empty() {
+            out.push_str("\n\n## Mission\n");
+            out.push_str(self.mission.trim_end());
+        }
+        if !self.rules.trim().is_empty() {
+            out.push_str("\n\n## Standing Rules\n");
+            out.push_str(self.rules.trim_end());
+        }
+        out.push_str(&format!(
+            "\n\n## Ledger (revision {})\n",
+            self.ledger_revision
+        ));
+        if self.ledger.items.is_empty() {
+            out.push_str("(no ledger items yet; use update_ledger to add and track work items)");
+        } else {
+            for item in &self.ledger.items {
+                out.push_str(&format!(
+                    "- [{}] ({}) {}",
+                    item.id,
+                    item.status.as_str(),
+                    item.title
+                ));
+                if let Some(owner) = &item.owner {
+                    out.push_str(&format!(" | owner: {owner}"));
+                }
+                if !item.evidence.is_empty() {
+                    out.push_str(&format!(" | evidence: {}", item.evidence.join(", ")));
+                }
+                if let Some(notes) = &item.notes {
+                    out.push_str(&format!(" | notes: {notes}"));
+                }
+                out.push('\n');
+            }
+            if out.ends_with('\n') {
+                out.pop();
+            }
+        }
+        out
+    }
+
+    pub fn apply_update(
+        &mut self,
+        request: &LedgerUpdateRequest,
+    ) -> Result<LedgerUpdateOutcome, String> {
+        if !is_valid_ledger_id(&request.id) {
+            return Err(
+                "invalid ledger id: use 1..64 ASCII letters, digits, '.', '_' or '-', starting with a letter or digit"
+                    .into(),
+            );
+        }
+        let existing_index = self
+            .ledger
+            .items
+            .iter()
+            .position(|item| item.id == request.id);
+        let existing = existing_index.map(|idx| &self.ledger.items[idx]);
+
+        // Strict append-only closure rule: closed (`done`) items cannot be reopened or modified by the worker.
+        if let Some(prev) = existing
+            && prev.status == LedgerStatus::Done
+        {
+            return Err(format!(
+                "ledger item '{}' is already done and cannot be reopened or altered by the worker; create a new follow-up ID referencing '{}' in notes instead",
+                request.id, request.id
+            ));
+        }
+
+        let already_verified: BTreeSet<String> = existing
+            .map(|item| item.evidence.iter().cloned().collect())
+            .unwrap_or_default();
+
+        let mut verified_evidence = Vec::new();
+        let mut merged_evidence: Vec<String> = existing
+            .map(|item| item.evidence.clone())
+            .unwrap_or_default();
+        for entry in &request.evidence {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_LEDGER_TEXT_BYTES {
+                return Err("evidence entry must be nonempty and at most 2048 bytes".into());
+            }
+            let kind = self.observed.verify_citation(trimmed, &already_verified)?;
+            verified_evidence.push(json!({"citation": trimmed, "verified_as": kind}));
+            if !merged_evidence.iter().any(|existing| existing == trimmed) {
+                merged_evidence.push(trimmed.to_owned());
+            }
+        }
+        if merged_evidence.len() > MAX_EVIDENCE_PER_ITEM {
+            return Err(format!(
+                "ledger item '{}' would exceed {} evidence entries",
+                request.id, MAX_EVIDENCE_PER_ITEM
+            ));
+        }
+        if request.status == LedgerStatus::Done && merged_evidence.is_empty() {
+            return Err(format!(
+                "closing ledger item '{}' as done requires at least one verified evidence citation from this session",
+                request.id
+            ));
+        }
+
+        let title = match (&request.title, existing) {
+            (Some(title), _) => {
+                let trimmed = title.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_LEDGER_TEXT_BYTES {
+                    return Err("ledger title must be nonempty and at most 2048 bytes".into());
+                }
+                trimmed.to_owned()
+            }
+            (None, Some(prev)) => prev.title.clone(),
+            (None, None) => {
+                return Err(format!(
+                    "adding new ledger item '{}' requires a nonempty title",
+                    request.id
+                ));
+            }
+        };
+        let owner = match (&request.owner, existing) {
+            (Some(owner), _) => {
+                let trimmed = owner.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_LEDGER_TEXT_BYTES {
+                    return Err("ledger owner must be nonempty and at most 2048 bytes".into());
+                }
+                Some(trimmed.to_owned())
+            }
+            (None, Some(prev)) => prev.owner.clone(),
+            (None, None) => None,
+        };
+        let notes = match (&request.notes, existing) {
+            (Some(notes), _) => {
+                let trimmed = notes.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_LEDGER_TEXT_BYTES {
+                    return Err("ledger notes must be nonempty and at most 2048 bytes".into());
+                }
+                Some(trimmed.to_owned())
+            }
+            (None, Some(prev)) => prev.notes.clone(),
+            (None, None) => None,
+        };
+
+        if existing_index.is_none() && self.ledger.items.len() >= MAX_LEDGER_ITEMS {
+            return Err(format!(
+                "ledger already has maximum {MAX_LEDGER_ITEMS} items"
+            ));
+        }
+
+        let previous_status = existing.map(|item| item.status);
+        let updated = LedgerItem {
+            id: request.id.clone(),
+            title,
+            status: request.status,
+            owner,
+            evidence: merged_evidence,
+            notes,
+        };
+        if let Some(idx) = existing_index {
+            self.ledger.items[idx] = updated.clone();
+        } else {
+            self.ledger.items.push(updated.clone());
+        }
+        self.ledger_revision += 1;
+        let in_force = self.in_force();
+        Ok(LedgerUpdateOutcome {
+            previous_status,
+            item: updated,
+            verified_evidence,
+            in_force,
+        })
+    }
+}
+
+/// JSON schema definition for the controller-owned `update_ledger` tool.
+pub fn update_ledger_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "update_ledger",
+            "description": "Add or update a tracked item in the pinned long-work ledger. Closing an item (`status: \"done\"`) requires verified evidence citations from this session (`ref:<evidence_log_path>`, `file:<written_path>`, `cmd:<exit_0_command>`, or `commit:<sha>`). Closed items cannot be reopened; add a new follow-up ID instead.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "status": {"type": "string", "enum": ["open", "in_progress", "done", "blocked"]},
+                    "title": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "evidence": {"type": "array", "items": {"type": "string"}},
+                    "notes": {"type": "string"}
+                },
+                "required": ["id", "status"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub fn parse_ledger_update_arguments(arguments: &Value) -> Result<LedgerUpdateRequest, String> {
+    let obj = arguments
+        .as_object()
+        .ok_or_else(|| "update_ledger arguments must be a JSON object".to_owned())?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "update_ledger requires string id".to_owned())?
+        .trim()
+        .to_owned();
+    let status = LedgerStatus::parse(
+        obj.get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "update_ledger requires string status".to_owned())?,
+    )?;
+    let title = obj.get("title").and_then(Value::as_str).map(str::to_owned);
+    let owner = obj.get("owner").and_then(Value::as_str).map(str::to_owned);
+    let notes = obj.get("notes").and_then(Value::as_str).map(str::to_owned);
+    let evidence = match obj.get("evidence") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "update_ledger evidence entries must be strings".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("update_ledger evidence must be an array of strings".into()),
+    };
+    Ok(LedgerUpdateRequest {
+        id,
+        status,
+        title,
+        owner,
+        evidence,
+        notes,
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SummaryCheckReport {
+    pub ok: bool,
+    pub missing_sections: Vec<String>,
+    pub missing_open_ids: Vec<String>,
+    pub reopened_closed_ids: Vec<String>,
+    pub unverified_evidence: Vec<String>,
+}
+
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+fn contains_whole_id(haystack: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let id_bytes = id.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(id) {
+        let pos = start + offset;
+        let end = pos + id_bytes.len();
+        let left_ok = pos == 0 || !is_id_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_id_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_reopened_closed_id(section_body: &str, id: &str) -> bool {
+    const REFERENCE_PREFIXES: [&str; 6] = [
+        "follow-up to ",
+        "followup to ",
+        "after ",
+        "replaces ",
+        "supersedes ",
+        "from ",
+    ];
+    for line in section_body.lines() {
+        let lower = line.to_ascii_lowercase();
+        let id_lower = id.to_ascii_lowercase();
+        let mut start = 0;
+        let bytes = line.as_bytes();
+        while let Some(offset) = lower[start..].find(&id_lower) {
+            let pos = start + offset;
+            let end = pos + id.len();
+            let left_ok = pos == 0 || !is_id_byte(bytes[pos - 1]);
+            let right_ok = end == bytes.len() || !is_id_byte(bytes[end]);
+            if left_ok && right_ok {
+                let prefix = lower[..pos].trim_end_matches(['`', '[', '(']);
+                let is_reference = REFERENCE_PREFIXES
+                    .iter()
+                    .any(|marker| prefix.ends_with(marker));
+                if !is_reference {
+                    return true;
+                }
+            }
+            start = pos + 1;
+        }
+    }
+    false
+}
+
+fn canonical_section_name(heading: &str) -> Option<&'static str> {
+    let cleaned = heading
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_end_matches(':')
+        .trim();
+    STRUCTURED_SUMMARY_SECTIONS
+        .iter()
+        .copied()
+        .find(|expected| expected.eq_ignore_ascii_case(cleaned))
+}
+
+fn parse_summary_sections(summary: &str) -> BTreeMap<&'static str, String> {
+    let mut sections: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut current: Option<&'static str> = None;
+    for line in summary.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#')
+            && let Some(name) = canonical_section_name(trimmed)
+        {
+            current = Some(name);
+            sections.entry(name).or_default();
+            continue;
+        }
+        if let Some(name) = current {
+            let entry = sections.entry(name).or_default();
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(line);
+        }
+    }
+    sections
+}
+
+fn extract_explicit_evidence_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+            )
+        });
+        let cleaned = cleaned.trim_end_matches('.');
+        if cleaned.is_empty() {
+            continue;
+        }
+        let is_prefixed = cleaned.starts_with("ref:")
+            || cleaned.starts_with("file:")
+            || cleaned.starts_with("commit:");
+        let is_tool_ref = cleaned.starts_with("tool-") && cleaned.ends_with(".json");
+        if (is_prefixed || is_tool_ref) && seen.insert(cleaned.to_owned()) {
+            tokens.push(cleaned.to_owned());
+        }
+    }
+    tokens
+}
+
+/// Deterministic plain-code check of a structured compaction summary against
+/// the live pinned ledger and session-observed facts.
+pub fn check_structured_summary(
+    summary: &str,
+    state: Option<&LongWorkState>,
+) -> SummaryCheckReport {
+    let sections = parse_summary_sections(summary);
+    let missing_sections: Vec<String> = STRUCTURED_SUMMARY_SECTIONS
+        .iter()
+        .filter(|name| !sections.contains_key(*name))
+        .map(|name| (*name).to_owned())
+        .collect();
+
+    let mut missing_open_ids = Vec::new();
+    let mut reopened_closed_ids = Vec::new();
+    let mut unverified_evidence = Vec::new();
+
+    if let Some(state) = state {
+        for item in &state.ledger.items {
+            if item.status.is_open() && !contains_whole_id(summary, &item.id) {
+                missing_open_ids.push(item.id.clone());
+            }
+        }
+
+        let active_bodies: Vec<&str> = ["Open items", "Work in progress"]
+            .iter()
+            .filter_map(|name| sections.get(name).map(String::as_str))
+            .collect();
+        for item in &state.ledger.items {
+            if item.status == LedgerStatus::Done
+                && active_bodies
+                    .iter()
+                    .any(|body| contains_reopened_closed_id(body, &item.id))
+            {
+                reopened_closed_ids.push(item.id.clone());
+            }
+        }
+
+        if let Some(done_body) = sections.get("Items done") {
+            let verified_on_ledger = state.all_ledger_evidence();
+            for token in extract_explicit_evidence_tokens(done_body) {
+                if state
+                    .observed
+                    .verify_citation(&token, &verified_on_ledger)
+                    .is_err()
+                {
+                    unverified_evidence.push(token);
+                }
+            }
+        }
+    }
+
+    let ok = missing_sections.is_empty()
+        && missing_open_ids.is_empty()
+        && reopened_closed_ids.is_empty()
+        && unverified_evidence.is_empty();
+    SummaryCheckReport {
+        ok,
+        missing_sections,
+        missing_open_ids,
+        reopened_closed_ids,
+        unverified_evidence,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_state() -> LongWorkState {
+        let ctx = LongWorkContext {
+            mission: "Ship telemetry repair safely.".into(),
+            rules: "SR1: Preserve input order.\nSR2: Do not touch frozen tests.".into(),
+            ledger: Ledger {
+                schema_version: 1,
+                items: vec![
+                    LedgerItem {
+                        id: "L1".into(),
+                        title: "Fix ingest parser".into(),
+                        status: LedgerStatus::Open,
+                        owner: Some("worker".into()),
+                        evidence: Vec::new(),
+                        notes: None,
+                    },
+                    LedgerItem {
+                        id: "L2".into(),
+                        title: "Write answers".into(),
+                        status: LedgerStatus::Open,
+                        owner: None,
+                        evidence: Vec::new(),
+                        notes: None,
+                    },
+                ],
+            },
+        };
+        ctx.validate().unwrap();
+        LongWorkState::from_context(&ctx)
+    }
+
+    #[test]
+    fn closing_requires_observed_evidence_and_closed_items_stay_closed() {
+        let mut state = sample_state();
+        // Fabricated result.txt must be rejected (2026-10-22 failure mode).
+        let err = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["file:result.txt".into()],
+                notes: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("unverified file evidence"), "{err}");
+
+        // Failed command does not count as evidence.
+        state.observed.observe_tool_result(
+            "exec",
+            &json!({"command": "pytest -q"}),
+            &json!({"exit_code": 1, "timed_out": false, "evidence_log_path": "tool-aaa-1.json"}),
+        );
+        let err = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["ref:tool-aaa-1.json".into()],
+                notes: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("unverified"), "{err}");
+
+        // Passing write_file and exit-0 exec verify closure.
+        state.observed.observe_tool_result(
+            "write_file",
+            &json!({"path": "/work/ingest.py", "content": "ok"}),
+            &json!({"bytes": 2}),
+        );
+        state.observed.observe_tool_result(
+            "exec",
+            &json!({"command": "pytest -q"}),
+            &json!({"exit_code": 0, "timed_out": false, "stdout": "[main 9f17b10] fix", "evidence_log_path": "tool-aaa-2.json"}),
+        );
+        let out = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec![
+                    "file:ingest.py".into(),
+                    "ref:tool-aaa-2.json".into(),
+                    "commit:9f17b10".into(),
+                ],
+                notes: Some("verified".into()),
+            })
+            .unwrap();
+        assert_eq!(out.in_force.ledger_revision, 1);
+        assert_eq!(out.in_force.done_ids, vec!["L1"]);
+        assert_eq!(out.in_force.open_ids, vec!["L2"]);
+
+        // Reopening a done item is strictly rejected.
+        let err = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::InProgress,
+                title: None,
+                owner: None,
+                evidence: Vec::new(),
+                notes: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("cannot be reopened"), "{err}");
+    }
+
+    #[test]
+    fn structured_summary_check_catches_dropped_came_back_and_invented() {
+        let mut state = sample_state();
+        state.observed.observe_tool_result(
+            "write_file",
+            &json!({"path": "ingest.py", "content": "ok"}),
+            &json!({"bytes": 2}),
+        );
+        state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["file:ingest.py".into()],
+                notes: None,
+            })
+            .unwrap();
+
+        let good = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: Write answers
+## Items done
+- L1: Fix ingest parser (`file:ingest.py`)
+## Work in progress
+- none
+## Settled results
+- ingest.py fixed
+## Open questions
+- none
+## Free notes
+- none";
+        let report = check_structured_summary(good, Some(&state));
+        assert!(report.ok, "{report:?}");
+
+        let bad = "\
+## Rules in force
+- SR1
+## Open items
+- L1: redo ingest parser
+## Items done
+- L1: (`file:result.txt`, `ref:tool-deadbeef-9.json`)
+## Work in progress
+- none
+## Settled results
+- none
+## Open questions
+- none";
+        let report = check_structured_summary(bad, Some(&state));
+        assert!(!report.ok);
+        assert_eq!(report.missing_sections, vec!["Free notes"]);
+        assert_eq!(report.missing_open_ids, vec!["L2"]);
+        assert_eq!(report.reopened_closed_ids, vec!["L1"]);
+        assert_eq!(
+            report.unverified_evidence,
+            vec!["file:result.txt", "ref:tool-deadbeef-9.json"]
+        );
+    }
+}

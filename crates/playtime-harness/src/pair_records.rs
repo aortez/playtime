@@ -81,6 +81,9 @@ pub fn extract_session(path: impl AsRef<Path>) -> io::Result<PairBundle> {
         model: Some(config.model.as_str().to_owned()),
     });
     extractor.set_window(config.execution.limits.context_tokens.get());
+    if let Some(long_work) = &config.compaction.long_work {
+        extractor.set_in_force(serde_json::to_value(long_work.in_force(0)).map_err(invalid)?);
+    }
 
     let mut batches: Vec<EventBatch> = directory
         .names()?
@@ -252,6 +255,7 @@ mod tests {
                 summary_tokens: NonZeroU64::new(1_024).unwrap(),
                 instructions: "Summarize earlier work cleanly.".into(),
                 allow_finish_run: false,
+                ..Default::default()
             },
         }
     }
@@ -402,6 +406,181 @@ mod tests {
         assert_eq!(rec.kept.messages.len(), 1);
         assert_eq!(bundle.messages.len(), 1);
         assert_eq!(bundle.messages[0].text, "Inspect alpha.txt and summarize.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_in_force_and_summary_check_from_long_work_session() {
+        use playtime_protocol::long_work::{Ledger, LedgerItem, LedgerStatus, LongWorkContext};
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-harness-long-work-{}-{}",
+            std::process::id(),
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let session_dir = dir.join("ptw-longwork");
+
+        let mut cfg = test_config();
+        cfg.compaction.long_work = Some(LongWorkContext {
+            mission: "Ship SMB audit cleanly.".into(),
+            rules: "SR1: Keep data out of Git.".into(),
+            ledger: Ledger {
+                schema_version: 1,
+                items: vec![
+                    LedgerItem {
+                        id: "L1".into(),
+                        title: "Write notes".into(),
+                        status: LedgerStatus::Open,
+                        owner: Some("worker".into()),
+                        evidence: Vec::new(),
+                        notes: None,
+                    },
+                    LedgerItem {
+                        id: "L2".into(),
+                        title: "Final check".into(),
+                        status: LedgerStatus::Open,
+                        owner: Some("worker".into()),
+                        evidence: Vec::new(),
+                        notes: None,
+                    },
+                ],
+            },
+        });
+        cfg.compaction.structured_summary = true;
+
+        let session = crate::Session::create(&session_dir, cfg).unwrap();
+        let mut turn = session
+            .begin("Inspect alpha.txt and update ledger.".into(), FixedIds, 0)
+            .unwrap();
+
+        let mut now = 0u64;
+        let mut work_calls = 0usize;
+        while let Some(effect) = turn.pending().cloned() {
+            turn.advance(
+                now,
+                Input::Dispatched {
+                    effect_id: effect.id,
+                },
+            )
+            .unwrap();
+            now += 100;
+            let outcome = match &effect.kind {
+                EffectKind::StartWorkspace => Outcome::WorkspaceStarted,
+                EffectKind::Model(req) if req.purpose == RequestPurpose::Compaction => {
+                    Outcome::ModelCompleted {
+                        response: ModelResponse {
+                            message: json!({
+                                "role": "assistant",
+                                "content": "## Rules in force\n- SR1\n## Open items\n- L2: Final check\n## Items done\n- L1 (`file:notes.txt`)\n## Work in progress\n- none\n## Settled results\n- notes written\n## Open questions\n- none\n## Free notes\n- none"
+                            }),
+                            done: true,
+                            generated_tokens: Some(64),
+                            prompt_tokens: Some(9_000),
+                        },
+                        finish_reason: "stop".into(),
+                    }
+                }
+                EffectKind::Model(_) => {
+                    work_calls += 1;
+                    let (msg, prompt_tokens) = match work_calls {
+                        1 => (
+                            json!({
+                                "role": "assistant",
+                                "content": "Writing notes.",
+                                "tool_calls": [{
+                                    "function": {
+                                        "name": "write_file",
+                                        "arguments": {"path": "/work/notes.txt", "content": "done\n"}
+                                    }
+                                }]
+                            }),
+                            Some(3_000),
+                        ),
+                        2 => (
+                            json!({
+                                "role": "assistant",
+                                "content": "Closing L1.",
+                                "tool_calls": [{
+                                    "function": {
+                                        "name": "update_ledger",
+                                        "arguments": {
+                                            "id": "L1",
+                                            "status": "done",
+                                            "evidence": ["file:notes.txt"]
+                                        }
+                                    }
+                                }]
+                            }),
+                            Some(4_000),
+                        ),
+                        3 => (
+                            json!({
+                                "role": "assistant",
+                                "content": "Running inspection.",
+                                "tool_calls": [{
+                                    "function": {
+                                        "name": "exec",
+                                        "arguments": {"command": "cat /work/alpha.txt"}
+                                    }
+                                }]
+                            }),
+                            Some(18_000),
+                        ),
+                        _ => (
+                            json!({
+                                "role": "assistant",
+                                "content": "All checks complete."
+                            }),
+                            Some(5_000),
+                        ),
+                    };
+                    Outcome::ModelCompleted {
+                        response: ModelResponse {
+                            message: msg,
+                            done: true,
+                            generated_tokens: Some(30),
+                            prompt_tokens,
+                        },
+                        finish_reason: "stop".into(),
+                    }
+                }
+                EffectKind::Tool(tool) => {
+                    let result = if tool.name == "write_file" {
+                        json!({"path": "/work/notes.txt", "bytes": 5})
+                    } else {
+                        json!({"exit_code": 0, "stdout": "alpha\n".repeat(400), "stderr": ""})
+                    };
+                    Outcome::Tool(result)
+                }
+                EffectKind::Cleanup => Outcome::Cleaned(vec![]),
+                _ => unreachable!("unexpected chat effect"),
+            };
+            turn.advance(
+                now,
+                Input::Complete {
+                    effect_id: effect.id,
+                    outcome,
+                },
+            )
+            .unwrap();
+        }
+        let session = turn.finish().unwrap();
+        assert_eq!(session.long_work_state().unwrap().ledger_revision, 1);
+
+        let bundle = extract_session(&session_dir).unwrap();
+        assert_eq!(bundle.records.len(), 1);
+        let in_force = bundle.records[0]
+            .in_force
+            .as_ref()
+            .expect("in_force populated on pair record");
+        assert!(in_force["mission_sha256"].as_str().is_some());
+        assert!(in_force["rules_sha256"].as_str().is_some());
+        assert!(in_force["ledger_sha256"].as_str().is_some());
+        assert_eq!(in_force["ledger_revision"], 1);
+        assert_eq!(in_force["done_ids"], json!(["L1"]));
+        assert_eq!(in_force["open_ids"], json!(["L2"]));
+        assert_eq!(in_force["summary_check"]["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

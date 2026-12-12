@@ -45,9 +45,14 @@ pub(crate) struct Boundary {
 
 impl ConversationConfig {
     pub fn tools(&self) -> Vec<serde_json::Value> {
-        self.execution
+        let mut tools = self
+            .execution
             .tool_profile
-            .tools(self.compaction.allow_finish_run)
+            .tools(self.compaction.allow_finish_run);
+        if self.compaction.long_work.is_some() {
+            tools.push(playtime_protocol::long_work::update_ledger_tool_schema());
+        }
+        tools
     }
     pub fn recorded_compaction(&self) -> serde_json::Value {
         if self.schema_version == 1 {
@@ -126,6 +131,20 @@ impl ConversationConfig {
     pub fn initial_context(&self, input: &str) -> Result<(u64, u64), InvalidValue> {
         let runtime = self.runtime(input, None)?;
         crate::policy::Policy::initial_context(runtime.compaction.as_ref().unwrap())
+    }
+
+    /// Preflight check for new conversations that catches both oversized initial
+    /// input and reserve-cliff budgets where `context_tokens - work_reserve`
+    /// cannot hold one `output_bytes` tool result.
+    pub fn check_headroom(&self, input: &str) -> Result<(u64, u64), String> {
+        let (size, limit) = self.initial_context(input).map_err(|e| e.0.to_owned())?;
+        crate::compaction::check_compaction_headroom(
+            &self.execution.limits,
+            &self.compaction,
+            size,
+            limit,
+        )?;
+        Ok((size, limit))
     }
 
     pub(crate) fn runtime(

@@ -141,6 +141,12 @@ impl Session {
         self.checkpoint.as_ref()
     }
 
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.checkpoint
+            .as_ref()
+            .and_then(|saved| saved.history.long_work.as_ref())
+    }
+
     pub fn begin<I: IdSource>(mut self, input: String, ids: I, now_ms: u64) -> io::Result<Turn<I>> {
         let run_id =
             RunId::new(format!("turn-{}", Token::generate()?.expose())).map_err(invalid)?;
@@ -218,6 +224,9 @@ impl<I: IdSource> Turn<I> {
     }
     pub fn id(&self) -> &RunId {
         &self.run_id
+    }
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.controller.long_work_state()
     }
 
     pub fn advance(&mut self, now_ms: u64, input: Input) -> io::Result<()> {

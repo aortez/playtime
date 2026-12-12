@@ -84,6 +84,18 @@ struct Args {
     tokens_per_call: u64,
     #[arg(long, default_value_t = worker::DEFAULT_MODEL_SECONDS)]
     model_seconds: u64,
+    #[arg(long)]
+    mission: Option<PathBuf>,
+    #[arg(long)]
+    rules: Option<PathBuf>,
+    #[arg(long)]
+    ledger: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    structured_summary: bool,
+    #[arg(long)]
+    trigger_percent: Option<u8>,
+    #[arg(long)]
+    recent_exchanges: Option<u8>,
 }
 
 struct Events {
@@ -366,6 +378,14 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             "repair turns and caller deadlines belong to contract and read-only invocations".into(),
         );
     }
+    if kind == Kind::Readonly
+        && (args.mission.is_some() || args.rules.is_some() || args.ledger.is_some())
+    {
+        return Err(
+            "pinned mission/rules/ledger with update_ledger belong to worker or contract invocations"
+                .into(),
+        );
+    }
     if args.repair_turns > contract::MAX_REPAIR_TURNS {
         return Err("at most one repair turn is supported".into());
     }
@@ -454,8 +474,46 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     if resume && !session_path.join("config.json").exists() {
         return Err("saved worker session unavailable; no automatic fresh fallback".into());
     }
+    let mission_path = args.mission.map(|p| p.canonicalize()).transpose()?;
+    let rules_path = args.rules.map(|p| p.canonicalize()).transpose()?;
+    let ledger_path = args.ledger.map(|p| p.canonicalize()).transpose()?;
+    let long_work = if mission_path.is_some() || rules_path.is_some() || ledger_path.is_some() {
+        let mission = match &mission_path {
+            Some(path) => String::from_utf8(playtime_local::read_private(
+                path,
+                playtime_protocol::long_work::MAX_MISSION_BYTES as u64,
+            )?)?,
+            None => String::new(),
+        };
+        let rules = match &rules_path {
+            Some(path) => String::from_utf8(playtime_local::read_private(
+                path,
+                playtime_protocol::long_work::MAX_RULES_BYTES as u64,
+            )?)?,
+            None => String::new(),
+        };
+        let ledger = match &ledger_path {
+            Some(path) => {
+                let bytes = playtime_local::read_private(path, 256 * 1024)?;
+                serde_json::from_slice::<playtime_protocol::long_work::Ledger>(&bytes)?
+            }
+            None => playtime_protocol::long_work::Ledger::default(),
+        };
+        let ctx = playtime_protocol::long_work::LongWorkContext {
+            mission,
+            rules,
+            ledger,
+        };
+        ctx.validate()?;
+        Some(ctx)
+    } else {
+        None
+    };
     let mut protected = vec![run_dir.clone(), request, model_path.clone()];
     protected.extend(contract_path);
+    protected.extend(mission_path);
+    protected.extend(rules_path);
+    protected.extend(ledger_path);
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&model_path)?)?;
     let limits = ProjectLimits {
         nano_cpus: 2_000_000_000,
@@ -513,6 +571,23 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         args.tokens_per_call,
         args.model_seconds,
     )?;
+    let has_long_work = long_work.is_some();
+    let structured_summary = args.structured_summary || has_long_work;
+    let config = if has_long_work
+        || args.structured_summary
+        || args.trigger_percent.is_some()
+        || args.recent_exchanges.is_some()
+    {
+        worker::with_long_work(
+            config,
+            long_work,
+            args.structured_summary,
+            args.trigger_percent,
+            args.recent_exchanges,
+        )?
+    } else {
+        config
+    };
     // A saved session resumes under the binding it was saved with, and only with
     // the limits this invocation sets.
     let config = if resume {
@@ -529,13 +604,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     // has acquired the model. The same rule here refuses it before anything starts,
     // and says by how much. A resumed session keeps the context it began with.
     if !resume {
-        let (size, limit) = config.initial_context(&prompt)?;
-        if size >= limit {
-            return Err(format!(
-                "initial context is {size} encoded bytes of instructions, request and tools, and must be under {limit}: until the model has replied once, each byte counts as a token, and one reply must still fit below the compaction trigger and inside the context's reserves"
-            )
-            .into());
-        }
+        config.check_headroom(&prompt)?;
     }
     let execution = native_workspace
         .as_ref()
@@ -684,7 +753,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     // only when the caller offered one, so other invocations keep their bytes.
     let reported = kind == Kind::Contract || (kind == Kind::Readonly && args.repair_turns > 0);
     // The completed session keeps its lock until the terminal receipt is written.
-    let (result, _session) = loop {
+    let (result, session) = loop {
         let cleanup = completed.result.cleanup;
         if completed.result.reason != playtime_core::StopReason::AgentFinished
             || cleanup != playtime_protocol::events::CleanupOutcome::Complete
@@ -800,6 +869,15 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         };
         completed = turn(session, correction, effects.clone(), &log, &cancel).await?;
     };
+    if let Some(turn_id) = result.get("turn_id").and_then(Value::as_str) {
+        worker::save_long_work_artifacts(
+            &records,
+            &session_path,
+            turn_id,
+            session.long_work_state(),
+            structured_summary,
+        )?;
+    }
     records.write_new(
         &format!("{prefix}-result.json"),
         &serde_json::to_vec(&result)?,

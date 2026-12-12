@@ -27,6 +27,8 @@ pub struct History {
     pub failures: FailureHistory,
     pub exchanges: Vec<Exchange>,
     pub compactions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_work: Option<crate::long_work::LongWorkState>,
 }
 
 /// The controller exports this only after a successful turn and confirmed cleanup.

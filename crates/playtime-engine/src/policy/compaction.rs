@@ -4,13 +4,16 @@
 use std::collections::VecDeque;
 
 use playtime_core::{RequestId, RequestPurpose, StopReason};
+use playtime_protocol::long_work::{
+    LongWorkState, check_structured_summary, parse_ledger_update_arguments,
+};
 use serde_json::{Value, json};
 
 use super::failures::{Failures, ModelErrorSource, ToolResultSource};
 use super::{Inference, Proposal, View, parse_retry_notice};
 use crate::{
     ModelFailure, ModelResponse, ToolRequest,
-    compaction::{PolicyConfig, summary_transcript},
+    compaction::{PolicyConfig, structured_summary_transcript, summary_transcript},
     context::{ContextWindow, encoded_size, fit_tool_result_with_notice, message, tool_message},
     conversation::{Budget, ContextPolicy, History, Plan},
 };
@@ -66,6 +69,7 @@ pub(crate) struct Compaction {
     ordinal: u64,
     observations: VecDeque<(&'static str, Value)>,
     budget_warned: bool,
+    long_work: Option<LongWorkState>,
 }
 
 impl Compaction {
@@ -89,6 +93,9 @@ impl Compaction {
             })
             .collect::<Result<_, playtime_core::InvalidValue>>()?;
         self.ordinal = saved.compactions;
+        if let Some(long_work) = &saved.long_work {
+            self.long_work = Some(long_work.clone());
+        }
         self.notices.push(message("user", input));
         Ok(())
     }
@@ -115,10 +122,16 @@ impl Compaction {
                 })
                 .collect(),
             compactions: self.ordinal,
+            long_work: self.long_work.clone(),
         })
     }
 
     pub fn new(config: &PolicyConfig) -> Result<Self, playtime_core::InvalidValue> {
+        let long_work = config
+            .settings
+            .long_work
+            .as_ref()
+            .map(LongWorkState::from_context);
         Ok(Self {
             context_policy: ContextPolicy::new(
                 config.parameters.limits.clone(),
@@ -144,7 +157,64 @@ impl Compaction {
             ordinal: 0,
             observations: VecDeque::new(),
             budget_warned: false,
+            long_work,
         })
+    }
+
+    pub fn long_work_state(&self) -> Option<&LongWorkState> {
+        self.long_work.as_ref()
+    }
+
+    pub fn apply_ledger_update(&mut self, arguments: &Value) -> Value {
+        let Some(long_work) = self.long_work.as_mut() else {
+            return json!({"ok": false, "error": "long-work ledger is not configured for this run"});
+        };
+        let request = match parse_ledger_update_arguments(arguments) {
+            Ok(req) => req,
+            Err(error) => {
+                self.observations.push_back((
+                    "ledger_update_rejected",
+                    json!({"arguments": arguments, "error": error}),
+                ));
+                return json!({"ok": false, "error": error});
+            }
+        };
+        match long_work.apply_update(&request) {
+            Ok(outcome) => {
+                self.observations.push_back((
+                    "ledger_updated",
+                    json!({
+                        "id": outcome.item.id,
+                        "previous_status": outcome.previous_status,
+                        "status": outcome.item.status,
+                        "item": outcome.item,
+                        "verified_evidence": outcome.verified_evidence,
+                        "in_force": outcome.in_force,
+                    }),
+                ));
+                json!({
+                    "ok": true,
+                    "ledger_revision": outcome.in_force.ledger_revision,
+                    "item": outcome.item,
+                    "in_force": outcome.in_force,
+                })
+            }
+            Err(error) => {
+                self.observations.push_back((
+                    "ledger_update_rejected",
+                    json!({"arguments": arguments, "error": error}),
+                ));
+                json!({"ok": false, "error": error})
+            }
+        }
+    }
+
+    fn initial_messages(&self) -> Vec<Value> {
+        let mut messages = self.root.clone();
+        if let Some(long_work) = &self.long_work {
+            messages.push(message("user", long_work.render_pinned_message()));
+        }
+        messages
     }
 
     fn messages(
@@ -153,7 +223,7 @@ impl Compaction {
         summary: Option<&Value>,
         failures: &Failures,
     ) -> Vec<Value> {
-        let mut messages = self.root.clone();
+        let mut messages = self.initial_messages();
         messages.extend(summary.cloned());
         messages.extend(failures.message());
         messages.extend(
@@ -183,6 +253,7 @@ impl Compaction {
         config: &PolicyConfig,
         interactive: bool,
     ) -> Vec<Value> {
+        let instructions = config.settings.effective_summary_instructions();
         if config.settings.recent_exchanges == 0 {
             // Nothing bounds the bytes of the next response, which joins this
             // summary. Extending the measured work prefix lets server usage
@@ -192,7 +263,7 @@ impl Compaction {
                 self.summary.as_ref(),
                 &self.failures,
             );
-            messages.push(message("user", &config.settings.instructions));
+            messages.push(message("user", instructions));
             return messages;
         }
         let conversation: Vec<Value> = self
@@ -205,6 +276,24 @@ impl Compaction {
                     .flat_map(|exchange| exchange.messages.clone()),
             )
             .collect();
+        if config.settings.is_structured_summary() {
+            let pinned = self
+                .long_work
+                .as_ref()
+                .map(LongWorkState::render_pinned_message);
+            let retained = summarize_retained_actions(&self.exchanges[older..]);
+            return structured_summary_transcript(
+                &config.prompt,
+                pinned.as_deref(),
+                self.summary
+                    .as_ref()
+                    .and_then(|summary| summary["content"].as_str()),
+                &conversation,
+                &retained,
+                instructions,
+                interactive,
+            );
+        }
         let render = if interactive {
             crate::compaction::chat_summary_transcript
         } else {
@@ -216,19 +305,20 @@ impl Compaction {
                 .as_ref()
                 .and_then(|summary| summary["content"].as_str()),
             &conversation,
-            &config.settings.instructions,
+            instructions,
         )
     }
 
     pub fn initial_fits(&self) -> bool {
-        self.context_policy.initial_fits(&self.root)
+        self.context_policy.initial_fits(&self.initial_messages())
     }
 
     /// The initial context's uncalibrated size and the bound `initial_fits` keeps
     /// it under.
     pub fn initial_context(&self) -> (u64, u64) {
+        let initial = self.initial_messages();
         (
-            self.context_policy.initial_size(&self.root),
+            self.context_policy.initial_size(&initial),
             self.context_policy.initial_limit(),
         )
     }
@@ -377,15 +467,33 @@ impl Compaction {
                         return;
                     }
                 };
-            self.observations.push_back((
-                "compaction_applied",
-                json!({
-                    "ordinal":self.ordinal, "summary_request_id":request_id,
-                    "summary":summary, "messages":after, "input_bound":replacement.input_tokens,
-                    "estimate_basis":replacement.basis, "input_bytes":replacement.input_bytes,
-                    "projected_tokens":replacement.projected_tokens, "before_progress_input_bytes":before_bytes
-                }),
-            ));
+            let mut applied = json!({
+                "ordinal":self.ordinal, "summary_request_id":request_id,
+                "summary":summary, "messages":after, "input_bound":replacement.input_tokens,
+                "estimate_basis":replacement.basis, "input_bytes":replacement.input_bytes,
+                "projected_tokens":replacement.projected_tokens, "before_progress_input_bytes":before_bytes
+            });
+            if let Some(long_work) = &self.long_work {
+                applied["in_force"] = json!(long_work.in_force());
+            }
+            self.observations.push_back(("compaction_applied", applied));
+            if view
+                .config
+                .compaction
+                .as_ref()
+                .is_some_and(|c| c.settings.is_structured_summary())
+            {
+                let report = check_structured_summary(summary, self.long_work.as_ref());
+                self.observations.push_back((
+                    "summary_checked",
+                    json!({
+                        "ordinal": self.ordinal,
+                        "summary_request_id": request_id,
+                        "report": report,
+                        "in_force": self.long_work.as_ref().map(LongWorkState::in_force),
+                    }),
+                ));
+            }
             self.exchanges.drain(..older);
             self.summary = Some(candidate);
             self.failures = failures;
@@ -437,6 +545,11 @@ impl Compaction {
         result: &Value,
         source: ToolResultSource,
     ) {
+        if let Some(long_work) = &mut self.long_work {
+            long_work
+                .observed
+                .observe_tool_result(&tool.name, &tool.arguments, original);
+        }
         let exchange = self.current.as_mut().unwrap();
         exchange
             .failures
@@ -559,6 +672,16 @@ pub(crate) fn validate_chat_history(
         return Err(invalid());
     }
     Failures::restore(&history.failures)?;
+    match (&config.compaction.long_work, &history.long_work) {
+        (None, None) => {}
+        (Some(expected), Some(saved)) => {
+            saved.validate()?;
+            if saved.mission != expected.mission || saved.rules != expected.rules {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
     let mut ids = std::collections::BTreeSet::new();
     for exchange in &history.exchanges {
         if !ids.insert(&exchange.request_id) {
@@ -636,4 +759,56 @@ impl History for CompactionHistory<'_> {
         self.policy
             .summary_messages(older, self.config, self.interactive)
     }
+}
+
+fn summarize_retained_actions(retained: &[Exchange]) -> Vec<String> {
+    const MAX_ACTIONS: usize = 16;
+    const MAX_CMD_CHARS: usize = 120;
+    let mut actions = Vec::new();
+    for exchange in retained {
+        for msg in &exchange.messages {
+            let Some(calls) = msg["tool_calls"].as_array() else {
+                continue;
+            };
+            for call in calls {
+                if actions.len() >= MAX_ACTIONS {
+                    return actions;
+                }
+                let name = call["function"]["name"].as_str().unwrap_or("unknown");
+                let args = &call["function"]["arguments"];
+                let summary = match name {
+                    "write_file" => format!(
+                        "write_file {}",
+                        args["path"].as_str().unwrap_or("(unknown path)")
+                    ),
+                    "read_file" => format!(
+                        "read_file {}",
+                        args["path"].as_str().unwrap_or("(unknown path)")
+                    ),
+                    "update_ledger" => format!(
+                        "update_ledger {} -> {}",
+                        args["id"].as_str().unwrap_or("?"),
+                        args["status"].as_str().unwrap_or("?")
+                    ),
+                    "exec" => {
+                        let cmd = args["command"]
+                            .as_str()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let clipped: String = cmd.chars().take(MAX_CMD_CHARS).collect();
+                        if cmd.chars().count() > MAX_CMD_CHARS {
+                            format!("exec {clipped}…")
+                        } else {
+                            format!("exec {clipped}")
+                        }
+                    }
+                    other => other.to_owned(),
+                };
+                actions.push(summary);
+            }
+        }
+    }
+    actions
 }

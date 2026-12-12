@@ -129,11 +129,9 @@ impl Catalog {
             .map_err(|_| ApiError::new("catalog_corrupt"))
     }
     pub async fn check_context(&self, execution: &RecipeId) -> Result<()> {
-        self.frozen(execution.as_str())
-            .await?
-            .0
-            .check_initial_context()
-            .map_err(settings_error)
+        let definition = self.frozen(execution.as_str()).await?.0;
+        definition.check_initial_context().map_err(settings_error)?;
+        definition.check_work_headroom().map_err(settings_error)
     }
     pub async fn definition(&self, execution: &RecipeId) -> Result<RecipeDefinition> {
         let (definition, saved) = self.frozen(execution.as_str()).await?;
@@ -410,6 +408,9 @@ fn save_recipe(
         .check_model_settings(&definition.model_settings().map_err(settings_error)?)
         .map_err(settings_error)?;
     definition.check_initial_context().map_err(settings_error)?;
+    if definition.compaction.is_some() {
+        definition.check_work_headroom().map_err(settings_error)?;
+    }
     let definition_json = encode(&definition)?;
     let saved = SavedRecipe {
         recipe_id: recipe_id.clone(),
