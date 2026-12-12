@@ -316,7 +316,20 @@ fn run_native(
     let daemon = engine.identity().clone();
     let profile = if continuous {
         NativeProfile::Continuous(Box::new(
-            playtime_runner::docker::ContinuousProfile::freeze(selection, daemon, None).unwrap(),
+            match (&live, definition) {
+                (Some(LiveFake::Strata(endpoint, started)), Some(definition)) => {
+                    let held = held(endpoint, *started, &root);
+                    playtime_runner::docker::ContinuousProfile::freeze_strata_definition(
+                        definition,
+                        selection,
+                        daemon,
+                        STRATA_FIXTURE,
+                        held,
+                    )
+                }
+                _ => playtime_runner::docker::ContinuousProfile::freeze(selection, daemon, None),
+            }
+            .unwrap(),
         ))
     } else {
         NativeProfile::Memento(Box::new(
@@ -1600,6 +1613,108 @@ fn a_saved_recipe_on_strata_writes_its_seeds_and_sends_its_sampling_and_caps() {
         frozen.model.unwrap().strata().unwrap().lock_name,
         STRATA_FIXTURE
     );
+}
+#[test]
+fn a_saved_continuous_recipe_on_strata_compacts_and_uses_summary_thinking() {
+    use playtime_protocol::api::{CONTINUOUS_COMPACTION_V1, CompactionSettings, HarnessId};
+    let work_reply = |reply: usize, prompt_tokens: u64, name: &str, args: &str| {
+        let mut s = strata_fixture::Stream::new();
+        s.item("reasoning", "Thinking.", "completed");
+        s.named("function_call", name, args, "completed");
+        s.terminal("completed");
+        let usage = &mut s.events.last_mut().unwrap()["response"]["usage"];
+        usage["input_tokens"] = prompt_tokens.into();
+        usage["output_tokens"] = 32.into();
+        usage["total_tokens"] = (prompt_tokens + 32).into();
+        rename_calls(&mut s, &format!("c{reply}_"));
+        Reply::Events(s.bytes())
+    };
+    let mut summary = strata_fixture::Stream::new();
+    summary.item(
+        "message",
+        "Checked seed and wrote marker; ready to finish.",
+        "completed",
+    );
+    summary.terminal("completed");
+    {
+        let usage = &mut summary.events.last_mut().unwrap()["response"]["usage"];
+        usage["input_tokens"] = 1_400.into();
+        usage["output_tokens"] = 24.into();
+        usage["total_tokens"] = 1_424.into();
+    }
+    let big_content = "x".repeat(12_000);
+    let write_args = serde_json::json!({"path": "note.txt", "content": big_content}).to_string();
+    let server = Server::new(vec![
+        work_reply(0, 2_000, "write_file", &write_args),
+        work_reply(1, 20_000, "read_file", r#"{"path":"note.txt"}"#),
+        Reply::Events(summary.bytes()),
+        work_reply(
+            2,
+            2_500,
+            "finish_run",
+            r#"{"summary":"Compacted cleanly on Strata and finished."}"#,
+        ),
+    ]);
+    let started = server.state.lock().unwrap().status["started"]
+        .as_u64()
+        .unwrap();
+    let mut recipe = seeded_recipe();
+    recipe.parameters.limits.context_tokens = std::num::NonZeroU64::new(32_768).unwrap();
+    recipe.parameters.limits.tokens_per_call = std::num::NonZeroU64::new(4_096).unwrap();
+    recipe.parameters.limits.generated_tokens = std::num::NonZeroU64::new(32_768).unwrap();
+    let mut definition = playtime_runner::docker::FrozenRecipe::current(recipe).unwrap();
+    definition
+        .select_harness(&HarnessId::new(CONTINUOUS_COMPACTION_V1).unwrap())
+        .unwrap();
+    definition
+        .apply_compaction_settings(&CompactionSettings {
+            schema_version: 1,
+            trigger_percent: 60,
+            recent_exchanges: 1,
+            summary_tokens: 2048,
+            instructions: "Summarize progress concisely.".into(),
+            allow_finish_run: true,
+        })
+        .unwrap();
+    let live = LiveFake::Strata(server.endpoint.clone(), started);
+    let (temp, _port, report) =
+        run_native(FaultCase::None, None, Some(live), Some(definition), true);
+    assert!(report.terminal_committed, "{:?}", report.diagnostics);
+    let result = report.result.unwrap();
+    let posts = server.posts();
+    assert_eq!(
+        result.reason,
+        playtime_core::StopReason::AgentFinished,
+        "result={result:?}, posts={:?}",
+        posts
+            .iter()
+            .map(|p| (p.get("tools").is_some(), p.get("reasoning")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        posts.len(),
+        4,
+        "work -> work -> compaction summary -> finish_run"
+    );
+    assert_eq!(posts[0]["reasoning"]["effort"], "high");
+    assert_eq!(posts[1]["reasoning"]["effort"], "high");
+    // Compaction requests inherit the lock's summary_thinking (none), not work thinking.
+    assert!(
+        posts[2].get("reasoning").is_none() || posts[2]["reasoning"]["effort"] == "none",
+        "expected summary thinking disabled, got {:?}",
+        posts[2].get("reasoning")
+    );
+    assert_eq!(posts[3]["reasoning"]["effort"], "high");
+    // Stage B1 pair-record extraction reads the Strata continuous archive cleanly.
+    let bundle = playtime_storage::pair_records::extract_archive(temp.0.join("archive")).unwrap();
+    assert_eq!(bundle.records.len(), 1);
+    assert_eq!(bundle.records[0].kind, "compaction");
+    assert_eq!(bundle.records[0].source.provider.as_deref(), Some("strata"));
+    assert_eq!(
+        bundle.records[0].source.agent.as_deref(),
+        Some(CONTINUOUS_COMPACTION_V1)
+    );
+    assert_eq!(bundle.records[0].context.after_tokens, Some(2_500));
 }
 #[test]
 fn strata_server_restart_stops_the_run_before_another_request() {

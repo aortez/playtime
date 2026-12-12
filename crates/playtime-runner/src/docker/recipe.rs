@@ -378,8 +378,9 @@ impl Profile {
         recipe.check()?;
         Self::freeze_checked_strata_recipe(recipe, selection, daemon, lock_name, host)
     }
-    /// A saved memento recipe on a reviewed Strata lock. A recipe that selected
-    /// a registered Ollama model names another model, so it doesn't freeze.
+    /// A saved memento recipe on a reviewed Strata lock. Continuous recipes use
+    /// `ContinuousProfile::freeze_strata_definition`; a recipe that selected a
+    /// registered Ollama model names another model, so it doesn't freeze.
     pub fn freeze_strata_definition(
         definition: super::FrozenRecipe,
         selection: Selection,
@@ -390,7 +391,7 @@ impl Profile {
         definition.executable()?;
         if definition.compaction.is_some() {
             return Err(Error::Invalid(
-                "continuous recipes don't run on Strata models yet".into(),
+                "continuous recipes freeze through ContinuousProfile".into(),
             ));
         }
         if definition.model_registration.is_some() {
@@ -408,7 +409,7 @@ impl Profile {
         profile.definition = Some(definition);
         Ok(profile)
     }
-    fn freeze_checked_strata_recipe(
+    pub(super) fn freeze_checked_strata_recipe(
         recipe: Recipe,
         selection: Selection,
         daemon: DaemonIdentity,

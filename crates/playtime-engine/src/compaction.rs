@@ -306,7 +306,7 @@ pub(crate) fn validate_tools(
         && calls
             .iter()
             .any(|call| call["function"]["name"] == "finish_run");
-    if has_finish && (calls.len() != 1 || finish_reason != Some("stop")) {
+    if has_finish && (calls.len() != 1 || !matches!(finish_reason, Some("stop" | "tool_calls"))) {
         return Err((
             StopReason::InvalidCompletion,
             "finish_run requires a normally completed response containing only that call".into(),

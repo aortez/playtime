@@ -1,5 +1,17 @@
 # Rust compatibility and goldens
 
+## Continuous compaction recipes on Strata targets (2026-12-12)
+
+Saved `continuous_compaction_v1` recipes now freeze, preview, hold, and execute
+on reviewed Strata targets through `ContinuousProfile::freeze_strata_definition`
+and `NativeProfile::freeze_strata_definition`. Work requests send the recipe's
+sampling over the lock's other settings; compaction summary requests use the
+lock's `summary_thinking`. Saved recipes that selected a registered Ollama model
+are still refused on a Strata target as `selected_model_unsupported`. The Docker
+profile digest's `strata_model_port` marker is now 3, so rebuild the static
+worker bundle before launching Strata continuous runs. No archived run, recipe,
+conversation, or golden changes.
+
 ## Pair-record-v1 export for compactions and memento handoffs (2026-12-11)
 
 `playtime-protocol::pair_record`, `playtime-storage::pair_records`,

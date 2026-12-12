@@ -380,12 +380,66 @@ fn saved_memento_recipes_run_on_strata_unless_they_selected_a_registered_model()
         (settings.thinking, settings.top_k),
         (playtime_strata::Thinking::High, 40)
     );
-    // One that selected a registered Ollama model names another model, and
-    // continuous recipes don't run on Strata yet.
+    // One that selected a registered Ollama model names another model, so
+    // neither memento nor continuous freezes it on Strata.
     assert!(freeze(definition()).is_err());
-    let mut continuous = saved;
+    let mut reg_continuous = definition();
+    reg_continuous
+        .select_harness(&HarnessId::new(CONTINUOUS_COMPACTION_V1).unwrap())
+        .unwrap();
+    assert!(
+        playtime_runner::docker::ContinuousProfile::freeze_strata_definition(
+            reg_continuous,
+            base.selection.clone(),
+            base.daemon.clone(),
+            FRAMEWORK,
+            host.clone(),
+        )
+        .is_err()
+    );
+    // Saved continuous recipes freeze through ContinuousProfile / NativeProfile,
+    // not the memento Profile.
+    let mut c_recipe = smoke_recipe();
+    c_recipe.parameters.limits.tokens_per_call = std::num::NonZeroU64::new(4096).unwrap();
+    let mut continuous = FrozenRecipe::current(c_recipe).unwrap();
     continuous
         .select_harness(&HarnessId::new(CONTINUOUS_COMPACTION_V1).unwrap())
         .unwrap();
-    assert!(freeze(continuous).is_err());
+    assert!(freeze(continuous.clone()).is_err());
+    let c_profile = playtime_runner::docker::ContinuousProfile::freeze_strata_definition(
+        continuous.clone(),
+        base.selection.clone(),
+        base.daemon.clone(),
+        FRAMEWORK,
+        host.clone(),
+    )
+    .unwrap();
+    c_profile.validate().unwrap();
+    assert_eq!(c_profile.definition.as_ref(), Some(&continuous));
+    let c_settings = &c_profile.model.as_ref().unwrap().strata().unwrap().settings;
+    assert_eq!(
+        (
+            c_settings.thinking,
+            c_settings.summary_thinking,
+            c_settings.top_k
+        ),
+        (
+            playtime_strata::Thinking::High,
+            playtime_strata::Thinking::None,
+            40
+        )
+    );
+    let native = playtime_runner::docker::NativeProfile::freeze_strata_definition(
+        continuous,
+        base.selection,
+        base.daemon,
+        FRAMEWORK,
+        host,
+    )
+    .unwrap();
+    native.validate().unwrap();
+    assert!(matches!(
+        native,
+        playtime_runner::docker::NativeProfile::Continuous(_)
+    ));
 }

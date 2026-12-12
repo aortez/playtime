@@ -143,11 +143,13 @@ when it has a Strata target.
 
 A Strata target runs the archived live smoke, `live-two-session` with
 `--mode live_smoke`, which sends the lock's own settings. It also runs memento
-recipes, from the catalog or saved, with `--mode experiment`; each request sends
-the recipe's sampling over the lock's other settings, as
-[the recipe catalog](rust-recipes.md#on-a-strata-target) describes. A saved
-recipe that selected a registered Ollama model or the continuous harness is
-refused as `selected_model_unsupported`. With the example configuration:
+recipes (from the catalog or saved) and saved `continuous_compaction_v1`
+recipes with `--mode experiment`; each work request sends the recipe's sampling
+over the lock's other settings, as
+[the recipe catalog](rust-recipes.md#on-a-strata-target) describes, while
+compaction summary requests keep the lock's `summary_thinking`. A saved recipe
+that selected a registered Ollama model is refused as
+`selected_model_unsupported`. With the example configuration:
 
 ```sh
 playtime --connection-file /absolute/service-root/.playtime/connection.json \

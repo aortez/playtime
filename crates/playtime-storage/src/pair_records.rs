@@ -464,8 +464,9 @@ fn load_scenario_metadata(
         if let Some(model) = model {
             extractor.set_model(model);
         }
-        let provider = value["model"]["lock"]["identity"]["service"]
+        let provider = value["model"]["provider"]
             .as_str()
+            .or_else(|| value["model"]["lock"]["identity"]["service"].as_str())
             .or_else(|| {
                 value["model"]["lock"]["ollama_version"]
                     .is_string()

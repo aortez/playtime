@@ -2707,3 +2707,67 @@ fn counted_parse_errors_preserve_limits_overflow_and_cancellation_settlement() {
         1
     );
 }
+
+#[test]
+fn tool_calls_finish_reason_accepts_finish_run_and_retries_tool_summaries() {
+    let mut cfg = config();
+    cfg.settings.trigger_percent = 30;
+    cfg.settings.recent_exchanges = 1;
+    let mut run = Run::new(cfg);
+    // Two work calls to populate an older exchange and trigger compaction.
+    run.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","tool_calls":[{"function":{"name":"exec","arguments":{"command":"echo a"}}}]}),
+            done: true,
+            generated_tokens: Some(16),
+            prompt_tokens: Some(600),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    run.complete(Outcome::Tool(json!({"exit_code":0,"stdout":"a\n"})));
+    run.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","tool_calls":[{"function":{"name":"exec","arguments":{"command":"echo b"}}}]}),
+            done: true,
+            generated_tokens: Some(16),
+            prompt_tokens: Some(6_000),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    run.complete(Outcome::Tool(json!({"exit_code":0,"stdout":"b\n"})));
+    // Summary request: Strata returns finish_reason="tool_calls" when a summary emits a tool call.
+    assert_eq!(run.request().purpose, RequestPurpose::Compaction);
+    run.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","tool_calls":[{"function":{"name":"exec","arguments":{"command":"ls"}}}]}),
+            done: true,
+            generated_tokens: Some(20),
+            prompt_tokens: Some(800),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    // Retries compaction cleanly instead of aborting as CompactionFailed.
+    assert_eq!(run.request().purpose, RequestPurpose::Compaction);
+    run.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"Ran echo a; continuing."}),
+            done: true,
+            generated_tokens: Some(16),
+            prompt_tokens: Some(800),
+        },
+        finish_reason: "stop".into(),
+    });
+    // Work request: finish_run with finish_reason="tool_calls" completes normally.
+    assert_eq!(run.request().purpose, RequestPurpose::Work);
+    run.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","tool_calls":[{"function":{"name":"finish_run","arguments":{"summary":"Done."}}}]}),
+            done: true,
+            generated_tokens: Some(16),
+            prompt_tokens: Some(1_000),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    let result = run.finalize();
+    assert_eq!(result.reason, StopReason::AgentFinished);
+}

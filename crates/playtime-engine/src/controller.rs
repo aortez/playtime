@@ -1172,18 +1172,18 @@ impl<I: IdSource> Controller<I> {
                 self.stop(StopReason::TokenLimitExceededByServer);
                 return;
             }
-            if request.purpose == RequestPurpose::Compaction && finish_reason != Some("stop") {
-                self.diagnostic("summary requires explicit normal completion");
-                self.stop(StopReason::CompactionFailed);
-                return;
-            }
-            if summary_tools {
+            if summary_tools && matches!(finish_reason, Some("stop" | "tool_calls")) {
                 // The attempt's known usage is already charged and nothing is
                 // reserved, so this records the failure and asks the policy
                 // whether to plan the compaction again.
                 self.model_error(ModelFailure::SummaryTools(
                     "summary returned tools despite its tool-free contract".into(),
                 ));
+                return;
+            }
+            if request.purpose == RequestPurpose::Compaction && finish_reason != Some("stop") {
+                self.diagnostic("summary requires explicit normal completion");
+                self.stop(StopReason::CompactionFailed);
                 return;
             }
             if request.purpose == RequestPurpose::Compaction {
