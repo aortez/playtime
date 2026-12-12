@@ -44,10 +44,11 @@ Reply with Markdown using these exact seven `## ` headings, keyed to ledger IDs:
 ## Free notes
 
 Requirements:
-- Keep every open, in-progress, or blocked ledger ID listed under `## Open items` or `## Work in progress`.
+- Keep every `open`, `in_progress`, or `blocked` ledger ID listed under `## Open items` or `## Work in progress`.
+- Only list a ledger ID under `## Items done` if its status in the pinned `## Ledger` is already `done`; never move an `open`, `in_progress`, or `blocked` ledger ID into `## Items done`.
 - Never list a `done` ledger ID under `## Open items` or `## Work in progress`; closed items stay closed.
-- Under `## Items done`, cite only exact verified evidence observed in the run (`ref:...`, `file:...`, `commit:...`, or exact commands that exited 0). Do not invent files, tests, or commits.
-- Under `## Work in progress`, include the owner when known and do not mark actions already completed in retained recent exchanges as still pending.
+- Under `## Work in progress`, include the owner when known, do not mark actions already completed in retained recent exchanges as still pending, and preserve exact observed evidence citations (`ref:...`, `read:...`, `file:...`, `commit:...`) already obtained so the agent can close the item via `update_ledger` without repeating reads or commands.
+- Under `## Items done`, cite only exact verified evidence observed in the run (`ref:...`, `read:...`, `file:...`, `commit:...`, or exact commands that exited 0). Do not invent files, tests, or commits.
 - Keep `## Settled results` and `## Open questions` concrete and concise; use `none` when a section has no entries.
 - Do not call tools. Reply with the structured summary only.";
 
@@ -286,6 +287,8 @@ pub struct ObservedEvidence {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub evidence_refs: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub files_read: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub files_written: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub passed_commands: BTreeSet<String>,
@@ -301,7 +304,10 @@ fn insert_bounded(set: &mut BTreeSet<String>, value: String) {
 
 pub fn normalize_file_path(path: &str) -> String {
     let mut normalized = path.trim();
-    if let Some(rest) = normalized.strip_prefix("file:") {
+    if let Some(rest) = normalized
+        .strip_prefix("file:")
+        .or_else(|| normalized.strip_prefix("read:"))
+    {
         normalized = rest.trim();
     }
     if let Some(rest) = normalized.strip_prefix("/work/") {
@@ -343,6 +349,7 @@ impl ObservedEvidence {
                 && set.iter().all(|s| !s.is_empty() && s.len() <= 4096)
         };
         if !valid_set(&self.evidence_refs)
+            || !valid_set(&self.files_read)
             || !valid_set(&self.files_written)
             || !valid_set(&self.passed_commands)
             || !valid_set(&self.commits)
@@ -357,6 +364,12 @@ impl ObservedEvidence {
             return;
         }
         match tool_name {
+            "read_file" => {
+                if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                    let norm = normalize_file_path(path);
+                    insert_bounded(&mut self.files_read, norm);
+                }
+            }
             "write_file" => {
                 if let Some(path) = arguments.get("path").and_then(Value::as_str) {
                     let norm = normalize_file_path(path);
@@ -422,10 +435,24 @@ impl ObservedEvidence {
                 ))
             };
         }
+        if let Some(rest) = trimmed.strip_prefix("read:") {
+            let norm = normalize_file_path(rest);
+            return if !norm.is_empty() && self.files_read.contains(&norm) {
+                Ok("read")
+            } else {
+                Err(format!(
+                    "unverified read evidence {trimmed:?}: path was not successfully read via read_file in this session"
+                ))
+            };
+        }
         if let Some(rest) = trimmed.strip_prefix("file:") {
             let norm = normalize_file_path(rest);
             return if !norm.is_empty() && self.files_written.contains(&norm) {
                 Ok("file")
+            } else if !norm.is_empty() && self.files_read.contains(&norm) {
+                Err(format!(
+                    "unverified file evidence {trimmed:?}: path was read via read_file, not written via write_file (use `read:{norm}` for read-only inspection evidence)"
+                ))
             } else {
                 Err(format!(
                     "unverified file evidence {trimmed:?}: path was not successfully written via write_file in this session"
@@ -468,7 +495,7 @@ impl ObservedEvidence {
             return Ok("commit");
         }
         Err(format!(
-            "unverified evidence {trimmed:?}: cite an exit-0 evidence_log_path (`ref:...`), a write_file path (`file:...`), an exit-0 command (`cmd:...`), or an observed commit (`commit:...`)"
+            "unverified evidence {trimmed:?}: cite an exit-0 evidence_log_path (`ref:...`), a read_file path (`read:...`), a write_file path (`file:...`), an exit-0 command (`cmd:...`), or an observed commit (`commit:...`)"
         ))
     }
 }
@@ -724,7 +751,7 @@ pub fn update_ledger_tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": "update_ledger",
-            "description": "Add or update a tracked item in the pinned long-work ledger. Closing an item (`status: \"done\"`) requires verified evidence citations from this session (`ref:<evidence_log_path>`, `file:<written_path>`, `cmd:<exit_0_command>`, or `commit:<sha>`). Closed items cannot be reopened; add a new follow-up ID instead.",
+            "description": "Add or update a tracked item in the pinned long-work ledger. Closing an item (`status: \"done\"`) requires verified evidence citations from this session (`ref:<evidence_log_path>`, `read:<read_path>`, `file:<written_path>`, `cmd:<exit_0_command>`, or `commit:<sha>`). Closed items cannot be reopened; add a new follow-up ID instead.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -788,6 +815,8 @@ pub struct SummaryCheckReport {
     pub missing_sections: Vec<String>,
     pub missing_open_ids: Vec<String>,
     pub reopened_closed_ids: Vec<String>,
+    #[serde(default)]
+    pub prematurely_closed_ids: Vec<String>,
     pub unverified_evidence: Vec<String>,
 }
 
@@ -815,15 +844,11 @@ fn contains_whole_id(haystack: &str, id: &str) -> bool {
     false
 }
 
-fn contains_reopened_closed_id(section_body: &str, id: &str) -> bool {
-    const REFERENCE_PREFIXES: [&str; 6] = [
-        "follow-up to ",
-        "followup to ",
-        "after ",
-        "replaces ",
-        "supersedes ",
-        "from ",
-    ];
+fn contains_id_outside_reference(
+    section_body: &str,
+    id: &str,
+    reference_prefixes: &[&str],
+) -> bool {
     for line in section_body.lines() {
         let lower = line.to_ascii_lowercase();
         let id_lower = id.to_ascii_lowercase();
@@ -836,7 +861,7 @@ fn contains_reopened_closed_id(section_body: &str, id: &str) -> bool {
             let right_ok = end == bytes.len() || !is_id_byte(bytes[end]);
             if left_ok && right_ok {
                 let prefix = lower[..pos].trim_end_matches(['`', '[', '(']);
-                let is_reference = REFERENCE_PREFIXES
+                let is_reference = reference_prefixes
                     .iter()
                     .any(|marker| prefix.ends_with(marker));
                 if !is_reference {
@@ -847,6 +872,32 @@ fn contains_reopened_closed_id(section_body: &str, id: &str) -> bool {
         }
     }
     false
+}
+
+fn contains_reopened_closed_id(section_body: &str, id: &str) -> bool {
+    const REFERENCE_PREFIXES: [&str; 6] = [
+        "follow-up to ",
+        "followup to ",
+        "after ",
+        "replaces ",
+        "supersedes ",
+        "from ",
+    ];
+    contains_id_outside_reference(section_body, id, &REFERENCE_PREFIXES)
+}
+
+fn contains_prematurely_closed_id(section_body: &str, id: &str) -> bool {
+    const REFERENCE_PREFIXES: [&str; 8] = [
+        "for ",
+        "blocks ",
+        "unblocks ",
+        "before ",
+        "towards ",
+        "toward ",
+        "needed by ",
+        "enables ",
+    ];
+    contains_id_outside_reference(section_body, id, &REFERENCE_PREFIXES)
 }
 
 fn canonical_section_name(heading: &str) -> Option<&'static str> {
@@ -900,6 +951,7 @@ fn extract_explicit_evidence_tokens(text: &str) -> Vec<String> {
             continue;
         }
         let is_prefixed = cleaned.starts_with("ref:")
+            || cleaned.starts_with("read:")
             || cleaned.starts_with("file:")
             || cleaned.starts_with("commit:");
         let is_tool_ref = cleaned.starts_with("tool-") && cleaned.ends_with(".json");
@@ -925,19 +977,36 @@ pub fn check_structured_summary(
 
     let mut missing_open_ids = Vec::new();
     let mut reopened_closed_ids = Vec::new();
+    let mut prematurely_closed_ids = Vec::new();
     let mut unverified_evidence = Vec::new();
 
     if let Some(state) = state {
-        for item in &state.ledger.items {
-            if item.status.is_open() && !contains_whole_id(summary, &item.id) {
-                missing_open_ids.push(item.id.clone());
-            }
-        }
-
         let active_bodies: Vec<&str> = ["Open items", "Work in progress"]
             .iter()
             .filter_map(|name| sections.get(name).map(String::as_str))
             .collect();
+        let done_body = sections.get("Items done").map(String::as_str);
+
+        for item in &state.ledger.items {
+            if item.status.is_open() {
+                let present_in_active = if active_bodies.is_empty() {
+                    contains_whole_id(summary, &item.id)
+                } else {
+                    active_bodies
+                        .iter()
+                        .any(|body| contains_whole_id(body, &item.id))
+                };
+                if !present_in_active {
+                    missing_open_ids.push(item.id.clone());
+                }
+                if let Some(done) = done_body
+                    && contains_prematurely_closed_id(done, &item.id)
+                {
+                    prematurely_closed_ids.push(item.id.clone());
+                }
+            }
+        }
+
         for item in &state.ledger.items {
             if item.status == LedgerStatus::Done
                 && active_bodies
@@ -948,7 +1017,7 @@ pub fn check_structured_summary(
             }
         }
 
-        if let Some(done_body) = sections.get("Items done") {
+        if let Some(done_body) = done_body {
             let verified_on_ledger = state.all_ledger_evidence();
             for token in extract_explicit_evidence_tokens(done_body) {
                 if state
@@ -965,12 +1034,14 @@ pub fn check_structured_summary(
     let ok = missing_sections.is_empty()
         && missing_open_ids.is_empty()
         && reopened_closed_ids.is_empty()
+        && prematurely_closed_ids.is_empty()
         && unverified_evidence.is_empty();
     SummaryCheckReport {
         ok,
         missing_sections,
         missing_open_ids,
         reopened_closed_ids,
+        prematurely_closed_ids,
         unverified_evidence,
     }
 }
@@ -1141,9 +1212,101 @@ mod tests {
         assert_eq!(report.missing_sections, vec!["Free notes"]);
         assert_eq!(report.missing_open_ids, vec!["L2"]);
         assert_eq!(report.reopened_closed_ids, vec!["L1"]);
+        assert!(report.prematurely_closed_ids.is_empty());
         assert_eq!(
             report.unverified_evidence,
             vec!["file:result.txt", "ref:tool-deadbeef-9.json"]
         );
+    }
+
+    #[test]
+    fn read_file_evidence_verifies_read_prefix_and_premature_closure_is_caught() {
+        let mut state = sample_state();
+        state.observed.observe_tool_result(
+            "read_file",
+            &json!({"path": "/work/STATE.md"}),
+            &json!({"content": "pinned state", "offset_bytes": 0, "truncated": false}),
+        );
+        // Read-only file must NOT satisfy `file:` (write_file), and error hints `read:`.
+        let err = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["file:STATE.md".into()],
+                notes: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("use `read:STATE.md`"), "{err}");
+
+        // Unread file must fail `read:`.
+        let err = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["read:MISSING.md".into()],
+                notes: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("unverified read evidence"), "{err}");
+
+        // While L1 is still open, listing L1 under `## Items done` triggers prematurely_closed_ids
+        // and missing_open_ids, and unverified `read:MISSING.md` triggers unverified_evidence.
+        let premature = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: Write answers
+## Items done
+- L1: Read audit (`read:STATE.md`, `read:MISSING.md`)
+## Work in progress
+- none
+## Settled results
+- none
+## Open questions
+- none
+## Free notes
+- none";
+        let report = check_structured_summary(premature, Some(&state));
+        assert!(!report.ok);
+        assert_eq!(report.missing_open_ids, vec!["L1"]);
+        assert_eq!(report.prematurely_closed_ids, vec!["L1"]);
+        assert_eq!(report.unverified_evidence, vec!["read:MISSING.md"]);
+
+        // Closing L1 with verified `read:STATE.md` succeeds cleanly.
+        let out = state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["read:STATE.md".into()],
+                notes: Some("audited".into()),
+            })
+            .unwrap();
+        assert_eq!(out.verified_evidence[0]["verified_as"], "read");
+        assert_eq!(out.in_force.done_ids, vec!["L1"]);
+
+        // Reference to open L2 inside a done item's note ("unblocks L2") is not a false positive.
+        let clean = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: Write answers
+## Items done
+- L1: Audited (`read:STATE.md`; unblocks L2)
+## Work in progress
+- none
+## Settled results
+- none
+## Open questions
+- none
+## Free notes
+- none";
+        let report = check_structured_summary(clean, Some(&state));
+        assert!(report.ok, "{report:?}");
     }
 }

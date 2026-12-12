@@ -63,6 +63,7 @@ struct Fixture {
     block_model: bool,
     fail_cleanup: bool,
     break_storage: Option<PathBuf>,
+    burst_after_delay: Option<Duration>,
 }
 #[async_trait::async_trait]
 impl Effects for Fixture {
@@ -101,6 +102,15 @@ impl Effects for Fixture {
             EffectKind::Model(request) => {
                 self.requests.push(request.clone());
                 self.calls += 1;
+                if let Some(delay) = self.burst_after_delay {
+                    tokio::time::sleep(delay).await;
+                    let _ = chunks.send(json!({"content":"late-1"})).await;
+                    let _ = chunks.send(json!({"content":"late-2"})).await;
+                    cancel.cancelled().await;
+                    return Outcome::ModelError(ModelFailure::Incomplete(
+                        "cancelled after deadline".into(),
+                    ));
+                }
                 chunks.send(json!({"content":"partial"})).await.unwrap();
                 if self.block_model {
                     cancel.cancelled().await;
@@ -284,5 +294,39 @@ async fn failed_record_publication_cleans_without_sending_model_request() {
     );
     drain.await.unwrap();
     assert_eq!(effects.lock().await.calls, 0);
+    assert!(effects.lock().await.cleanup > 0);
+}
+#[tokio::test]
+async fn buffered_chunk_after_wall_limit_stops_and_cleans_cleanly() {
+    let root = Root::new();
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 1.try_into().unwrap();
+    let session = Session::create(&root.0, cfg.clone()).unwrap();
+    let effects = Arc::new(Mutex::new(Fixture {
+        burst_after_delay: Some(Duration::from_millis(1100)),
+        ..Default::default()
+    }));
+    let (tx, mut rx) = runtime::events();
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let completed = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime::run_turn(
+            session,
+            "Work".into(),
+            effects.clone(),
+            tx,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drain.await.unwrap();
+    assert_eq!(completed.result.reason, StopReason::WallLimit);
+    assert_eq!(
+        completed.result.cleanup,
+        playtime_protocol::events::CleanupOutcome::Complete
+    );
+    assert!(completed.session.is_none());
     assert!(effects.lock().await.cleanup > 0);
 }

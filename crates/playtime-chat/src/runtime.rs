@@ -181,8 +181,10 @@ async fn drive<E: Effects>(
             emit(events, Event::Chunk { chunk }, &cancel);
             if turn.pending().is_none_or(|e| e.id != effect.id) {
                 effect_cancel.cancel();
+                break;
             }
         }
+        drop(rx);
         let outcome = task
             .await
             .map_err(|e| format!("effect worker failed: {e}"))?;
