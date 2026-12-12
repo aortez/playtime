@@ -595,6 +595,17 @@ else:
         self.assertEqual(child_args[child_args.index('--caller-deadline-unix-ms') + 1], '1800000000000')
         self.assertNotIn('--image-lock', child_args)
         self.assertTrue((self.root / 'restored').exists())
+        # Turn and call limit overrides are forwarded cleanly.
+        for marker in ('client', 'started'):
+            (self.root / marker).unlink()
+        sized = [*args, '--generated-tokens', '65536', '--tokens-per-call', '16384', '--model-seconds', '600']
+        result = subprocess.run(self.command('framework-gyro-m-fast', *sized), input='Assignment',
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sized_args = json.loads((self.root / 'client').read_text())
+        self.assertEqual(sized_args[sized_args.index('--generated-tokens') + 1], '65536')
+        self.assertEqual(sized_args[sized_args.index('--tokens-per-call') + 1], '16384')
+        self.assertEqual(sized_args[sized_args.index('--model-seconds') + 1], '600')
         # An older package still runs read-only roles that ask for no repair turn.
         for marker in ('client', 'started'):
             (self.root / marker).unlink()

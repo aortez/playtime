@@ -1,5 +1,24 @@
 # Rust compatibility and goldens
 
+## Repair-turn tool evidence and turn token budgets (2026-12-11)
+
+Repair turns in `playtime-task` reuse the same invocation's `EvidenceEffects`
+registry so first-turn references stay citable while the new turn restarts
+controller effect IDs from 1. Repair-turn tool artifacts now write to
+`tool-<nonce>-repair-<turn>-<effect>.json` instead of colliding with first-turn
+`tool-<nonce>-<effect>.json` files. Protocol-1 workers and first-turn artifact
+names, event streams, receipts and session fingerprints are unchanged.
+
+`playtime-task` and `run-strata.py` now accept `--generated-tokens`,
+`--tokens-per-call` and `--model-seconds` beside `--wall-seconds`, keeping the
+existing defaults (`32768`, `8192`, `300`, `900`) and strict saved-session
+matching. Chat and task turns (`conversation` mode only) also emit one
+low-token-budget user notice after a tool batch when remaining generated tokens
+fall below one `tokens_per_call` allowance, and report `token_limit` rather than
+`incomplete_model_response` when a `length` truncation exhausts the turn's
+`generated_tokens` budget. Continuous/memento experiment policies and behavioral
+goldens are unchanged.
+
 ## Chat console limits (2026-11-25)
 
 New `playtime-chat` sessions allow 16,384 output tokens and 600 seconds per model

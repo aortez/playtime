@@ -21,6 +21,14 @@ const CONTINUE_NOTICE: &str = "Your last response did not call a tool, so the ru
 /// The same notice for a run that offers no finish_run.
 const CONTINUE_TO_LIMIT_NOTICE: &str = "Your last response did not call a tool, so the run continues. Continue independently; the run ends when its time or token budget runs out.";
 
+/// Tells a chat/task turn that Playtime is now clamping calls below one full
+/// per-call allowance, so the model can finish cleanly instead of truncating.
+fn low_token_budget_notice(remaining: u64, limit: u64) -> String {
+    format!(
+        "Turn token budget notice: {remaining} of {limit} generated tokens remain in this turn (below one full call allowance). Stop calling tools and return your final response now."
+    )
+}
+
 /// Controller notices, then a response and its tool results.
 #[derive(Clone)]
 struct Exchange {
@@ -57,6 +65,7 @@ pub(crate) struct Compaction {
     calls: VecDeque<Value>,
     ordinal: u64,
     observations: VecDeque<(&'static str, Value)>,
+    budget_warned: bool,
 }
 
 impl Compaction {
@@ -134,6 +143,7 @@ impl Compaction {
             calls: VecDeque::new(),
             ordinal: 0,
             observations: VecDeque::new(),
+            budget_warned: false,
         })
     }
 
@@ -476,9 +486,8 @@ impl Compaction {
     pub fn after_response(&mut self, view: View<'_>) {
         // A retried request left no response, so it adds no exchange.
         if let Some(exchange) = self.current.take() {
-            if exchange.messages.last().unwrap()["role"] == "assistant"
-                && view.config.conversation.is_none()
-            {
+            let last_role = exchange.messages.last().unwrap()["role"].as_str();
+            if last_role == Some("assistant") && view.config.conversation.is_none() {
                 let config = view.config.compaction.as_ref().unwrap();
                 self.notices.push(message(
                     "user",
@@ -488,6 +497,19 @@ impl Compaction {
                         CONTINUE_TO_LIMIT_NOTICE
                     },
                 ));
+            } else if last_role == Some("tool")
+                && view.config.conversation.is_some()
+                && !self.budget_warned
+            {
+                let limits = &view.config.parameters.limits;
+                let remaining = view.facts.remaining_tokens;
+                if remaining > 0 && remaining < limits.tokens_per_call.get() {
+                    self.notices.push(message(
+                        "user",
+                        low_token_budget_notice(remaining, limits.generated_tokens.get()),
+                    ));
+                    self.budget_warned = true;
+                }
             }
             self.exchanges.push(exchange);
         }

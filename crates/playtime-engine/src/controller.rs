@@ -1243,6 +1243,11 @@ impl<I: IdSource> Controller<I> {
             && (!matches!(finish_reason, Some("stop" | "tool_calls"))
                 || (chat_final && finish_reason != Some("stop")))
         {
+            if finish_reason == Some("length") && self.remaining_tokens() == 0 {
+                self.diagnostic("turn generated-token budget exhausted before normal completion; partial output is retained in observations");
+                self.stop(StopReason::TokenLimit);
+                return;
+            }
             self.diagnostic("chat requires explicit normal completion; partial output is retained in observations");
             self.stop(StopReason::IncompleteModelResponse);
             return;

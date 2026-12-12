@@ -229,7 +229,8 @@ def check_host(report, lock):
 def worker_arguments(args, read_only=False):
     """Resolve worker session metadata without treating an opaque ID as a path."""
     allowed = {"--workspace", "--run-dir", "--request", "--state-dir", "--worker-session",
-               "--protocol-version", "--wall-seconds", "--tool-backend", "--native-policy",
+               "--protocol-version", "--wall-seconds", "--generated-tokens", "--tokens-per-call",
+               "--model-seconds", "--tool-backend", "--native-policy",
                "--output-contract", "--output-contract-sha256"}
     allowed |= {"--caller-deadline-unix-ms", "--repair-turns"}
     if read_only:

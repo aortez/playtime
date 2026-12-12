@@ -179,10 +179,12 @@ project fence. There is no replay, implicit recovery, publication or second agen
 loop. A caller must allow the wrapper's cleanup bounds (240 seconds covers the
 current client plus Framework host cleanup) before escalating termination.
 
-The default turn limits are 900 seconds, 32,768 generated tokens, 8,192 tokens per
-call, 300 seconds per model call and 90 seconds per command. A caller's shorter
-absolute deadline can cancel startup or execution. Completed continuation uses
-the same frozen configuration; changing `--wall-seconds` changes that binding.
+The default turn limits are 900 seconds (`--wall-seconds`), 32,768 generated
+tokens (`--generated-tokens`), 8,192 tokens per call (`--tokens-per-call`),
+300 seconds per model call (`--model-seconds`) and 90 seconds per command. A
+caller's shorter absolute deadline can cancel startup or execution. Completed
+continuation uses the same frozen configuration; changing any turn or call
+limit changes that binding.
 The reference-reporting instructions also change the configuration fingerprint:
 saved workers from the earlier full-field-only implementation are rejected, even
 though the external protocol remains version 1. Use the caller's explicit fresh
@@ -274,7 +276,9 @@ correction as its next request. That later invocation has a new evidence
 registry, so it must rerun any check it cites.
 
 `--repair-turns 1` lets the harness send one fixed correction request inside the
-same invocation instead, where earlier references are still citable. It is off by
+same invocation instead, where earlier references are still citable. Tool calls
+during a repair turn commit distinct `tool-<nonce>-repair-1-<effect>.json`
+artifacts so both turns' references stay valid without colliding. It is off by
 default and one turn is the maximum. The request names the rejection reason and
 the harness's own diagnostic; it never contains corrected content. A repair turn
 is a second full turn under the same frozen per-turn limits and, with Docker, a

@@ -388,3 +388,102 @@ fn host_execution_is_separate_from_compaction_and_workshop_allocations() {
             .any(|tool| tool["function"]["name"] == "start_process")
     );
 }
+
+#[test]
+fn low_token_budget_notice_warns_once_and_allows_clean_final_reply() {
+    let mut cfg = config();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 900.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Inspect the logs.", 0);
+    assert_eq!(chat.request().maximum_tokens, 512);
+    // Spend 450 tokens on a tool call, leaving 450 (< 512 per-call allowance).
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(450),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let second = chat.request();
+    assert_eq!(second.maximum_tokens, 450);
+    let notice = second.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("450 of 900 generated tokens remain"),
+        "{text}"
+    );
+    // One more tool call stays below the per-call allowance, but the notice is
+    // sent only once per turn.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c2","function":{"name":"read_file","arguments":{"path":"b.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(100),
+            prompt_tokens: Some(260),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"done"})));
+    let third = chat.request();
+    assert_eq!(third.maximum_tokens, 350);
+    assert_eq!(third.messages.last().unwrap()["role"], "tool");
+    let warnings = third
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn token budget notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("Wrapped up cleanly.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn exhausted_turn_token_budget_reports_token_limit_instead_of_incomplete() {
+    let mut cfg = config();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 600.try_into().unwrap();
+    let mut chat = Chat::new(cfg, None, "Inspect the logs.", 0);
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(500),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    assert_eq!(chat.request().maximum_tokens, 100);
+    // Truncating after consuming the last 100 tokens exhausts the turn budget.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"partial"}),
+            done: true,
+            generated_tokens: Some(100),
+            prompt_tokens: Some(260),
+        },
+        finish_reason: "length".into(),
+    });
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::TokenLimit)
+    );
+    assert!(matches!(
+        chat.controller.pending().unwrap().kind,
+        EffectKind::Cleanup
+    ));
+    chat.complete(Outcome::Cleaned(vec![]));
+    assert!(chat.controller.conversation_checkpoint().is_none());
+    assert_eq!(chat.controller.usage().known_generated_tokens(), 600);
+}

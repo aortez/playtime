@@ -76,8 +76,14 @@ struct Args {
     state_dir: Option<PathBuf>,
     #[arg(long)]
     worker_session: Option<String>,
-    #[arg(long, default_value_t = 900)]
+    #[arg(long, default_value_t = worker::DEFAULT_WALL_SECONDS)]
     wall_seconds: u64,
+    #[arg(long, default_value_t = worker::DEFAULT_GENERATED_TOKENS)]
+    generated_tokens: u64,
+    #[arg(long, default_value_t = worker::DEFAULT_TOKENS_PER_CALL)]
+    tokens_per_call: u64,
+    #[arg(long, default_value_t = worker::DEFAULT_MODEL_SECONDS)]
+    model_seconds: u64,
 }
 
 struct Events {
@@ -501,6 +507,12 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             None => config,
         }
     };
+    let config = worker::with_turn_limits(
+        config,
+        args.generated_tokens,
+        args.tokens_per_call,
+        args.model_seconds,
+    )?;
     // A saved session resumes under the binding it was saved with, and only with
     // the limits this invocation sets.
     let config = if resume {
