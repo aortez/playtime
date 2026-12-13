@@ -799,3 +799,95 @@ fn long_interrupted_input_has_a_bounded_preview_and_explicit_omission_count() {
     assert_eq!(report.pending_input.omitted_bytes, input.len() - 4096);
     assert!(report.context().unwrap().contains("omitted_bytes"));
 }
+
+#[test]
+fn streaming_model_chunks_batch_on_disk_and_flush_on_interval_or_completion() {
+    let root = Root::new();
+    let config = config();
+    let mut turn = Session::create(&root.0, config.clone())
+        .unwrap()
+        .begin("Summarize the repo.".into(), SequentialIds, 0)
+        .unwrap();
+    let mut now = 0;
+    complete(&mut turn, &mut now, Outcome::WorkspaceStarted);
+    let effect_id = turn.pending().unwrap().id;
+    turn.advance(now, Input::Dispatched { effect_id }).unwrap();
+    let event_files = || {
+        fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("events-") && name.ends_with(".jsonl")
+            })
+            .count()
+    };
+    let before_chunks = event_files();
+    // 50 rapid streaming chunks within <1s stay buffered in RAM instead of creating 50 synced files.
+    for i in 0..50 {
+        now += 5;
+        turn.advance(
+            now,
+            Input::Chunk {
+                effect_id,
+                chunk: json!({"thinking": format!("tok-{i} ")}),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(event_files(), before_chunks);
+    // Crossing the 1s batch window flushes all 51 accumulated chunks into a single batch file.
+    now += 1000;
+    turn.advance(
+        now,
+        Input::Chunk {
+            effect_id,
+            chunk: json!({"thinking": "flush-tick"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(event_files(), before_chunks + 1);
+    // Additional chunks flush together with the Model completion into one more batch file.
+    for i in 0..10 {
+        now += 5;
+        turn.advance(
+            now,
+            Input::Chunk {
+                effect_id,
+                chunk: json!({"text": format!("out-{i} ")}),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(event_files(), before_chunks + 1);
+    now += 5;
+    turn.advance(
+        now,
+        Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role": "assistant", "content": "Done."}),
+                    done: true,
+                    generated_tokens: Some(61),
+                    prompt_tokens: Some(100),
+                },
+                finish_reason: "stop".into(),
+            },
+        },
+    )
+    .unwrap();
+    complete(&mut turn, &mut now, Outcome::Cleaned(vec![]));
+    let session = turn.finish().unwrap();
+    assert!(session.checkpoint().is_some());
+    // Every single chunk record is still present in exact contiguous sequence order.
+    let records = read_records(&root);
+    let chunk_count = records.iter().filter(|r| r.kind == "model_chunk").count();
+    assert_eq!(chunk_count, 61);
+    for (idx, record) in records.iter().enumerate() {
+        assert_eq!(record.sequence, (idx + 1) as u64);
+    }
+    // Pair-record extraction reads batched multi-chunk files cleanly without write locks.
+    let bundle = playtime_harness::pair_records::extract_session(&root.0).unwrap();
+    assert_eq!(bundle.records.len(), 0);
+}
