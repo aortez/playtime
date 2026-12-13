@@ -51,7 +51,7 @@ Final response must be ONE JSON object (no Markdown fences or surrounding prose)
 status (\"done\", \"blocked\", or \"needs_input\"), \
 claims (array of objects: {id, statement, status (\"verified\"|\"refuted\"|\"blocked\"|\"unobserved\"), value, unit?, denominator?, evidence_refs}), \
 summary (string), \
-artifacts (array of {path, sha256, description} for files written inside your scratch directory; sha256 must be exact 64-char lowercase hex computed from the file on disk), \
+artifacts (array of {path, sha256, description} for files written inside your scratch directory; path MUST be relative to $PLAYTIME_SCRATCH_DIR such as \"summary.json\" with NO leading \"/\" and NO \"$PLAYTIME_SCRATCH_DIR/\" prefix; sha256 must be exact 64-char lowercase hex computed from the file on disk), \
 not_checked (string array of explicit scope gaps), \
 questions (string array; required non-empty if needs_input, empty if done), \
 blockers (string array; required non-empty if blocked, empty if done). \
@@ -84,6 +84,11 @@ pub fn inplace_config(
         ));
     }
     config.instructions = instructions;
+    // Compact earlier with structured summaries so exploratory helpers keep
+    // enough context headroom for build/verify steps and a repair turn.
+    config.compaction.trigger_percent = 60;
+    config.compaction.recent_exchanges = 3;
+    config.compaction.structured_summary = true;
     config.validate()?;
     Ok(config)
 }
@@ -150,8 +155,27 @@ pub fn validate_report(
     }
     let payload = worker::extract_report_json_payload(bytes)
         .map_err(|e| Rejection::new("invalid_output", e.to_string()))?;
-    let model: ModelHelperReport = serde_json::from_slice(payload)
+    let mut model: ModelHelperReport = serde_json::from_slice(payload)
         .map_err(|e| Rejection::new("invalid_output", format!("JSON parse error: {e}")))?;
+
+    // Models sometimes echo the full `$PLAYTIME_SCRATCH_DIR/<file>` path in
+    // `artifacts[].path`; normalize an exact prefix of this helper's scratch
+    // directory to a relative path while still rejecting escapes and other
+    // absolute paths in `validate_model_report_structure` and `hash_scratch_artifact`.
+    let canonical_scratch = scratch
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.to_path_buf());
+    for artifact in &mut model.artifacts {
+        if let Some(rel) = Path::new(&artifact.path)
+            .strip_prefix(&canonical_scratch)
+            .ok()
+            .or_else(|| Path::new(&artifact.path).strip_prefix(scratch).ok())
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            artifact.path = rel.to_owned();
+        }
+    }
 
     let mut errors = validate_model_report_structure(&model, expected_claim_ids);
 
@@ -424,7 +448,7 @@ mod tests {
                     "value": 58,
                     "unit": "columns",
                     "denominator": "58 baseline columns",
-                    "evidence_refs": [exec_ref, read_ref]
+                    "evidence_refs": [exec_ref.clone(), read_ref]
                 }
             ],
             "summary": "Verified 58/58 baseline columns.",
@@ -461,6 +485,54 @@ mod tests {
         );
         assert_eq!(verified.artifacts[0].size_bytes, payload.len() as u64);
         assert_eq!(sha.len(), 64);
+
+        // Absolute path pointing inside this helper's own scratch directory is
+        // normalized to a scratch-relative path and verified against disk SHA-256.
+        let abs_artifact_json = json!({
+            "status": "done",
+            "claims": [{
+                "id": "cols",
+                "statement": "58 baseline columns matched",
+                "status": "verified",
+                "value": 58,
+                "unit": "columns",
+                "evidence_refs": [exec_ref]
+            }],
+            "summary": "Verified with scratch-prefixed artifact path.",
+            "artifacts": [{
+                "path": scratch.join("canonical.json").display().to_string(),
+                "sha256": true_sha,
+                "description": "canonical output"
+            }],
+            "not_checked": [],
+            "questions": [],
+            "blockers": []
+        })
+        .to_string();
+        let abs_verified = validate_report(
+            abs_artifact_json.as_bytes(),
+            &artifacts_dir,
+            effects.evidence(),
+            &scratch,
+            &["cols".into()],
+        )
+        .expect("scratch-prefixed artifact path should normalize");
+        assert_eq!(abs_verified.artifacts[0].path, "canonical.json");
+
+        // Absolute path outside scratch must still be rejected.
+        let outside_json = abs_artifact_json.replace(
+            &scratch.join("canonical.json").display().to_string(),
+            "/etc/hosts",
+        );
+        let outside_err = validate_report(
+            outside_json.as_bytes(),
+            &artifacts_dir,
+            effects.evidence(),
+            &scratch,
+            &["cols".into()],
+        )
+        .unwrap_err();
+        assert_eq!(outside_err.reason, "invalid_claims");
 
         let _ = fs::remove_dir_all(root);
     }
