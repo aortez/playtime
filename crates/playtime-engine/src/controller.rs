@@ -1545,18 +1545,41 @@ impl<I: IdSource> Controller<I> {
             active.request.clone()
         };
         let mut timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
-        if let Some(seconds) = arguments["timeout_seconds"]
-            .as_f64()
-            .filter(|value| *value > 0.0)
-        {
-            timeout_ms = timeout_ms.min((seconds * 1000.0).ceil() as u64).max(1);
-        }
-        if matches!(self.tool_policy, ToolPolicy::ConfirmedExternal { .. }) {
-            // timeout_seconds limits the command INSIDE the bridge. Transport
-            // and return use the frozen command cap, still clipped by the work
-            // deadline. A 100ms request must not consume its return allowance
-            // while the committed intent is being published.
-            timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
+        let is_lead_wait =
+            name == "wait_events"
+                && self.config.compaction.as_ref().is_some_and(|c| {
+                    c.tool_profile == crate::execution::ToolProfile::InPlaceLeadV1
+                });
+        if is_lead_wait {
+            // Event-driven helper waits sleep at zero inference tokens and may
+            // span multiple minutes, capped by the remaining turn wall deadline
+            // rather than the short per-command cap.
+            let remaining_ms = self.deadline_ms.saturating_sub(self.now_ms).max(1);
+            timeout_ms = if let Some(seconds) = arguments["timeout_seconds"]
+                .as_f64()
+                .filter(|value| *value > 0.0)
+            {
+                ((seconds * 1000.0).ceil() as u64)
+                    .saturating_add(5_000)
+                    .min(remaining_ms)
+                    .max(1)
+            } else {
+                remaining_ms
+            };
+        } else {
+            if let Some(seconds) = arguments["timeout_seconds"]
+                .as_f64()
+                .filter(|value| *value > 0.0)
+            {
+                timeout_ms = timeout_ms.min((seconds * 1000.0).ceil() as u64).max(1);
+            }
+            if matches!(self.tool_policy, ToolPolicy::ConfirmedExternal { .. }) {
+                // timeout_seconds limits the command INSIDE the bridge. Transport
+                // and return use the frozen command cap, still clipped by the work
+                // deadline. A 100ms request must not consume its return allowance
+                // while the committed intent is being published.
+                timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
+            }
         }
         self.tool = Some(active);
         self.effect(EffectKind::Tool(request), timeout_ms, true);

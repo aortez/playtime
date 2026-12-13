@@ -407,6 +407,26 @@ impl ObservedEvidence {
                     }
                 }
             }
+            "wait_events" => {
+                if let Some(events) = original.get("events").and_then(Value::as_array) {
+                    for ev in events {
+                        if ev.get("verified").and_then(Value::as_bool) == Some(true)
+                            && let Some(id) = ev.get("helper_id").and_then(Value::as_str)
+                            && !id.trim().is_empty()
+                        {
+                            insert_bounded(&mut self.evidence_refs, id.trim().to_owned());
+                        }
+                    }
+                }
+            }
+            "read_helper_report" => {
+                if original.get("verified").and_then(Value::as_bool) == Some(true)
+                    && let Some(id) = original.get("helper_id").and_then(Value::as_str)
+                    && !id.trim().is_empty()
+                {
+                    insert_bounded(&mut self.evidence_refs, id.trim().to_owned());
+                }
+            }
             _ => {}
         }
     }

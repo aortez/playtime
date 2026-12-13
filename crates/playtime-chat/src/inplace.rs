@@ -9,10 +9,11 @@ use crate::{Result, native_project, runtime::Effects};
 use async_trait::async_trait;
 use playtime_docker::ToolReply;
 use playtime_engine::{Effect, EffectKind, Outcome, ToolRequest};
-use playtime_local::PrivateDirectory;
+use playtime_local::{PrivateDirectory, Token};
 use rustix::process::{Pid, Signal, WaitOptions};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -22,7 +23,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -48,16 +49,21 @@ const UNRESOLVED: &str = "in-place cleanup is unresolved; private active fence r
 pub struct Workspace {
     root: PathBuf,
     identity: (u64, u64),
+    scratch: Option<PathBuf>,
     environment: String,
     read_only: bool,
     state: Arc<PrivateDirectory>,
+    fence_name: String,
     _lease: File,
-    /// The private `active` fence is written: this turn has started commands.
+    /// The private active fence is written: this turn has started commands.
     active: bool,
     /// The last cleanup couldn't prove that every process stopped.
     residual: bool,
     /// Commands that outlived SIGKILL's grace. Tokio still owns their statuses.
     stuck: Vec<Child>,
+    /// Direct child PIDs owned by a higher-level orchestrator (e.g. Lead helper
+    /// subprocesses) that `exec`'s post-command sweep must not reap.
+    external_pids: Arc<Mutex<BTreeSet<i32>>>,
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
@@ -74,7 +80,7 @@ impl Workspace {
         protected: &[PathBuf],
         environment: &str,
     ) -> Result<Self> {
-        Self::open_with_mode(workspace, state, protected, environment, false)
+        Self::open_with_mode(workspace, None, state, protected, environment, false)
     }
 
     /// Admit the checkout for a read-only in-place role. `write_file` is
@@ -85,11 +91,40 @@ impl Workspace {
         protected: &[PathBuf],
         environment: &str,
     ) -> Result<Self> {
-        Self::open_with_mode(workspace, state, protected, environment, true)
+        Self::open_with_mode(workspace, None, state, protected, environment, true)
+    }
+
+    /// Admit the checkout read-only together with a private writable `scratch`
+    /// directory for a helper role. `write_file` is strictly confined to
+    /// `scratch`; `read_file` and `exec` can inspect both `workspace` and
+    /// `scratch`.
+    pub fn open_helper(
+        workspace: &Path,
+        scratch: &Path,
+        state: &Path,
+        protected: &[PathBuf],
+        environment: &str,
+    ) -> Result<Self> {
+        Self::open_with_mode(
+            workspace,
+            Some(scratch),
+            state,
+            protected,
+            environment,
+            true,
+        )
+    }
+
+    /// Register an external set of managed child PIDs (such as Lead-owned
+    /// helper subprocesses) so `exec`'s non-killing sweep does not reap them.
+    pub fn with_external_pids(mut self, pids: Arc<Mutex<BTreeSet<i32>>>) -> Self {
+        self.external_pids = pids;
+        self
     }
 
     fn open_with_mode(
         workspace: &Path,
+        scratch: Option<&Path>,
         state: &Path,
         protected: &[PathBuf],
         environment: &str,
@@ -115,40 +150,99 @@ impl Workspace {
                     .into(),
             );
         }
+        let scratch = match scratch {
+            Some(dir) => {
+                let canon = dir.canonicalize()?;
+                let info = fs::metadata(&canon)?;
+                if !info.is_dir() || canon == Path::new("/") {
+                    return Err(
+                        "the helper scratch directory must be a directory other than /".into(),
+                    );
+                }
+                if info.uid() != rustix::process::geteuid().as_raw() || info.mode() & 0o002 != 0 {
+                    return Err(
+                        "the helper scratch directory must belong to this account and not be world-writable"
+                            .into(),
+                    );
+                }
+                if canon.starts_with(&root) || root.starts_with(&canon) {
+                    return Err(
+                        "the helper scratch directory must be disjoint from the project checkout"
+                            .into(),
+                    );
+                }
+                Some(canon)
+            }
+            None => None,
+        };
         let mut protected = protected.to_vec();
         protected.extend([state.to_owned(), std::env::current_exe()?]);
         for path in protected {
-            if path.canonicalize()?.starts_with(&root) {
+            let canon = path.canonicalize()?;
+            if canon.starts_with(&root) {
                 return Err(
                     "the in-place workspace contains harness records or the running installation"
                         .into(),
                 );
             }
+            if let Some(scratch_dir) = &scratch
+                && (canon.starts_with(scratch_dir) || scratch_dir.starts_with(&canon))
+            {
+                return Err(
+                    "the helper scratch directory overlaps harness records or the running installation"
+                        .into(),
+                );
+            }
         }
         // Share the other backends' device/inode lease and active fence name.
+        // Read-only/helper roles take a shared lock so multiple concurrent
+        // readers do not contend; editing roles take an exclusive lock.
         // Never interpret or clear an existing fence.
         let directory = PrivateDirectory::open(
             &state.join(format!("project-{}-{}", metadata.dev(), metadata.ino())),
             true,
         )?;
-        let lease = directory.try_lock()?;
-        if directory.names()?.iter().any(|name| name == "active") {
+        let lease = if read_only {
+            directory.try_lock_shared()?
+        } else {
+            directory.try_lock()?
+        };
+        let existing = directory.names()?;
+        let unresolved = if read_only {
+            existing.iter().any(|name| name == "active")
+        } else {
+            existing
+                .iter()
+                .any(|name| name == "active" || name.starts_with("active-ro-"))
+        };
+        if unresolved {
             return Err("project has unresolved owned tools; no automatic recovery".into());
         }
+        let fence_name = if read_only {
+            format!("active-ro-{}", &Token::generate()?.expose()[..8])
+        } else {
+            "active".into()
+        };
         Ok(Self {
             root,
             identity: (metadata.dev(), metadata.ino()),
+            scratch,
             environment: environment.into(),
             read_only,
             state: Arc::new(directory),
+            fence_name,
             _lease: lease,
             active: false,
             residual: false,
             stuck: vec![],
+            external_pids: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    pub fn scratch(&self) -> Option<&Path> {
+        self.scratch.as_deref()
     }
     pub fn is_read_only(&self) -> bool {
         self.read_only
@@ -161,9 +255,21 @@ impl Workspace {
         if self.read_only {
             binding["read_only"] = true.into();
         }
+        if let Some(scratch) = &self.scratch {
+            binding["scratch"] = json!(scratch);
+        }
         binding
     }
     pub fn inventory(&self) -> String {
+        if let Some(scratch) = &self.scratch {
+            return format!(
+                "In-place helper tools run where this harness runs, as uid {} gid {}, with the harness's environment and the account's normal filesystem, network and process permissions. The project checkout {} is READ-ONLY for you: do not modify source, builds, or Git state inside it. Your private writable scratch directory is {} (also exported as $PLAYTIME_SCRATCH_DIR, with checkout in $PLAYTIME_CHECKOUT_DIR). write_file writes strictly inside your scratch directory (relative paths resolve against scratch). read_file resolves relative paths against the project checkout and can also read absolute paths inside scratch. exec accepts cwd inside either the project checkout or scratch (defaulting to the project checkout); if your brief needs a custom build or patch, export HEAD into your scratch directory and build there. Commands use Bash without profile or rc files, with the inherited PATH and HOME. Each exec has its own process group, which is killed if the command times out, and any background processes are stopped when this turn ends. Do not edit harness records or the running installation.",
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+                self.root.display(),
+                scratch.display()
+            );
+        }
         if self.read_only {
             return format!(
                 "In-place read-only inspection tools run where this harness runs, as uid {} gid {}, with the harness's environment and the account's normal filesystem, network and process permissions. write_file is denied. The project checkout is {}; relative paths and the default working directory use it. Commands use Bash without profile or rc files, with the inherited PATH and HOME. Each exec has its own process group, which is killed if the command times out. exec returns once the command has exited and its output is closed, and any background processes are stopped when this turn ends. Do not edit source, persistent state, harness records or the running installation.",
@@ -214,15 +320,19 @@ impl Workspace {
         }
         let reply = if let Some(message) = native_project::argument_error(&request.arguments) {
             error(message)
-        } else if self.read_only && request.name == "write_file" {
+        } else if self.read_only && self.scratch.is_none() && request.name == "write_file" {
             error("write_file is denied in read-only mode")
         } else if request.name == "exec" {
             self.exec(&request.arguments, deadline, cancel).await?
         } else {
-            let (root, request) = (self.root.clone(), request.clone());
+            let (root, write_root, request) = (
+                self.root.clone(),
+                self.scratch.clone().unwrap_or_else(|| self.root.clone()),
+                request.clone(),
+            );
             tokio::task::spawn_blocking(move || match request.name.as_str() {
                 "read_file" => read_file(&root, &request.arguments),
-                "write_file" => write_file(&root, &request.arguments),
+                "write_file" => write_file(&write_root, &request.arguments),
                 name => Err(format!("unknown tool: {name}").into()),
             })
             .await?
@@ -244,13 +354,22 @@ impl Workspace {
                 "command must be a string of at most {COMMAND_BYTES} bytes"
             )));
         }
-        let (root, cwd) = (
+        let (root, scratch, cwd) = (
             self.root.clone(),
+            self.scratch.clone(),
             arguments["cwd"].as_str().map(PathBuf::from),
         );
         let cwd = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
             let cwd = match cwd {
-                Some(cwd) => contained(&root, &cwd)?,
+                Some(cwd) => match contained(&root, &cwd) {
+                    Ok(path) => path,
+                    Err(root_err) => match &scratch {
+                        Some(scratch_root) => {
+                            contained(scratch_root, &cwd).map_err(|_| root_err)?
+                        }
+                        None => return Err(root_err),
+                    },
+                },
                 None => root,
             };
             if !cwd.is_dir() {
@@ -276,15 +395,21 @@ impl Workspace {
         }
         self.fence().await?;
         let start = Instant::now();
-        let spawned = Command::new("/bin/bash")
+        let mut command_builder = Command::new("/bin/bash");
+        command_builder
             .args(["--noprofile", "--norc", "-o", "pipefail", "-c", command])
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .kill_on_drop(true)
-            .spawn();
+            .kill_on_drop(true);
+        if let Some(scratch_dir) = &self.scratch {
+            command_builder
+                .env("PLAYTIME_CHECKOUT_DIR", &self.root)
+                .env("PLAYTIME_SCRATCH_DIR", scratch_dir);
+        }
+        let spawned = command_builder.spawn();
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => return Ok(error(format!("the command could not start: {e}"))),
@@ -374,16 +499,22 @@ impl Workspace {
         let marker = serde_json::to_vec(&json!({"capability":CAPABILITY,"binding":self.binding(),
             "controller_pid":rustix::process::getpid().as_raw_nonzero().get()}))?;
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || state.write_new("active", &marker)).await??;
+        let fence_name = self.fence_name.clone();
+        tokio::task::spawn_blocking(move || state.write_new(&fence_name, &marker)).await??;
         self.active = true;
         Ok(())
     }
     fn stuck_pids(&self) -> Vec<i32> {
-        self.stuck
+        let mut pids: Vec<i32> = self
+            .stuck
             .iter()
             .filter_map(Child::id)
             .filter_map(|id| i32::try_from(id).ok())
-            .collect()
+            .collect();
+        if let Ok(external) = self.external_pids.lock() {
+            pids.extend(external.iter().copied());
+        }
+        pids
     }
     /// Stop every process this turn left: whatever this controller still
     /// parents, which as a child subreaper includes orphaned descendants. The
@@ -418,8 +549,9 @@ impl Workspace {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let state = self.state.clone();
+        let fence_name = self.fence_name.clone();
         if !matches!(
-            tokio::task::spawn_blocking(move || state.remove("active")).await,
+            tokio::task::spawn_blocking(move || state.remove(&fence_name)).await,
             Ok(Ok(()))
         ) {
             self.residual = true;
@@ -872,5 +1004,108 @@ mod tests {
             refused.to_string().contains("no automatic recovery"),
             "unexpected refusal: {refused}"
         );
+    }
+
+    #[tokio::test]
+    async fn helper_mode_allows_concurrent_shared_leases_and_confines_writes_to_scratch() {
+        let root = Root::new();
+        let checkout = root.0.join("checkout");
+        let scratch1 = root.0.join("scratch-1");
+        let scratch2 = root.0.join("scratch-2");
+        let state = root.0.join("state");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&scratch1).unwrap();
+        fs::create_dir(&scratch2).unwrap();
+        PrivateDirectory::open(&state, true).unwrap();
+        fs::write(checkout.join("README.md"), "hello checkout\n").unwrap();
+
+        // Scratch overlapping checkout or state is refused.
+        assert!(Workspace::open_helper(&checkout, &checkout, &state, &[], "env").is_err());
+        assert!(Workspace::open_helper(&checkout, &state, &state, &[], "env").is_err());
+
+        // Two concurrent helper/readonly workspaces succeed on the same state dir,
+        // while an exclusive editing workspace is blocked.
+        let mut h1 = Workspace::open_helper(&checkout, &scratch1, &state, &[], "env").unwrap();
+        let h2 = Workspace::open_helper(&checkout, &scratch2, &state, &[], "env").unwrap();
+        let ro = Workspace::open_readonly(&checkout, &state, &[], "env").unwrap();
+        assert!(Workspace::open(&checkout, &state, &[], "env").is_err());
+        assert_eq!(h1.scratch(), Some(scratch1.as_path()));
+        assert_eq!(h1.binding()["scratch"], json!(scratch1));
+        assert!(h1.inventory().contains("READ-ONLY"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+        // write_file writes strictly inside scratch1; relative paths resolve in scratch1.
+        let wrote = h1
+            .tool(
+                &ToolRequest {
+                    name: "write_file".into(),
+                    arguments: json!({"path": "probe/out.txt", "content": "ok"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrote["bytes_written"], 2);
+        assert_eq!(
+            fs::read_to_string(scratch1.join("probe/out.txt")).unwrap(),
+            "ok"
+        );
+        assert!(!checkout.join("probe/out.txt").exists());
+
+        // Attempting to write into checkout is denied.
+        let denied = h1
+            .tool(
+                &ToolRequest {
+                    name: "write_file".into(),
+                    arguments: json!({"path": checkout.join("hacked.txt"), "content": "no"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(denied.get("error").is_some(), "expected error: {denied}");
+        assert!(!checkout.join("hacked.txt").exists());
+
+        // read_file reads from checkout by relative path and from scratch by absolute path.
+        let from_checkout = h1
+            .tool(
+                &ToolRequest {
+                    name: "read_file".into(),
+                    arguments: json!({"path": "README.md"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_checkout["content"], "hello checkout\n");
+        let from_scratch = h1
+            .tool(
+                &ToolRequest {
+                    name: "read_file".into(),
+                    arguments: json!({"path": scratch1.join("probe/out.txt")}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_scratch["content"], "ok");
+
+        // After all shared leases drop, an exclusive writer succeeds unless a stale
+        // active-ro-* fence was left behind.
+        drop(h1);
+        drop(h2);
+        drop(ro);
+        let metadata = fs::metadata(&checkout).unwrap();
+        let project = state.join(format!("project-{}-{}", metadata.dev(), metadata.ino()));
+        PrivateDirectory::open(&project, false)
+            .unwrap()
+            .write_new("active-ro-deadbeef", b"{}")
+            .unwrap();
+        assert!(Workspace::open(&checkout, &state, &[], "env").is_err());
     }
 }

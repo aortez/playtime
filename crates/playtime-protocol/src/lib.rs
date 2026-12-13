@@ -9,6 +9,7 @@ pub mod compaction;
 pub mod conversation;
 pub mod events;
 pub mod execution;
+pub mod helper;
 pub mod long_work;
 pub mod observations;
 pub mod pair_record;

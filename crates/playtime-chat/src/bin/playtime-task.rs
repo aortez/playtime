@@ -2,7 +2,7 @@
 //! stays in run-strata.py.
 use clap::{Parser, ValueEnum};
 use playtime_chat::{
-    Result, contract, inplace,
+    Result, contract, helper, inplace, lead,
     native::{Journal, Model, NativeEffects},
     native_project,
     readonly::{self, Role},
@@ -18,6 +18,7 @@ use playtime_local::{PrivateDirectory, Token};
 use playtime_strata::{Client, Endpoint, ModelLock};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{self, Write},
     net::Ipv4Addr,
@@ -110,6 +111,15 @@ struct Args {
     /// to replace (on resume) or seed (on a fresh session) the worker's carried memory.
     #[arg(long)]
     summary_override: Option<PathBuf>,
+    /// Private writable scratch directory for `--role helper` (disjoint from workspace).
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
+    /// Required claim ID(s) that `--role helper` must include in its claim-first report.
+    #[arg(long = "expected-claim-id")]
+    expected_claim_ids: Vec<String>,
+    /// Private JSON file configuring helper seats for `--role lead`.
+    #[arg(long)]
+    helper_seats: Option<PathBuf>,
 }
 
 struct Events {
@@ -141,6 +151,8 @@ enum Kind {
     Worker,
     Readonly,
     Contract,
+    Helper,
+    Lead,
 }
 
 /// What a caller reads to tell whether an attempt reached the model: the admitted
@@ -163,10 +175,10 @@ async fn record_invocation(
         records.write_new("output-contract.json", contract)?;
         records.write_new("request.txt", request)?;
     }
-    let (invoked_name, events_name) = if kind == Kind::Worker {
-        ("worker-invoked.json", "worker-events.jsonl")
-    } else {
-        ("invocation.json", "invocation-events.jsonl")
+    let (invoked_name, events_name) = match kind {
+        Kind::Worker | Kind::Lead => ("worker-invoked.json", "worker-events.jsonl"),
+        Kind::Helper => ("helper-invoked.json", "helper-events.jsonl"),
+        Kind::Readonly | Kind::Contract => ("invocation.json", "invocation-events.jsonl"),
     };
     records.write_new(invoked_name, &serde_json::to_vec(invoked)?)?;
     let log = Arc::new(std::sync::Mutex::new(Events {
@@ -248,7 +260,51 @@ impl DockerTools {
     }
 }
 
-type TaskEffects = Arc<Mutex<worker::EvidenceEffects<worker::ProjectEffects>>>;
+enum TaskEffectsBackend {
+    Standard(worker::EvidenceEffects<worker::ProjectEffects>),
+    Lead(Box<lead::LeadEffects<worker::EvidenceEffects<worker::ProjectEffects>>>),
+}
+
+impl TaskEffectsBackend {
+    fn evidence(&self) -> &worker::CommittedEvidence {
+        match self {
+            Self::Standard(inner) => inner.evidence(),
+            Self::Lead(lead) => lead.inner.evidence(),
+        }
+    }
+
+    fn set_project_effects(&mut self, next: worker::ProjectEffects) {
+        match self {
+            Self::Standard(inner) => inner.inner = next,
+            Self::Lead(lead) => lead.inner.inner = next,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl runtime::Effects for TaskEffectsBackend {
+    async fn execute(
+        &mut self,
+        effect: &playtime_engine::Effect,
+        deadline: Instant,
+        cancel: CancellationToken,
+        chunks: tokio::sync::mpsc::Sender<Value>,
+    ) -> playtime_engine::Outcome {
+        match self {
+            Self::Standard(inner) => inner.execute(effect, deadline, cancel, chunks).await,
+            Self::Lead(lead) => lead.execute(effect, deadline, cancel, chunks).await,
+        }
+    }
+
+    async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        match self {
+            Self::Standard(inner) => inner.cleanup(deadline).await,
+            Self::Lead(lead) => lead.cleanup(deadline).await,
+        }
+    }
+}
+
+type TaskEffects = Arc<Mutex<TaskEffectsBackend>>;
 
 /// Run one turn and forward its events. A failed event write cancels the turn
 /// and is reported only after the driver's owned cleanup.
@@ -318,27 +374,35 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         return Err("unsupported worker protocol".into());
     }
     let read_only = args.role.is_readonly();
+    let is_helper = args.role.is_helper();
+    let is_lead = args.role.is_lead();
     if args.describe_protocol {
-        let mut description = if read_only {
+        let mut description = if is_helper {
+            helper::capability()
+        } else if is_lead {
+            lead::capability()
+        } else if read_only {
             readonly::capability()
         } else {
             json!({"protocol":"playtime-worker","version":worker::PROTOCOL,"roles":["worker"],"report":"worker-report-v1","continuation":"completed-session-only", "readonly_invocation":readonly::capability(), "contract_invocation":contract::capability()})
         };
-        description["tools"] = match args.tool_backend {
-            ToolBackend::Docker if read_only => native_project::CAPABILITY,
-            ToolBackend::Docker => "project-docker-v1",
-            ToolBackend::InPlace => inplace::CAPABILITY,
-            ToolBackend::Native => native_project::CAPABILITY,
+        if !is_helper && !is_lead {
+            description["tools"] = match args.tool_backend {
+                ToolBackend::Docker if read_only => native_project::CAPABILITY,
+                ToolBackend::Docker => "project-docker-v1",
+                ToolBackend::InPlace => inplace::CAPABILITY,
+                ToolBackend::Native => native_project::CAPABILITY,
+            }
+            .into();
+            description["tool_backends"] = if read_only {
+                json!({"in-place":inplace::CAPABILITY,"native":native_project::CAPABILITY})
+            } else {
+                json!({"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
+                    "native":native_project::CAPABILITY})
+            };
+            description["native_policy_schema"] = 1.into();
+            description["native_helper_sha256"] = native_project::helper_sha256().into();
         }
-        .into();
-        description["tool_backends"] = if read_only {
-            json!({"in-place":inplace::CAPABILITY,"native":native_project::CAPABILITY})
-        } else {
-            json!({"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
-                "native":native_project::CAPABILITY})
-        };
-        description["native_policy_schema"] = 1.into();
-        description["native_helper_sha256"] = native_project::helper_sha256().into();
         if let Some(path) = &args.model_lock {
             let lock: ModelLock = serde_json::from_slice(&std::fs::read(path)?)?;
             lock.validate()?;
@@ -349,7 +413,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             };
             if let Some(transport) = transport {
                 description["transport"] = transport.into();
-                if !read_only {
+                if !read_only && !is_helper && !is_lead {
                     description["readonly_invocation"]["transport"] = transport.into();
                     description["contract_invocation"]["transport"] = transport.into();
                 }
@@ -358,7 +422,11 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         println!("{description}");
         return Ok(());
     }
-    let kind = if read_only {
+    let kind = if is_helper {
+        Kind::Helper
+    } else if is_lead {
+        Kind::Lead
+    } else if read_only {
         Kind::Readonly
     } else if args.output_contract.is_some() {
         Kind::Contract
@@ -391,23 +459,60 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                 return Err("structured output inputs require an output contract or an explicit read-only role".into());
             }
         }
+        Kind::Helper => {
+            if args.tool_backend != ToolBackend::InPlace
+                || args.scratch_dir.is_none()
+                || args.worker_session.is_some()
+                || args.output_contract.is_some()
+                || args.output_contract_sha256.is_some()
+                || args.request_sha256.is_some()
+            {
+                return Err("helper role requires --tool-backend in-place and --scratch-dir; fresh invocations only, without output contracts".into());
+            }
+        }
+        Kind::Lead => {
+            if args.tool_backend != ToolBackend::InPlace
+                || args.helper_seats.is_none()
+                || args.output_contract.is_some()
+                || args.output_contract_sha256.is_some()
+                || args.request_sha256.is_some()
+            {
+                return Err("lead role requires --tool-backend in-place and --helper-seats, without output contracts".into());
+            }
+        }
+    }
+    if kind != Kind::Helper && (args.scratch_dir.is_some() || !args.expected_claim_ids.is_empty()) {
+        return Err("--scratch-dir and --expected-claim-id belong to --role helper".into());
+    }
+    if kind != Kind::Lead && args.helper_seats.is_some() {
+        return Err("--helper-seats belongs to --role lead".into());
+    }
+    for claim_id in &args.expected_claim_ids {
+        if !playtime_protocol::helper::is_valid_identifier(
+            claim_id,
+            playtime_protocol::helper::MAX_CLAIM_ID_BYTES,
+        ) {
+            return Err(format!("invalid --expected-claim-id {claim_id:?}").into());
+        }
     }
     if kind != Kind::Contract && args.evidence_property.is_some() {
         return Err("evidence resolution belongs to worker contract invocations".into());
     }
-    if kind == Kind::Worker && (args.repair_turns != 0 || args.caller_deadline_unix_ms.is_some()) {
+    if matches!(kind, Kind::Worker | Kind::Lead)
+        && (args.repair_turns != 0 || args.caller_deadline_unix_ms.is_some())
+    {
         return Err(
-            "repair turns and caller deadlines belong to contract and read-only invocations".into(),
+            "repair turns and caller deadlines belong to contract, helper, and read-only invocations".into(),
         );
     }
-    if kind == Kind::Readonly
+    if matches!(kind, Kind::Readonly | Kind::Helper)
         && (args.mission.is_some()
             || args.rules.is_some()
             || args.ledger.is_some()
             || args.summary_override.is_some())
     {
         return Err(
-            "pinned mission/rules/ledger and summary override belong to worker or contract invocations"
+            "pinned mission/rules/ledger and summary override belong to worker, lead, or contract invocations"
                 .into(),
         );
     }
@@ -501,13 +606,16 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             Kind::Readonly => "ptr",
             Kind::Contract => "ptc",
             Kind::Worker => "ptw",
+            Kind::Helper => "pth",
+            Kind::Lead => "ptl",
         },
         Token::generate()?.expose()
     ));
     match kind {
         Kind::Worker => worker::session_id(&session_id)?,
+        Kind::Lead => lead::session_id(&session_id)?,
         Kind::Contract => contract::session_id(&session_id)?,
-        Kind::Readonly => (),
+        Kind::Readonly | Kind::Helper => (),
     }
     let session_path = state.join(&session_id);
     if resume && !session_path.join("config.json").exists() {
@@ -566,12 +674,20 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     } else {
         None
     };
+    let scratch_dir = args.scratch_dir.map(|p| p.canonicalize()).transpose()?;
+    let helper_seats_path = args.helper_seats.map(|p| p.canonicalize()).transpose()?;
+    let helper_seats = helper_seats_path
+        .as_ref()
+        .map(|p| lead::HelperSeatsFile::load_private(p))
+        .transpose()?;
     let mut protected = vec![run_dir.clone(), request, model_path.clone()];
     protected.extend(contract_path);
     protected.extend(mission_path);
     protected.extend(rules_path);
     protected.extend(ledger_path);
     protected.extend(summary_override_path);
+    protected.extend(helper_seats_path);
+    let external_pids = Arc::new(std::sync::Mutex::new(BTreeSet::<i32>::new()));
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&model_path)?)?;
     let limits = ProjectLimits {
         nano_cpus: 2_000_000_000,
@@ -610,15 +726,29 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             .ok_or("missing environment identity")?;
         let root = workspace.clone();
         let private = state.clone();
+        let scratch_for_open = scratch_dir.clone();
+        let external_pids_for_ws = external_pids.clone();
         let tools = tokio::task::spawn_blocking(move || {
-            if read_only {
+            if let Some(scratch) = scratch_for_open {
+                inplace::Workspace::open_helper(&root, &scratch, &private, &protected, &identity)
+            } else if read_only {
                 inplace::Workspace::open_readonly(&root, &private, &protected, &identity)
             } else {
                 inplace::Workspace::open(&root, &private, &protected, &identity)
+                    .map(|ws| ws.with_external_pids(external_pids_for_ws))
             }
         })
         .await??;
-        let config = if let Some(contract) = &contract {
+        let config = if is_helper {
+            helper::inplace_config(&lock, &tools, args.wall_seconds, &args.expected_claim_ids)?
+        } else if is_lead {
+            lead::inplace_config(
+                &lock,
+                &tools,
+                helper_seats.as_ref().ok_or("missing helper seats")?,
+                args.wall_seconds,
+            )?
+        } else if let Some(contract) = &contract {
             readonly::inplace_config(&lock, &tools, args.wall_seconds, args.role, contract)?
         } else {
             let config = worker::inplace_config(&lock, &tools, args.wall_seconds)?;
@@ -714,14 +844,19 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         )),
         (None, None) => None,
     };
-    let prefix = if kind == Kind::Worker {
-        "worker"
-    } else {
-        "invocation"
+    let prefix = match kind {
+        Kind::Worker | Kind::Lead => "worker",
+        Kind::Helper => "helper",
+        Kind::Readonly | Kind::Contract => "invocation",
     };
     let bound = |mut value: Value| {
         if let Some(binding) = &invocation {
             value["invocation"] = binding.clone();
+        }
+        if is_lead {
+            value["role"] = "lead".into();
+        } else if is_helper {
+            value["role"] = "helper".into();
         }
         value
     };
@@ -732,7 +867,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         println!(
             "{}",
             bound(
-                json!({"protocol":match kind {Kind::Readonly => "playtime-readonly", Kind::Contract => contract::PROTOCOL, Kind::Worker => "playtime-worker"},"version":worker::PROTOCOL,"inputs_valid":true,"execution":execution})
+                json!({"protocol":match kind {Kind::Readonly => "playtime-readonly", Kind::Contract => contract::PROTOCOL, Kind::Worker => "playtime-worker", Kind::Helper => "playtime-helper", Kind::Lead => "playtime-lead"},"version":worker::PROTOCOL,"inputs_valid":true,"execution":execution})
             )
         );
         return Ok(());
@@ -844,11 +979,25 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         docker_tools = Some(tools);
         effects
     };
-    let effects = worker::EvidenceEffects::new(backend, artifacts, 64 * 1024 * 1024)?;
-    let effects = Arc::new(Mutex::new(if read_only {
-        effects.with_all_tools()
+    let evidence_effects = worker::EvidenceEffects::new(backend, artifacts, 64 * 1024 * 1024)?;
+    let evidence_effects = if read_only || is_helper {
+        evidence_effects.with_all_tools()
     } else {
-        effects
+        evidence_effects
+    };
+    let effects: TaskEffects = Arc::new(Mutex::new(if let Some(seats) = helper_seats {
+        TaskEffectsBackend::Lead(Box::new(lead::LeadEffects::new(
+            evidence_effects,
+            workspace.clone(),
+            args.environment_identity
+                .clone()
+                .ok_or("missing environment identity")?,
+            run_dir.clone(),
+            seats,
+            external_pids,
+        )?))
+    } else {
+        TaskEffectsBackend::Standard(evidence_effects)
     }));
     let mut completed = turn(
         session,
@@ -860,16 +1009,18 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     )
     .await?;
     let mut rejected: Vec<Value> = Vec::new();
-    // Contract receipts always report repair turns. Read-only receipts report them
-    // only when the caller offered one, so other invocations keep their bytes.
-    let reported = kind == Kind::Contract || (kind == Kind::Readonly && args.repair_turns > 0);
+    // Contract and helper receipts always report repair turns. Read-only receipts
+    // report them only when the caller offered one, so other invocations keep their bytes.
+    let reported = kind == Kind::Contract
+        || kind == Kind::Helper
+        || (kind == Kind::Readonly && args.repair_turns > 0);
     // The completed session keeps its lock until the terminal receipt is written.
     let (result, session) = loop {
         let cleanup = completed.result.cleanup;
         if completed.result.reason != playtime_core::StopReason::AgentFinished
             || cleanup != playtime_protocol::events::CleanupOutcome::Complete
         {
-            if kind != Kind::Readonly {
+            if !matches!(kind, Kind::Readonly | Kind::Helper) {
                 let _ = worker::save_long_work_artifacts(
                     &records,
                     &session_path,
@@ -887,7 +1038,9 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     json!({"schema_version":1,"type":format!("{prefix}_failed"),"session_id":session_id,"reason":completed.result.reason,"cleanup":cleanup,"usage":completed.result.usage}),
                 ),
             );
-            if kind != Kind::Worker {
+            if kind == Kind::Helper {
+                records.write_new("helper-result.json", &serde_json::to_vec(&failure)?)?;
+            } else if !matches!(kind, Kind::Worker | Kind::Lead) {
                 records.write_new("invocation-result.json", &serde_json::to_vec(&failure)?)?;
             }
             emit(&log, failure).await?;
@@ -898,22 +1051,35 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             .take()
             .ok_or("completed session unavailable")?;
         let (turn_id, response) = final_response(&session)?;
-        let raw = match rejected.len() {
-            0 => "response.raw.txt".to_owned(),
-            attempt => format!("response.repair-{attempt}.raw.txt"),
+        let raw = match (kind, rejected.len()) {
+            (Kind::Helper, 0) => "helper-report.raw.txt".to_owned(),
+            (Kind::Helper, attempt) => format!("helper-report.repair-{attempt}.raw.txt"),
+            (_, 0) => "response.raw.txt".to_owned(),
+            (_, attempt) => format!("response.repair-{attempt}.raw.txt"),
         };
         let saved = match kind {
-            Kind::Worker => match worker::save_report(
+            Kind::Worker | Kind::Lead => match worker::save_report(
                 &response,
                 &records,
                 &artifact_directory,
                 effects.lock().await.evidence(),
             ) {
                 Ok((report, report_sha256)) => {
-                    break (
+                    let mut receipt = bound(
                         json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
-                        session,
                     );
+                    if kind == Kind::Lead
+                        && let Ok(summary_bytes) =
+                            records.read("helpers-summary.json", 4 * 1024 * 1024)
+                    {
+                        use sha2::Digest;
+                        let sha: String = sha2::Sha256::digest(&summary_bytes)
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        receipt["helpers_summary_sha256"] = sha.into();
+                    }
+                    break (receipt, session);
                 }
                 Err(error) => {
                     let _ = worker::save_long_work_artifacts(
@@ -928,6 +1094,39 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     return Err(error);
                 }
             },
+            Kind::Helper => {
+                match helper::save_report(
+                    &response,
+                    &records,
+                    &raw,
+                    &artifact_directory,
+                    effects.lock().await.evidence(),
+                    scratch_dir.as_deref().ok_or("missing helper scratch_dir")?,
+                    &args.expected_claim_ids,
+                )? {
+                    Ok((report, report_sha256)) => {
+                        break (
+                            repairs(
+                                reported,
+                                &rejected,
+                                bound(json!({
+                                    "schema_version": 1,
+                                    "type": "helper_finished",
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    "cleanup": cleanup,
+                                    "status": report.status,
+                                    "claims_count": report.claims.len(),
+                                    "usage": completed.result.usage,
+                                    "report_sha256": report_sha256
+                                })),
+                            ),
+                            session,
+                        );
+                    }
+                    Err(rejection) => Err(rejection),
+                }
+            }
             Kind::Readonly => readonly::save_response(
                 &response,
                 &records,
@@ -975,7 +1174,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         }
         if repair && let Some(tools) = &docker_tools {
             match tools.effects(model.clone()).await {
-                Ok(next) => effects.lock().await.inner = next,
+                Ok(next) => effects.lock().await.set_project_effects(next),
                 Err(error) => {
                     eprintln!("playtime-task: repair turn unavailable: {error}");
                     repair = false;
@@ -983,7 +1182,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             }
         }
         if !repair {
-            if kind != Kind::Readonly {
+            if !matches!(kind, Kind::Readonly | Kind::Helper) {
                 let _ = worker::save_long_work_artifacts(
                     &records,
                     &session_path,
@@ -994,7 +1193,12 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     summary_overridden,
                 );
             }
-            let mut failure = json!({"schema_version":1,"type":"invocation_failed","session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage});
+            let fail_type = if kind == Kind::Helper {
+                "helper_failed"
+            } else {
+                "invocation_failed"
+            };
+            let mut failure = json!({"schema_version":1,"type":fail_type,"session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage});
             // A read-only invocation offered no repair turn keeps its original receipt.
             if reported {
                 failure["detail"] = rejection.detail.as_str().into();
@@ -1003,15 +1207,20 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             if late {
                 failure["repair_skipped"] = "caller_deadline".into();
             }
-            records.write_new("invocation-result.json", &serde_json::to_vec(&failure)?)?;
+            let fail_file = if kind == Kind::Helper {
+                "helper-result.json"
+            } else {
+                "invocation-result.json"
+            };
+            records.write_new(fail_file, &serde_json::to_vec(&failure)?)?;
             emit(&log, failure).await?;
             return Err(rejection.into());
         }
         rejected.push(json!({"turn_id":turn_id,"reason":rejection.reason,"detail":rejection.detail,"cleanup":cleanup,"usage":completed.result.usage}));
-        let correction = if kind == Kind::Readonly {
-            readonly::repair_request(&rejection)
-        } else {
-            contract::repair_request(&rejection)
+        let correction = match kind {
+            Kind::Readonly => readonly::repair_request(&rejection),
+            Kind::Helper => helper::repair_request(&rejection),
+            _ => contract::repair_request(&rejection),
         };
         completed = turn(session, correction, None, effects.clone(), &log, &cancel).await?;
     };

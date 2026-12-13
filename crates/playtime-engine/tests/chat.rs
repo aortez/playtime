@@ -314,6 +314,7 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
         ToolProfile::HostV1,
         ToolProfile::NativeV1,
         ToolProfile::InPlaceV1,
+        ToolProfile::InPlaceLeadV1,
     ] {
         cfg.execution.tool_profile = profile;
         let suffix = match profile {
@@ -321,6 +322,7 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
             ToolProfile::HostV1 => ",\"tool_profile\":\"host_v1\"",
             ToolProfile::NativeV1 => ",\"tool_profile\":\"native_v1\"",
             ToolProfile::InPlaceV1 => ",\"tool_profile\":\"in_place_v1\"",
+            ToolProfile::InPlaceLeadV1 => ",\"tool_profile\":\"in_place_lead_v1\"",
         };
         let expected = format!(
             "{{\"schema_version\":1,\"model\":{},\"workspace\":{},\"instructions\":{},\"inventory\":{},\"mode\":\"simulation\",\"tool_policy\":{},\"parameters\":{},\"compaction\":{{\"schema_version\":1,\"trigger_percent\":75,\"recent_exchanges\":2,\"summary_tokens\":256,\"instructions\":{},\"allow_finish_run\":false{suffix}}}}}",
@@ -338,7 +340,11 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
         assert_eq!(loaded.fingerprint().unwrap(), cfg.fingerprint().unwrap());
         assert_eq!(
             loaded.tools().len(),
-            if profile == ToolProfile::HostV1 { 7 } else { 3 }
+            match profile {
+                ToolProfile::HostV1 => 7,
+                ToolProfile::InPlaceLeadV1 => 8,
+                _ => 3,
+            }
         );
     }
 }
@@ -504,4 +510,36 @@ fn exhausted_turn_token_budget_reports_token_limit_instead_of_incomplete() {
     chat.complete(Outcome::Cleaned(vec![]));
     assert!(chat.controller.conversation_checkpoint().is_none());
     assert_eq!(chat.controller.usage().known_generated_tokens(), 600);
+}
+
+#[test]
+fn lead_wait_events_uses_remaining_turn_wall_deadline_not_command_cap() {
+    let mut cfg = config();
+    cfg.execution.tool_profile = playtime_engine::execution::ToolProfile::InPlaceLeadV1;
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.command_seconds = 90.try_into().unwrap();
+    let mut chat = Chat::new(cfg, None, "Wait for helpers.", 0);
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"w1","function":{"name":"wait_events","arguments":{"timeout_seconds":300}}}]}),
+            done: true,
+            generated_tokens: Some(20),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    let pending = chat.controller.pending().expect("wait_events effect");
+    assert!(matches!(pending.kind, EffectKind::Tool(ref r) if r.name == "wait_events"));
+    // Deadline must exceed the 90s command_seconds cap (now_ms + 300s + 5s margin).
+    assert!(
+        (305_000..=306_000).contains(&pending.deadline_ms),
+        "unexpected wait_events deadline_ms: {}",
+        pending.deadline_ms
+    );
+    // Pair-record polling detector must not flag event-driven wait_events as busy polling.
+    assert!(
+        playtime_protocol::pair_record::wait_ms("wait_events", &json!({"timeout_seconds": 300}))
+            .is_none()
+    );
 }

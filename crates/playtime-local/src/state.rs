@@ -84,7 +84,23 @@ impl PrivateDirectory {
     }
     /// Acquire the same private lease without waiting behind another client.
     pub fn try_lock(&self) -> io::Result<File> {
-        lock_for(&self.0, OsStr::new(".lock"), std::time::Duration::ZERO)
+        lock_for(
+            &self.0,
+            OsStr::new(".lock"),
+            std::time::Duration::ZERO,
+            false,
+        )
+    }
+    /// Acquire a shared (read-only) private lease without waiting behind an
+    /// exclusive writer. Multiple shared leases succeed concurrently; an
+    /// exclusive `try_lock` fails with `WouldBlock` while any shared lease is held.
+    pub fn try_lock_shared(&self) -> io::Result<File> {
+        lock_for(
+            &self.0,
+            OsStr::new(".lock"),
+            std::time::Duration::ZERO,
+            true,
+        )
     }
     fn name(name: &str) -> io::Result<&OsStr> {
         if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\0') {
@@ -130,9 +146,14 @@ pub fn lock_private(path: &Path) -> io::Result<File> {
     lock(&directory, path.file_name().ok_or_else(invalid)?)
 }
 fn lock(directory: &Directory, name: &OsStr) -> io::Result<File> {
-    lock_for(directory, name, std::time::Duration::from_secs(5))
+    lock_for(directory, name, std::time::Duration::from_secs(5), false)
 }
-fn lock_for(directory: &Directory, name: &OsStr, wait: std::time::Duration) -> io::Result<File> {
+fn lock_for(
+    directory: &Directory,
+    name: &OsStr,
+    wait: std::time::Duration,
+    shared: bool,
+) -> io::Result<File> {
     let file = File::from(openat(
         &directory.0,
         name,
@@ -152,7 +173,12 @@ fn lock_for(directory: &Directory, name: &OsStr, wait: std::time::Duration) -> i
     // Bounded contention avoids wedging a caller behind a hung peer.
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match file.try_lock() {
+        let attempt = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match attempt {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10))

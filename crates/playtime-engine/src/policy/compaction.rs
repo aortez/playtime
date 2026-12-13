@@ -580,7 +580,16 @@ impl Compaction {
                         msg["role"] == "tool"
                             && matches!(
                                 msg["tool_name"].as_str(),
-                                Some("write_file" | "exec" | "update_ledger")
+                                Some(
+                                    "write_file"
+                                        | "exec"
+                                        | "update_ledger"
+                                        | "assign_helper"
+                                        | "wait_events"
+                                        | "read_helper_report"
+                                        | "diff_helper_claims"
+                                        | "cancel_helper"
+                                )
                             )
                     })
                 });

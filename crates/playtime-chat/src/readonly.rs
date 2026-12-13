@@ -23,10 +23,18 @@ pub enum Role {
     Setup,
     Supervisor,
     Reviewer,
+    Helper,
+    Lead,
 }
 impl Role {
     pub fn is_readonly(self) -> bool {
-        self != Self::Worker
+        matches!(self, Self::Setup | Self::Supervisor | Self::Reviewer)
+    }
+    pub fn is_helper(self) -> bool {
+        self == Self::Helper
+    }
+    pub fn is_lead(self) -> bool {
+        self == Self::Lead
     }
 }
 

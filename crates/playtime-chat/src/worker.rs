@@ -206,6 +206,58 @@ pub fn resolve(
     Ok((command.into(), exit_code))
 }
 
+/// Resolve any committed tool record (`exec`, `read_file`, or `write_file`) captured
+/// by `EvidenceEffects` in this invocation for claim-first helper verification.
+pub fn resolve_any(
+    name: &str,
+    artifacts: &PrivateDirectory,
+    evidence: &CommittedEvidence,
+) -> Result<playtime_protocol::helper::ResolvedClaimEvidence> {
+    let digest = evidence
+        .digests
+        .get(name)
+        .ok_or_else(|| format!("unknown evidence reference {name:?}"))?;
+    let bytes = artifacts.read(name, MAX_REPORT)?;
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != *digest {
+        return Err(format!("captured evidence {name:?} changed on disk").into());
+    }
+    let record: Value = serde_json::from_slice(&bytes)?;
+    if record["schema_version"] != PROTOCOL {
+        return Err(format!("evidence {name:?} has unsupported schema_version").into());
+    }
+    if record["result"].get("error").is_some() {
+        return Err(format!("evidence {name:?} recorded a tool error").into());
+    }
+    if record["result"].get("timed_out") == Some(&Value::Bool(true)) {
+        return Err(format!("evidence {name:?} timed out").into());
+    }
+    let tool = record["tool"].as_str().unwrap_or("exec").to_owned();
+    let (command, exit_code, path) = if tool == "exec" {
+        let command = record["command"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("evidence {name:?} is missing captured command"))?
+            .to_owned();
+        let exit_code = record["result"]["exit_code"]
+            .as_i64()
+            .ok_or_else(|| format!("evidence {name:?} is missing captured exit_code"))?;
+        (Some(command), Some(exit_code), None)
+    } else {
+        let path = record["arguments"]["path"]
+            .as_str()
+            .or_else(|| record["result"]["path"].as_str())
+            .map(str::to_owned);
+        (None, None, path)
+    };
+    Ok(playtime_protocol::helper::ResolvedClaimEvidence {
+        evidence_ref: name.to_owned(),
+        tool,
+        command,
+        exit_code,
+        path,
+    })
+}
+
 pub(crate) fn unwrap_single_markdown_fence(bytes: &[u8]) -> &[u8] {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return bytes;
@@ -230,14 +282,7 @@ pub(crate) fn unwrap_single_markdown_fence(bytes: &[u8]) -> &[u8] {
     inner.trim().as_bytes()
 }
 
-pub fn validate_report(
-    bytes: &[u8],
-    artifacts: &PrivateDirectory,
-    evidence: &CommittedEvidence,
-) -> Result<Report> {
-    if bytes.len() as u64 > MAX_REPORT {
-        return Err("worker report exceeds 1 MiB".into());
-    }
+pub(crate) fn extract_report_json_payload(bytes: &[u8]) -> Result<&[u8]> {
     let unwrapped = unwrap_single_markdown_fence(bytes);
     // Some local models preface an otherwise complete report (optionally inside
     // a single Markdown code fence) with prose. Accept only one trailing object,
@@ -269,6 +314,18 @@ pub fn validate_report(
             return Err("ambiguous worker report wrapper".into());
         }
     }
+    Ok(payload)
+}
+
+pub fn validate_report(
+    bytes: &[u8],
+    artifacts: &PrivateDirectory,
+    evidence: &CommittedEvidence,
+) -> Result<Report> {
+    if bytes.len() as u64 > MAX_REPORT {
+        return Err("worker report exceeds 1 MiB".into());
+    }
+    let payload = extract_report_json_payload(bytes)?;
     let model: Report<ModelVerification> = serde_json::from_slice(payload)?;
     let mut verification = Vec::with_capacity(model.verification.len());
     let mut selected = BTreeSet::new();

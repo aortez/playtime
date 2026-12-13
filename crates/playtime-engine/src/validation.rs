@@ -9,11 +9,13 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
     let schema = &tool["function"]["parameters"];
     let properties = schema["properties"].as_object().unwrap();
     if arguments.keys().any(|key| !properties.contains_key(key))
-        || schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|key| !arguments.contains_key(key.as_str().unwrap()))
+        || schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|req| {
+                req.iter()
+                    .any(|key| !arguments.contains_key(key.as_str().unwrap()))
+            })
     {
         return Some("Unexpected or missing tool arguments".into());
     }
