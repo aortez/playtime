@@ -343,6 +343,7 @@ pub struct LeadEffects<E> {
     seats: HelperSeatsFile,
     external_pids: Arc<Mutex<BTreeSet<i32>>>,
     turn_start: Instant,
+    turn_wall_seconds: u64,
     next_ordinal: u32,
     running: BTreeMap<String, RunningHelper>,
     finished: BTreeMap<String, FinishedHelper>,
@@ -360,6 +361,7 @@ impl<E> LeadEffects<E> {
         run_dir: PathBuf,
         seats: HelperSeatsFile,
         external_pids: Arc<Mutex<BTreeSet<i32>>>,
+        turn_wall_seconds: u64,
     ) -> Result<Self> {
         let helpers_root = run_dir.join("helpers");
         PrivateDirectory::open(&helpers_root, true)?;
@@ -373,6 +375,7 @@ impl<E> LeadEffects<E> {
             seats,
             external_pids,
             turn_start: Instant::now(),
+            turn_wall_seconds,
             next_ordinal: 1,
             running: BTreeMap::new(),
             finished: BTreeMap::new(),
@@ -427,7 +430,7 @@ impl<E> LeadEffects<E> {
         }
     }
 
-    async fn handle_assign_helper(&mut self, arguments: &Value, deadline: Instant) -> Value {
+    async fn handle_assign_helper(&mut self, arguments: &Value) -> Value {
         self.drain_ready_completions();
         let Some(seat_name) = arguments["seat"].as_str() else {
             return json!({"error": "seat must be a string"});
@@ -493,7 +496,8 @@ impl<E> LeadEffects<E> {
             return json!({"error": format!("seat {seat_name:?} is busy ({:?}); call wait_events first or assign an idle seat", seat_busy)});
         }
 
-        let remaining_turn_secs = deadline
+        let turn_deadline = self.turn_start + Duration::from_secs(self.turn_wall_seconds);
+        let remaining_turn_secs = turn_deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
             .saturating_sub(15);
@@ -1329,7 +1333,7 @@ impl<E: Effects> Effects for LeadEffects<E> {
         if let EffectKind::Tool(ToolRequest { name, arguments }) = &effect.kind {
             match name.as_str() {
                 "assign_helper" => {
-                    return Outcome::Tool(self.handle_assign_helper(arguments, deadline).await);
+                    return Outcome::Tool(self.handle_assign_helper(arguments).await);
                 }
                 "wait_events" => {
                     return Outcome::Tool(

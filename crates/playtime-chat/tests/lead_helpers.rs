@@ -441,7 +441,7 @@ fn lead_runs_parallel_helpers_verifies_claims_repairs_diffs_and_updates_ledger()
             "nash": {
                 "endpoint": nash_server.endpoint,
                 "model_lock": model_lock_abs,
-                "wall_seconds": 60,
+                "wall_seconds": 180,
                 "repair_turns": 1,
                 "description": "Mock Nash"
             },
@@ -492,7 +492,7 @@ fn lead_runs_parallel_helpers_verifies_claims_repairs_diffs_and_updates_ledger()
             "--helper-seats",
             seats_dir.join("helper-seats.json").to_str().unwrap(),
             "--wall-seconds",
-            "120",
+            "300",
         ])
         .stdin(Stdio::null())
         .output()
@@ -567,6 +567,9 @@ fn lead_runs_parallel_helpers_verifies_claims_repairs_diffs_and_updates_ledger()
     let carson_result = read_json(&run_dir.join("helpers/helper-002/run/helper-result.json"));
     assert_eq!(carson_result["type"], "helper_finished");
     assert_eq!(carson_result["repair_turns_used"], 1);
+    // Nash's dispatch received the full 180s seat wall budget (not clamped to 90s command cap).
+    let nash_dispatch = read_json(&run_dir.join("helpers/helper-001/dispatch.json"));
+    assert_eq!(nash_dispatch["wall_seconds"], 180);
 
     // Ledger saved with I1 done.
     let final_ledger = read_json(&run_dir.join("ledger.json"));

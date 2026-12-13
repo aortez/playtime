@@ -995,6 +995,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             run_dir.clone(),
             seats,
             external_pids,
+            args.wall_seconds,
         )?))
     } else {
         TaskEffectsBackend::Standard(evidence_effects)
