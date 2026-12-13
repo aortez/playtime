@@ -206,7 +206,7 @@ pub fn resolve(
     Ok((command.into(), exit_code))
 }
 
-fn unwrap_single_markdown_fence(bytes: &[u8]) -> &[u8] {
+pub(crate) fn unwrap_single_markdown_fence(bytes: &[u8]) -> &[u8] {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return bytes;
     };

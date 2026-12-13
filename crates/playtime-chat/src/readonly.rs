@@ -128,7 +128,12 @@ pub fn save_response(
     contract: &Contract,
 ) -> Result<std::result::Result<String, Rejection>> {
     records.write_new(raw_name, response.as_bytes())?;
-    let validated = match contract.validate(response.as_bytes()) {
+    let candidate = if response.len() > MAX_RESPONSE {
+        response.as_bytes()
+    } else {
+        worker::unwrap_single_markdown_fence(response.as_bytes())
+    };
+    let validated = match contract.validate(candidate) {
         Ok(value) => value,
         Err(error) => return Ok(Err(Rejection::new("invalid_output", error))),
     };
@@ -296,5 +301,53 @@ mod tests {
             digest(&records.read("response.json", MAX_RESPONSE as u64).unwrap())
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn save_response_unwraps_single_clean_markdown_fence_and_rejects_ambiguous_wrappers() {
+        let contract = contract(schema()).unwrap();
+        let body = r#"{"decision":"ready","notes":["ok"]}"#;
+        for valid in [
+            format!("```json\n{body}\n```"),
+            format!("```\n{body}\n```\n"),
+            format!("\n```JSON\n{body}\n```\n"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "readonly-fence-ok-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let sha = save_response(&valid, &records, "response.raw.txt", &contract)
+                .unwrap()
+                .expect("single clean fence should unwrap");
+            assert_eq!(
+                records
+                    .read("response.raw.txt", MAX_RESPONSE as u64)
+                    .unwrap(),
+                valid.as_bytes()
+            );
+            let canonical = records.read("response.json", MAX_RESPONSE as u64).unwrap();
+            assert_eq!(sha, digest(&canonical));
+            let parsed: Value = serde_json::from_slice(&canonical).unwrap();
+            assert_eq!(parsed, json!({"decision": "ready", "notes": ["ok"]}));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        for rejected in [
+            format!("Done.\n```json\n{body}\n```"),
+            format!("```json\n{body}\n```\nextra"),
+            format!("```json\n{body}\n```\n```json\n{body}\n```"),
+            format!("```json {body}```"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "readonly-fence-err-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let err = save_response(&rejected, &records, "response.raw.txt", &contract)
+                .unwrap()
+                .expect_err("ambiguous fence wrapper must be rejected");
+            assert_eq!(err.reason, "invalid_output");
+            assert!(!root.join("response.json").exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }
