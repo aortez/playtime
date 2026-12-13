@@ -39,6 +39,7 @@ pub trait Effects: Send + 'static {
 }
 pub struct Completed {
     pub session: Option<Session>,
+    pub long_work: Option<playtime_protocol::long_work::LongWorkState>,
     pub result: RunResult,
 }
 type ChatTurn = Turn<SequentialIds>;
@@ -259,6 +260,7 @@ async fn drive<E: Effects>(
     if let Some(error) = storage_error {
         return Err(format!("session write failed; turn remains fenced: {error}").into());
     }
+    let long_work = turn.long_work_state().cloned();
     let session = if result.reason == playtime_core::StopReason::AgentFinished
         && result.cleanup == playtime_protocol::events::CleanupOutcome::Complete
     {
@@ -266,5 +268,9 @@ async fn drive<E: Effects>(
     } else {
         None
     };
-    Ok(Completed { session, result })
+    Ok(Completed {
+        session,
+        long_work,
+        result,
+    })
 }

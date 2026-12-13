@@ -795,3 +795,82 @@ fn rejected_worker_and_contract_reports_still_save_long_work_artifacts() {
     assert_eq!(summary2["summary_overrides"].as_array().unwrap().len(), 1);
     assert_eq!(summary2["latest_summary"]["source"], "override");
 }
+
+#[test]
+fn non_finished_worker_turn_still_saves_verified_ledger_and_observed_counts() {
+    let fixture = Fixture::new();
+    let ledger = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "items": [
+            {"id": "L1", "title": "Write out.txt", "status": "open"},
+            {"id": "L2", "title": "Follow-up check", "status": "open"}
+        ]
+    }))
+    .unwrap();
+    let server = model(vec![
+        Step::Call(
+            "write_file",
+            json!({"path": "out.txt", "content": "done\n"}),
+        ),
+        Step::Call(
+            "update_ledger",
+            json!({
+                "id": "L1",
+                "status": "done",
+                "evidence": ["file:out.txt"],
+                "notes": "Closed before hitting wall limit."
+            }),
+        ),
+        Step::Exec(json!({"command": "sleep 3"})),
+    ]);
+    let run = fixture.run(&[
+        ("mission.md", b"Deliver out.txt cleanly."),
+        ("initial-ledger.json", &ledger),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_playtime-task"))
+        .current_dir(&run)
+        .args(["--tool-backend", "in-place", "--endpoint", &server.endpoint])
+        .args(["--model-lock", "model.lock.json"])
+        .arg("--state-dir")
+        .arg(fixture.0.join("state"))
+        .arg("--workspace")
+        .arg(fixture.checkout())
+        .arg("--run-dir")
+        .arg(&run)
+        .args([
+            "--request",
+            "prompt.txt",
+            "--wall-seconds",
+            "2",
+            "--environment-identity",
+            "image@sha256:wall-limit-ledger",
+            "--mission",
+            "mission.md",
+            "--ledger",
+            "initial-ledger.json",
+            "--structured-summary",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "wall-limit turn must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("worker turn did not finish; no automatic replay"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved_ledger = read(&run.join("ledger.json"));
+    assert_eq!(saved_ledger["items"][0]["id"], "L1");
+    assert_eq!(saved_ledger["items"][0]["status"], "done");
+    assert_eq!(
+        saved_ledger["items"][0]["evidence"],
+        json!(["file:out.txt"])
+    );
+    assert_eq!(saved_ledger["items"][1]["status"], "open");
+    let summary = read(&run.join("long-work-summary.json"));
+    assert_eq!(summary["in_force"]["done_ids"], json!(["L1"]));
+    assert_eq!(summary["in_force"]["open_ids"], json!(["L2"]));
+    assert_eq!(summary["observed_counts"]["files_written"], 1);
+    assert_eq!(summary["ledger_events"].as_array().unwrap().len(), 1);
+}

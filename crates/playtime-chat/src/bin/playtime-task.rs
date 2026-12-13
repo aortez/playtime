@@ -875,7 +875,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     &session_path,
                     Some(completed.result.run_id.as_str()),
                     None,
-                    None,
+                    completed.long_work.as_ref(),
                     structured_summary,
                     summary_overridden,
                 );
