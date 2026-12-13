@@ -19,6 +19,7 @@ pub const MAX_LEDGER_ID_BYTES: usize = 64;
 pub const MAX_LEDGER_TEXT_BYTES: usize = 2048;
 pub const MAX_EVIDENCE_PER_ITEM: usize = 32;
 pub const MAX_OBSERVED_ENTRIES: usize = 2048;
+pub const MAX_OBSERVED_ENTRY_BYTES: usize = 4096;
 
 pub const PINNED_CONTEXT_PREFIX: &str = "Pinned long-work context (in force verbatim across compactions; ledger updates only via verified update_ledger):";
 
@@ -298,7 +299,10 @@ pub struct ObservedEvidence {
 }
 
 fn insert_bounded(set: &mut BTreeSet<String>, value: String) {
-    if !value.is_empty() && set.len() < MAX_OBSERVED_ENTRIES {
+    if !value.is_empty()
+        && value.len() <= MAX_OBSERVED_ENTRY_BYTES
+        && set.len() < MAX_OBSERVED_ENTRIES
+    {
         set.insert(value);
     }
 }
@@ -347,7 +351,9 @@ impl ObservedEvidence {
     pub fn validate(&self) -> Result<(), InvalidValue> {
         let valid_set = |set: &BTreeSet<String>| {
             set.len() <= MAX_OBSERVED_ENTRIES
-                && set.iter().all(|s| !s.is_empty() && s.len() <= 4096)
+                && set
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= MAX_OBSERVED_ENTRY_BYTES)
         };
         if !valid_set(&self.evidence_refs)
             || !valid_set(&self.files_read)
@@ -1364,5 +1370,28 @@ mod tests {
 - none";
         let report = check_structured_summary(clean, Some(&state));
         assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn oversized_exec_command_does_not_violate_observed_evidence_bounds() {
+        let mut observed = ObservedEvidence::default();
+        let long_cmd = format!(
+            "python3 - <<'EOF'\n{}\nEOF",
+            "x".repeat(MAX_OBSERVED_ENTRY_BYTES + 256)
+        );
+        observed.observe_tool_result(
+            "exec",
+            &json!({"command": long_cmd}),
+            &json!({
+                "exit_code": 0,
+                "timed_out": false,
+                "evidence_log_path": "tool-abc12345-33.json",
+                "stdout": "ok\n",
+            }),
+        );
+        // Oversized command text is skipped while its short evidence_ref stays citable and valid.
+        assert!(observed.passed_commands.is_empty());
+        assert!(observed.evidence_refs.contains("tool-abc12345-33.json"));
+        observed.validate().unwrap();
     }
 }
