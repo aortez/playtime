@@ -47,7 +47,7 @@ Requirements:
 - The pinned `## Ledger` is authoritative: if any previous summary or rejected `update_ledger` call disagrees with the pinned Ledger status, follow the pinned Ledger.
 - Keep every `open`, `in_progress`, or `blocked` ledger ID listed under `## Open items` or `## Work in progress`.
 - Only list a ledger ID under `## Items done` if its status in the pinned `## Ledger` is already `done`; never move an `open`, `in_progress`, or `blocked` ledger ID into `## Items done`.
-- Never list a `done` ledger ID under `## Open items` or `## Work in progress`; closed items stay closed.
+- Never list or mention a `done` ledger ID under `## Open items` or `## Work in progress` (not even in a parenthetical note saying it is closed; write simply `none` when a section is empty); closed items stay only under `## Items done`.
 - Under `## Work in progress`, include the owner when known, do not mark actions already completed in retained recent exchanges as still pending, and preserve exact observed evidence citations (`ref:...`, `read:...`, `file:...`, `commit:...`) already obtained so the agent can close the item via `update_ledger` without repeating reads or commands.
 - Under `## Items done`, cite only exact verified evidence observed in the run (`ref:...`, `read:...`, `file:...`, `commit:...`, or exact commands that exited 0). Do not invent files, tests, or commits.
 - Keep `## Settled results` and `## Open questions` concrete and concise; use `none` when a section has no entries.
@@ -1080,7 +1080,7 @@ pub fn format_summary_repair_feedback(
     }
     if !report.reopened_closed_ids.is_empty() {
         problems.push(format!(
-            "Closed (`done`) ledger item IDs were reopened under `## Open items` / `## Work in progress`: {}. Keep closed items only under `## Items done`.",
+            "Closed (`done`) ledger item IDs appeared under `## Open items` / `## Work in progress`: {}. Remove all mentions of closed IDs from `## Open items` and `## Work in progress` (even in notes saying they are closed—write simply `none` when a section is empty), and keep them only under `## Items done`.",
             report.reopened_closed_ids.join(", ")
         ));
     }
