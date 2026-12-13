@@ -2,8 +2,15 @@ use crate::Result;
 use playtime_engine::{Effect, EffectKind, Input, Outcome, RunResult, simulation::SequentialIds};
 use playtime_harness::{Session, Turn};
 use serde::Serialize;
-use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     sync::{Mutex, mpsc},
     time::Instant,
@@ -86,6 +93,27 @@ pub async fn run_turn_with_summary_override<E: Effects>(
     events: mpsc::Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<Completed> {
+    run_turn_with_live_progress(
+        session,
+        input,
+        summary_override,
+        effects,
+        events,
+        cancel,
+        None,
+    )
+    .await
+}
+
+pub async fn run_turn_with_live_progress<E: Effects>(
+    session: Session,
+    input: String,
+    summary_override: Option<String>,
+    effects: Arc<Mutex<E>>,
+    events: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+    live_progress: Option<PathBuf>,
+) -> Result<Completed> {
     let start = Instant::now();
     let owned = cancel.child_token();
     let _on_drop = owned.clone().drop_guard();
@@ -97,6 +125,7 @@ pub async fn run_turn_with_summary_override<E: Effects>(
         &events,
         owned,
         start,
+        live_progress,
     )
     .await;
     if result.as_ref().is_ok_and(|done| {
@@ -117,6 +146,101 @@ pub async fn run_turn_with_summary_override<E: Effects>(
     }
     result
 }
+#[derive(Default)]
+struct LiveMetrics {
+    model_calls: u64,
+    tool_calls: u64,
+    last_tool: Option<String>,
+    active_effect: Option<String>,
+    context_input_bound: Option<u64>,
+}
+
+fn write_live_progress(
+    path: Option<&Path>,
+    turn: &ChatTurn,
+    start: Instant,
+    metrics: &LiveMetrics,
+    phase: &str,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let updated_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let ledger = turn.long_work_state().map(|lw| {
+        use playtime_protocol::long_work::LedgerStatus;
+        let (mut open, mut in_progress, mut done, mut blocked) = (0usize, 0usize, 0usize, 0usize);
+        let items: Vec<Value> = lw
+            .ledger
+            .items
+            .iter()
+            .map(|item| {
+                match item.status {
+                    LedgerStatus::Open => open += 1,
+                    LedgerStatus::InProgress => in_progress += 1,
+                    LedgerStatus::Done => done += 1,
+                    LedgerStatus::Blocked => blocked += 1,
+                }
+                json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "status": item.status.as_str(),
+                    "evidence_count": item.evidence.len(),
+                })
+            })
+            .collect();
+        json!({
+            "revision": lw.ledger_revision,
+            "total": lw.ledger.items.len(),
+            "open": open,
+            "in_progress": in_progress,
+            "done": done,
+            "blocked": blocked,
+            "items": items,
+        })
+    });
+    let usage = turn.usage();
+    let payload = json!({
+        "schema_version": 1,
+        "turn_id": turn.id().to_string(),
+        "phase": phase,
+        "updated_unix_ms": updated_unix_ms,
+        "elapsed_ms": now(start),
+        "model_calls": metrics.model_calls,
+        "tool_calls": metrics.tool_calls,
+        "last_tool": metrics.last_tool,
+        "active_effect": metrics.active_effect,
+        "context_input_bound": metrics.context_input_bound,
+        "compactions": turn.compaction_count(),
+        "usage": {
+            "known_generated_tokens": usage.known_generated_tokens(),
+            "unknown_reserved_tokens": usage.unknown_reserved_tokens(),
+            "unknown_requests": usage.unknown_requests(),
+        },
+        "ledger": ledger,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(".live-progress.json.tmp");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        && file.write_all(&bytes).is_ok()
+    {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive<E: Effects>(
     session: Session,
     input: String,
@@ -125,11 +249,14 @@ async fn drive<E: Effects>(
     events: &mpsc::Sender<Event>,
     cancel: CancellationToken,
     start: Instant,
+    live_progress: Option<PathBuf>,
 ) -> Result<Completed> {
     let mut turn = tokio::task::spawn_blocking(move || {
         session.begin_with_summary_override(input, summary_override, SequentialIds, 0)
     })
     .await??;
+    let mut metrics = LiveMetrics::default();
+    write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "running");
     emit(
         events,
         Event::Started {
@@ -161,6 +288,29 @@ async fn drive<E: Effects>(
         storage_error = storage_error.or(error);
         if turn.pending().is_none_or(|e| e.id != effect.id) {
             continue;
+        }
+        match &effect.kind {
+            EffectKind::Model(req) => {
+                metrics.model_calls += 1;
+                metrics.context_input_bound = Some(req.context_input_bound);
+                metrics.active_effect = Some(match req.purpose {
+                    playtime_core::RequestPurpose::Compaction => "compacting".to_owned(),
+                    playtime_core::RequestPurpose::Handoff => "handoff".to_owned(),
+                    playtime_core::RequestPurpose::Work => "model".to_owned(),
+                });
+                write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "running");
+            }
+            EffectKind::Tool(req) => {
+                metrics.tool_calls += 1;
+                metrics.last_tool = Some(req.name.clone());
+                metrics.active_effect = Some(format!("tool:{}", req.name));
+                write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "running");
+            }
+            EffectKind::Cleanup => {
+                metrics.active_effect = Some("cleanup".to_owned());
+                write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "cleanup");
+            }
+            _ => {}
         }
         emit(
             events,
@@ -240,12 +390,16 @@ async fn drive<E: Effects>(
         .await?;
         turn = next;
         storage_error = storage_error.or(error);
+        metrics.active_effect = None;
+        write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "running");
         if storage_error.is_none()
             && let Some(value) = tool_reply
         {
             emit(events, Event::ToolResult { value }, &cancel);
         }
     }
+    metrics.active_effect = None;
+    write_live_progress(live_progress.as_deref(), &turn, start, &metrics, "stopped");
     let result = turn
         .result()
         .ok_or("controller stopped without a result")?

@@ -873,6 +873,13 @@ fn non_finished_worker_turn_still_saves_verified_ledger_and_observed_counts() {
     assert_eq!(summary["in_force"]["open_ids"], json!(["L2"]));
     assert_eq!(summary["observed_counts"]["files_written"], 1);
     assert_eq!(summary["ledger_events"].as_array().unwrap().len(), 1);
+    let live = read(&run.join("live-progress.json"));
+    assert_eq!(live["schema_version"], 1);
+    assert!(live["model_calls"].as_u64().unwrap_or(0) >= 1);
+    assert!(live["tool_calls"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(live["ledger"]["done"], 1);
+    assert_eq!(live["ledger"]["open"], 1);
+    assert_eq!(live["ledger"]["total"], 2);
 }
 
 #[test]

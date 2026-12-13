@@ -262,6 +262,12 @@ impl<I: IdSource> Turn<I> {
     pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
         self.controller.long_work_state()
     }
+    pub fn compaction_count(&self) -> u64 {
+        self.controller.compaction_count()
+    }
+    pub fn usage(&self) -> playtime_core::UsageTotals {
+        self.controller.usage()
+    }
 
     pub fn advance(&mut self, now_ms: u64, input: Input) -> io::Result<()> {
         let streaming_chunk_effect = match &input {

@@ -429,6 +429,12 @@ impl Policy {
             _ => None,
         }
     }
+    pub fn compaction_count(&self) -> u64 {
+        match self {
+            Self::Compaction(policy) => policy.compaction_count(),
+            _ => 0,
+        }
+    }
     pub fn stopped(&mut self) {
         match self {
             Self::Memento(policy) => policy.stopped(),

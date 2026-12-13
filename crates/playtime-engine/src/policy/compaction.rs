@@ -251,6 +251,10 @@ impl Compaction {
         self.long_work.as_ref()
     }
 
+    pub fn compaction_count(&self) -> u64 {
+        self.ordinal
+    }
+
     pub fn apply_ledger_update(&mut self, arguments: &Value) -> Value {
         let Some(long_work) = self.long_work.as_mut() else {
             return json!({"ok": false, "error": "long-work ledger is not configured for this run"});

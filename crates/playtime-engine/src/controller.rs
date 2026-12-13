@@ -381,6 +381,9 @@ impl<I: IdSource> Controller<I> {
     pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
         self.policy.long_work_state()
     }
+    pub fn compaction_count(&self) -> u64 {
+        self.policy.compaction_count()
+    }
     pub fn pending(&self) -> Option<&Effect> {
         self.pending.as_ref()
     }

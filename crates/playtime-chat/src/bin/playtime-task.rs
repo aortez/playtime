@@ -315,15 +315,17 @@ async fn turn(
     effects: TaskEffects,
     log: &Arc<std::sync::Mutex<Events>>,
     cancel: &CancellationToken,
+    live_progress: Option<PathBuf>,
 ) -> Result<runtime::Completed> {
     let (tx, mut rx) = runtime::events();
-    let mut task = tokio::spawn(runtime::run_turn_with_summary_override(
+    let mut task = tokio::spawn(runtime::run_turn_with_live_progress(
         session,
         prompt,
         summary_override,
         effects,
         tx,
         cancel.clone(),
+        live_progress,
     ));
     let mut output_error = None;
     let completed = loop {
@@ -1002,6 +1004,8 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     } else {
         TaskEffectsBackend::Standard(evidence_effects)
     }));
+    let live_progress =
+        matches!(kind, Kind::Worker | Kind::Lead).then(|| run_dir.join("live-progress.json"));
     let mut completed = turn(
         session,
         prompt,
@@ -1009,6 +1013,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         effects.clone(),
         &log,
         &cancel,
+        live_progress.clone(),
     )
     .await?;
     let mut rejected: Vec<Value> = Vec::new();
@@ -1238,7 +1243,16 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             Kind::Worker | Kind::Lead => worker::repair_request(&rejection),
             Kind::Contract => contract::repair_request(&rejection),
         };
-        completed = turn(session, correction, None, effects.clone(), &log, &cancel).await?;
+        completed = turn(
+            session,
+            correction,
+            None,
+            effects.clone(),
+            &log,
+            &cancel,
+            live_progress.clone(),
+        )
+        .await?;
     };
     if let Some(turn_id) = result.get("turn_id").and_then(Value::as_str) {
         worker::save_long_work_artifacts(
