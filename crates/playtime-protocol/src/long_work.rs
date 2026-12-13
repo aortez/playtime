@@ -947,13 +947,21 @@ fn extract_explicit_evidence_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in text.split_whitespace() {
-        let cleaned = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
-            )
-        });
-        let cleaned = cleaned.trim_end_matches('.');
+        let mut cleaned = raw;
+        loop {
+            let next = cleaned
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '*'
+                    )
+                })
+                .trim_end_matches(['.', ':']);
+            if next.len() == cleaned.len() {
+                break;
+            }
+            cleaned = next;
+        }
         if cleaned.is_empty() {
             continue;
         }
@@ -1393,5 +1401,47 @@ mod tests {
         assert!(observed.passed_commands.is_empty());
         assert!(observed.evidence_refs.contains("tool-abc12345-33.json"));
         observed.validate().unwrap();
+    }
+
+    #[test]
+    fn extract_evidence_tokens_strips_nested_markdown_and_sentence_punctuation() {
+        let mut state = sample_state();
+        state.observed.observe_tool_result(
+            "exec",
+            &json!({"command": "pytest"}),
+            &json!({"exit_code": 0, "timed_out": false, "evidence_log_path": "tool-0811c199-170.json"}),
+        );
+        state.observed.observe_tool_result(
+            "read_file",
+            &json!({"path": "pipeline/rules.py"}),
+            &json!({"content": "ok"}),
+        );
+        state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec!["ref:tool-0811c199-170.json".into()],
+                notes: None,
+            })
+            .unwrap();
+        let summary = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: pending
+## Items done
+- L1: done via (`ref:tool-0811c199-170.json`). Also checked **`read:pipeline/rules.py`**.
+## Work in progress
+- none
+## Settled results
+- none
+## Open questions
+- none
+## Free notes
+- none";
+        let report = check_structured_summary(summary, Some(&state));
+        assert!(report.ok, "{report:?}");
     }
 }

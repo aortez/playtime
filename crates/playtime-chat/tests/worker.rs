@@ -779,6 +779,7 @@ async fn single_markdown_fence_unwraps_cleanly_while_double_fences_fail() {
     for wrapped in [
         format!("```json\n{body}\n```"),
         format!("```\n{body}\n```\n"),
+        format!("All checks passed. Final report:\n\n```json\n{body}\n```"),
     ] {
         let parsed = worker::validate_report(wrapped.as_bytes(), &dir, effects.evidence()).unwrap();
         assert_eq!(parsed.status, worker::Status::Completed);
@@ -789,6 +790,8 @@ async fn single_markdown_fence_unwraps_cleanly_while_double_fences_fail() {
         format!("```json\n{body}\n```\nextra"),
         format!("```json\n{body}\n```\n```json\n{body}\n```"),
         format!("```json {body}```"),
+        format!("Final report:\n```json\n{body}\n```\nextra"),
+        format!("Intro ```note```\n```json\n{body}\n```"),
     ] {
         assert!(
             worker::validate_report(rejected.as_bytes(), &dir, effects.evidence()).is_err(),

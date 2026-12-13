@@ -239,18 +239,37 @@ pub fn validate_report(
         return Err("worker report exceeds 1 MiB".into());
     }
     let unwrapped = unwrap_single_markdown_fence(bytes);
-    // Some local models preface an otherwise complete report with prose.
-    // Accept only one trailing object, never a partial object or multiple reports;
-    // the caller retains the unmodified final response before normalization.
+    // Some local models preface an otherwise complete report (optionally inside
+    // a single Markdown code fence) with prose. Accept only one trailing object,
+    // never a partial object, multiple fences, or trailing prose; the caller
+    // retains the unmodified final response before normalization.
     let object = unwrapped.iter().position(|byte| *byte == b'{').unwrap_or(0);
     let prefix = std::str::from_utf8(&unwrapped[..object])?.trim();
-    if !prefix.is_empty()
-        && (!prefix.chars().next().is_some_and(char::is_alphabetic)
-            || serde_json::from_str::<Value>(prefix).is_ok())
-    {
-        return Err("ambiguous worker report wrapper".into());
+    let mut payload = &unwrapped[object..];
+    if !prefix.is_empty() {
+        let mut prose = prefix;
+        if let Some(open) = prefix.rfind("```") {
+            let tag = prefix[open + 3..].trim();
+            let before_open = prefix[..open].trim_end();
+            let tail = std::str::from_utf8(payload)?.trim_end();
+            if (tag.is_empty() || tag.bytes().all(|b| b.is_ascii_alphabetic()))
+                && !before_open.contains("```")
+                && let Some(inner) = tail.strip_suffix("```")
+                && inner.ends_with('\n')
+                && !inner.contains("```")
+            {
+                prose = before_open;
+                payload = inner.trim_end().as_bytes();
+            }
+        }
+        if !prose.is_empty()
+            && (!prose.chars().next().is_some_and(char::is_alphabetic)
+                || serde_json::from_str::<Value>(prose).is_ok())
+        {
+            return Err("ambiguous worker report wrapper".into());
+        }
     }
-    let model: Report<ModelVerification> = serde_json::from_slice(&unwrapped[object..])?;
+    let model: Report<ModelVerification> = serde_json::from_slice(payload)?;
     let mut verification = Vec::with_capacity(model.verification.len());
     let mut selected = BTreeSet::new();
     let mut reference_format = None;
