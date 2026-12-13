@@ -903,18 +903,31 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             attempt => format!("response.repair-{attempt}.raw.txt"),
         };
         let saved = match kind {
-            Kind::Worker => {
-                let (report, report_sha256) = worker::save_report(
-                    &response,
-                    &records,
-                    &artifact_directory,
-                    effects.lock().await.evidence(),
-                )?;
-                break (
-                    json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
-                    session,
-                );
-            }
+            Kind::Worker => match worker::save_report(
+                &response,
+                &records,
+                &artifact_directory,
+                effects.lock().await.evidence(),
+            ) {
+                Ok((report, report_sha256)) => {
+                    break (
+                        json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
+                        session,
+                    );
+                }
+                Err(error) => {
+                    let _ = worker::save_long_work_artifacts(
+                        &records,
+                        &session_path,
+                        turn_id.as_str(),
+                        session.checkpoint(),
+                        session.long_work_state(),
+                        structured_summary,
+                        summary_overridden,
+                    );
+                    return Err(error);
+                }
+            },
             Kind::Readonly => readonly::save_response(
                 &response,
                 &records,
@@ -970,6 +983,17 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             }
         }
         if !repair {
+            if kind != Kind::Readonly {
+                let _ = worker::save_long_work_artifacts(
+                    &records,
+                    &session_path,
+                    turn_id.as_str(),
+                    session.checkpoint(),
+                    session.long_work_state(),
+                    structured_summary,
+                    summary_overridden,
+                );
+            }
             let mut failure = json!({"schema_version":1,"type":"invocation_failed","session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage});
             // A read-only invocation offered no repair turn keeps its original receipt.
             if reported {

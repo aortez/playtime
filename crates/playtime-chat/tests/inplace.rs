@@ -699,3 +699,99 @@ fn a_long_work_worker_runs_in_place_with_ledger_and_structured_summary() {
         "resumed model must receive the overridden summary"
     );
 }
+
+#[test]
+fn rejected_worker_and_contract_reports_still_save_long_work_artifacts() {
+    let override_body = b"## Rules in force\n- R1: Obey scope.\n## Open items\n- none\n## Items done\n- none\n## Work in progress\n- none\n## Settled results\n- Override retained on rejection\n## Open questions\n- none\n## Free notes\n- smoke";
+
+    // 1) Worker mode: worker::save_report rejects a completed report without passing checks.
+    let fixture = Fixture::new();
+    let server = model(vec![Step::Answer(|_| {
+        json!({
+            "status": "completed",
+            "summary": "claimed done without checks",
+            "changes": [],
+            "verification": [],
+            "remaining_work": [],
+            "questions": [],
+            "blockers": []
+        })
+        .to_string()
+    })]);
+    let run = fixture.run(&[("override.md", override_body)]);
+    let output = fixture
+        .task(
+            &run,
+            &server.endpoint,
+            &[
+                "--environment-identity",
+                "image@sha256:reject-worker",
+                "--structured-summary",
+                "--summary-override",
+                "override.md",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "invalid worker report must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("completed requires passing checks and no unresolved work"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary = read(&run.join("long-work-summary.json"));
+    assert_eq!(summary["summary_overrides"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["latest_summary"]["source"], "override");
+    assert!(
+        summary["latest_summary"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Override retained on rejection")
+    );
+
+    // 2) Contract mode: exhausted repair turns still retain long-work artifacts.
+    let contract = serde_json::to_vec(&json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}}
+    }))
+    .unwrap();
+    let fixture2 = Fixture::new();
+    let server2 = model(vec![Step::Answer(|_| "not json".into())]);
+    let run2 = fixture2.run(&[("schema.json", &contract), ("override.md", override_body)]);
+    let output2 = fixture2
+        .task(
+            &run2,
+            &server2.endpoint,
+            &[
+                "--role",
+                "worker",
+                "--environment-identity",
+                "image@sha256:reject-contract",
+                "--output-contract",
+                "schema.json",
+                "--output-contract-sha256",
+                &digest(&contract),
+                "--request-sha256",
+                &digest(REQUEST),
+                "--repair-turns",
+                "0",
+                "--structured-summary",
+                "--summary-override",
+                "override.md",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        !output2.status.success(),
+        "invalid contract output must fail"
+    );
+    let inv = read(&run2.join("invocation-result.json"));
+    assert_eq!(inv["type"], "invocation_failed");
+    let summary2 = read(&run2.join("long-work-summary.json"));
+    assert_eq!(summary2["summary_overrides"].as_array().unwrap().len(), 1);
+    assert_eq!(summary2["latest_summary"]["source"], "override");
+}
