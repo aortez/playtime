@@ -22,6 +22,15 @@
       "startup_timeout": 930,
       "cleanup_timeout": 160
     },
+    "mario-gyro-m-fast": {
+      "host": "oldman@oldman-mario.local",
+      "ssh_options": [],
+      "helper": ".local/lib/codex-mario-gyro/warm-session.py",
+      "state_parent": ".local/state/codex-mario-gyro",
+      "model_lock": "mario-strata-gyro-m-fast-v1.lock.json",
+      "startup_timeout": 630,
+      "cleanup_timeout": 110
+    },
     "bird-basalt-iq4": {
       "host": "oldman@oldman-bird.local",
       "ssh_options": [

@@ -66,6 +66,22 @@ fn strata_locks_pin_their_server_release_and_keep_earlier_sessions_resumable() {
         "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
     ));
     assert!(wrong_responses.validate().is_err());
+
+    // Mario Strata 0.1.73/0.1.79 v1 lock pins its CUDA host, responses source, and release manifest.
+    let mario = lock(include_str!(
+        "../../../models/mario-strata-gyro-m-fast-v1.lock.json"
+    ));
+    let mario_fp = mario.fingerprint().unwrap();
+    assert_eq!(
+        mario_fp,
+        sha("0918a1b472e3f9892577be1bd9e99bf836207dd00629af96f8dc77ece6dec9fe")
+    );
+    let mut mario_wrong_engine = mario.clone();
+    mario_wrong_engine.identity.engine = "0.1.58".into();
+    assert!(mario_wrong_engine.validate().is_err());
+    let mut mario_wrong_manifest = mario.clone();
+    mario_wrong_manifest.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
+    assert!(mario_wrong_manifest.validate().is_err());
 }
 
 #[test]
