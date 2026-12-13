@@ -110,6 +110,23 @@ impl ContextPolicy {
         &self.tools
     }
 
+    pub(crate) fn summary_tokens(&self) -> u64 {
+        self.settings.summary_tokens.get()
+    }
+
+    pub(crate) fn summary_messages_fit(
+        &self,
+        messages: &[Value],
+        calibration: Option<Calibration>,
+    ) -> bool {
+        let input = calibrated_tokens(
+            encoded_size(&json!({"messages":messages,"tools":[]})),
+            calibration,
+        )
+        .0;
+        self.summary_fits(input)
+    }
+
     /// Encoded bytes of these initial messages with the tools. Until a model reply
     /// calibrates the context, `initial_fits` counts each byte as a token.
     pub fn initial_size(&self, messages: &[Value]) -> u64 {

@@ -1047,6 +1047,61 @@ pub fn check_structured_summary(
     }
 }
 
+/// Format deterministic controller feedback for a single bounded structured-summary
+/// repair retry when plain-code checks catch missing sections, ledger drift,
+/// unverified citations, empty text, or an unchanged stale summary.
+pub fn format_summary_repair_feedback(
+    report: &SummaryCheckReport,
+    empty: bool,
+    stale_unchanged: bool,
+) -> String {
+    let mut problems = Vec::new();
+    if empty {
+        problems.push(
+            "Your summary response had empty final text. Write the complete 7-section structured summary directly in your final response.".to_owned(),
+        );
+    }
+    if stale_unchanged {
+        problems.push(
+            "Your summary was identical to the previous summary even though this span ran commands, edited files, or updated the ledger. Update the summary to reflect what actually happened in the folded exchanges.".to_owned(),
+        );
+    }
+    if !report.missing_sections.is_empty() {
+        problems.push(format!(
+            "Missing required section headings (include every heading verbatim): {}.",
+            report.missing_sections.join(", ")
+        ));
+    }
+    if !report.missing_open_ids.is_empty() {
+        problems.push(format!(
+            "Open ledger item IDs dropped from `## Open items` / `## Work in progress`: {}. List every open ID under `## Open items` or `## Work in progress`.",
+            report.missing_open_ids.join(", ")
+        ));
+    }
+    if !report.reopened_closed_ids.is_empty() {
+        problems.push(format!(
+            "Closed (`done`) ledger item IDs were reopened under `## Open items` / `## Work in progress`: {}. Keep closed items only under `## Items done`.",
+            report.reopened_closed_ids.join(", ")
+        ));
+    }
+    if !report.prematurely_closed_ids.is_empty() {
+        problems.push(format!(
+            "Still-open ledger item IDs were listed under `## Items done`: {}. Move them back to `## Open items` or `## Work in progress` until `update_ledger` accepts closing them.",
+            report.prematurely_closed_ids.join(", ")
+        ));
+    }
+    if !report.unverified_evidence.is_empty() {
+        problems.push(format!(
+            "Unverified evidence citations under `## Items done`: {}. Cite only observed session evidence (`ref:<evidence_log_path>`, `read:<path>`, `file:<path>`, `cmd:<exit_0_command>`, or `commit:<sha>`), or remove unbacked claims.",
+            report.unverified_evidence.join(", ")
+        ));
+    }
+    format!(
+        "Your compaction summary failed deterministic verification and was not applied:\n- {}\n\nRewrite the complete 7-section structured summary now, fixing every issue above. Do not call any tools.",
+        problems.join("\n- ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -83,13 +83,20 @@ impl Chat {
         input: &str,
         now: u64,
     ) -> Self {
+        Self::new_with_override(config, previous, input, None, now)
+    }
+
+    fn new_with_override(
+        config: ConversationConfig,
+        previous: Option<ConversationCheckpoint>,
+        input: &str,
+        summary_override: Option<String>,
+        now: u64,
+    ) -> Self {
         let run_id = RunId::new(format!("turn-{now}")).unwrap();
         let controller = Controller::chat(
             config,
-            ConversationTurn {
-                input: input.into(),
-                previous,
-            },
+            ConversationTurn::new(input.into(), previous).with_summary_override(summary_override),
             run_id,
             SequentialIds,
             now,
@@ -345,7 +352,28 @@ fn pinned_context_survives_compaction_and_update_ledger_enforces_evidence() {
 - none";
     chat.response(json!({"role": "assistant", "content": bad_summary}), "stop");
 
-    // Compaction still applies (B2 records only) and emits `summary_checked` with exact catches.
+    // Stage B4: defective structured summary triggers 1 bounded deterministic repair request!
+    let repair_req_obs = chat
+        .records
+        .iter()
+        .find(|r| r.kind == "summary_repair_requested")
+        .expect("summary_repair_requested emitted");
+    assert_eq!(repair_req_obs.data["report"]["ok"], false);
+    assert_eq!(
+        repair_req_obs.data["report"]["missing_open_ids"],
+        json!(["L2"])
+    );
+    let repair_req = chat.request().clone();
+    assert_eq!(repair_req.purpose, RequestPurpose::Compaction);
+    let feedback_msg = repair_req.messages.last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(feedback_msg.contains("L2"));
+    assert!(feedback_msg.contains("file:result.txt"));
+
+    // If the repair reply is STILL defective, commit it and record repair_attempted=true, ok=false.
+    chat.response(json!({"role": "assistant", "content": bad_summary}), "stop");
+
     let applied = chat
         .records
         .iter()
@@ -358,6 +386,8 @@ fn pinned_context_survives_compaction_and_update_ledger_enforces_evidence() {
         .find(|r| r.kind == "summary_checked")
         .expect("summary_checked emitted");
     assert_eq!(checked.data["report"]["ok"], false);
+    assert_eq!(checked.data["repair_attempted"], true);
+    assert_eq!(checked.data["repaired"], false);
     assert_eq!(checked.data["report"]["missing_open_ids"], json!(["L2"]));
     assert_eq!(checked.data["report"]["reopened_closed_ids"], json!(["L1"]));
     assert_eq!(
@@ -579,4 +609,177 @@ fn retained_actions_preserve_rejected_update_ledger_and_exec_outcomes() {
         summary_prompt.contains("update_ledger L2 -> done (accepted)"),
         "expected accepted update_ledger marker in retained actions:\n{summary_prompt}"
     );
+}
+
+#[test]
+fn structured_summary_repair_commits_fixed_summary_and_override_replaces_memory() {
+    let config = chat_config(Some(sample_long_work()));
+    let mut chat = Chat::new(config.clone(), None, "Repair ingest and record answers.", 0);
+
+    // Step 1: write ingest.py and close L1.
+    let _ = chat.request().clone();
+    chat.response(
+        json!({
+            "role": "assistant",
+            "content": "Writing ingest.py",
+            "tool_calls": [{
+                "function": {
+                    "name": "write_file",
+                    "arguments": {"path": "ingest.py", "content": "def parse(): return 1\n"}
+                }
+            }]
+        }),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"ok": true})));
+    chat.response(
+        json!({
+            "role": "assistant",
+            "content": "Closing L1",
+            "tool_calls": [{
+                "function": {
+                    "name": "update_ledger",
+                    "arguments": {"id": "L1", "status": "done", "evidence": ["file:ingest.py"]}
+                }
+            }]
+        }),
+        "tool_calls",
+    );
+
+    // Push past trigger to compact.
+    let mut compacted = false;
+    for step in 0..8 {
+        if chat.request().purpose == RequestPurpose::Compaction {
+            compacted = true;
+            break;
+        }
+        chat.response(
+            json!({
+                "role": "assistant",
+                "content": format!("Step {step} {}", "a".repeat(900)),
+                "tool_calls": [{
+                    "function": {"name": "exec", "arguments": {"command": format!("echo {step}")}}
+                }]
+            }),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({
+            "exit_code": 0,
+            "timed_out": false,
+            "stdout": "x".repeat(1200)
+        })));
+    }
+    assert!(compacted);
+
+    // Return a summary missing required headings and dropping L2 -> triggers repair.
+    chat.response(
+        json!({"role": "assistant", "content": "Short broken summary."}),
+        "stop",
+    );
+    assert!(
+        chat.records
+            .iter()
+            .any(|r| r.kind == "summary_repair_requested")
+    );
+    assert_eq!(chat.request().purpose, RequestPurpose::Compaction);
+
+    // Repair reply fixes all headings and open/done IDs -> commits with repaired=true!
+    let good_summary = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: Write answers
+## Items done
+- L1: Fix ingest parser (`file:ingest.py`)
+## Work in progress
+- none
+## Settled results
+- ingest.py written
+## Open questions
+- none
+## Free notes
+- repaired";
+    chat.response(
+        json!({"role": "assistant", "content": good_summary}),
+        "stop",
+    );
+    let checked = chat
+        .records
+        .iter()
+        .find(|r| r.kind == "summary_checked")
+        .expect("summary_checked");
+    assert_eq!(checked.data["report"]["ok"], true);
+    assert_eq!(checked.data["repair_attempted"], true);
+    assert_eq!(checked.data["repaired"], true);
+
+    let checkpoint = chat.final_reply("Turn 1 finished.");
+    let saved_summary = checkpoint.history.summary.as_ref().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(saved_summary.contains("- repaired"));
+
+    // Turn 2: resume with caller/supervisor summary_override replacing the carried memory!
+    let override_text = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: Write answers (supervisor focus: include edge cases)
+## Items done
+- L1: Fix ingest parser (`file:ingest.py`)
+## Work in progress
+- L2
+## Settled results
+- Supervisor-reviewed handoff
+## Open questions
+- none
+## Free notes
+- overridden by supervisor";
+    let mut turn2 = Chat::new_with_override(
+        config.clone(),
+        Some(checkpoint),
+        "Continue with L2 using the supervisor summary.",
+        Some(override_text.into()),
+        10_000,
+    );
+    let ov_obs = turn2
+        .records
+        .iter()
+        .find(|r| r.kind == "summary_overridden")
+        .expect("summary_overridden emitted");
+    assert_eq!(ov_obs.data["seeded_fresh"], false);
+    assert!(ov_obs.data["previous_summary_sha256"].is_string());
+    assert_eq!(ov_obs.data["summary_check"]["ok"], true);
+    let req2 = turn2.request().clone();
+    assert!(
+        req2.messages.iter().any(|m| {
+            m["role"] == "assistant"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("overridden by supervisor"))
+        }),
+        "resumed model must see the overridden summary"
+    );
+    let cp2 = turn2.final_reply("Turn 2 complete.");
+    assert!(
+        cp2.history.summary.as_ref().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("overridden by supervisor")
+    );
+
+    // Fresh session seeded with summary_override also emits summary_overridden (seeded_fresh=true).
+    let fresh = Chat::new_with_override(
+        config,
+        None,
+        "Start fresh with reviewed summary.",
+        Some(override_text.into()),
+        20_000,
+    );
+    let fresh_obs = fresh
+        .records
+        .iter()
+        .find(|r| r.kind == "summary_overridden")
+        .expect("fresh summary_overridden emitted");
+    assert_eq!(fresh_obs.data["seeded_fresh"], true);
+    assert!(fresh_obs.data["previous_summary_sha256"].is_null());
 }

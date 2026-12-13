@@ -230,6 +230,7 @@ impl<I: IdSource> Controller<I> {
             runtime.compaction.as_ref().unwrap(),
             turn.previous.as_ref().map(|s| &s.history),
             &turn.input,
+            turn.summary_override.as_deref(),
         )?;
         Self::configured(
             runtime,

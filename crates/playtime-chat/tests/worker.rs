@@ -766,3 +766,33 @@ async fn reference_expansion_still_obeys_canonical_report_limit() {
     assert!(root.0.join("worker-report.raw.txt").exists());
     assert!(!root.0.join("worker-report.json").exists());
 }
+
+#[tokio::test]
+async fn single_markdown_fence_unwraps_cleanly_while_double_fences_fail() {
+    let root = Root::new();
+    let dir = PrivateDirectory::open(&root.0, true).unwrap();
+    let mut effects =
+        worker::EvidenceEffects::new(Fixture::default(), root.0.clone(), 1024 * 1024).unwrap();
+    let ev_ref = capture(&mut effects, 1, "python3 -m unittest").await;
+    let body = reference_report(&ev_ref).to_string();
+
+    for wrapped in [
+        format!("```json\n{body}\n```"),
+        format!("```\n{body}\n```\n"),
+    ] {
+        let parsed = worker::validate_report(wrapped.as_bytes(), &dir, effects.evidence()).unwrap();
+        assert_eq!(parsed.status, worker::Status::Completed);
+        assert_eq!(parsed.verification[0].log_path, ev_ref);
+    }
+
+    for rejected in [
+        format!("```json\n{body}\n```\nextra"),
+        format!("```json\n{body}\n```\n```json\n{body}\n```"),
+        format!("```json {body}```"),
+    ] {
+        assert!(
+            worker::validate_report(rejected.as_bytes(), &dir, effects.evidence()).is_err(),
+            "should reject: {rejected}"
+        );
+    }
+}

@@ -206,6 +206,30 @@ pub fn resolve(
     Ok((command.into(), exit_code))
 }
 
+fn unwrap_single_markdown_fence(bytes: &[u8]) -> &[u8] {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes;
+    };
+    let trimmed = text.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return bytes;
+    };
+    let Some((tag, body_with_close)) = after_open.split_once('\n') else {
+        return bytes;
+    };
+    let tag = tag.trim();
+    if !tag.is_empty() && !tag.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return bytes;
+    }
+    let Some(inner) = body_with_close.strip_suffix("```") else {
+        return bytes;
+    };
+    if !inner.ends_with('\n') || inner.contains("```") {
+        return bytes;
+    }
+    inner.trim().as_bytes()
+}
+
 pub fn validate_report(
     bytes: &[u8],
     artifacts: &PrivateDirectory,
@@ -214,18 +238,19 @@ pub fn validate_report(
     if bytes.len() as u64 > MAX_REPORT {
         return Err("worker report exceeds 1 MiB".into());
     }
+    let unwrapped = unwrap_single_markdown_fence(bytes);
     // Some local models preface an otherwise complete report with prose.
     // Accept only one trailing object, never a partial object or multiple reports;
     // the caller retains the unmodified final response before normalization.
-    let object = bytes.iter().position(|byte| *byte == b'{').unwrap_or(0);
-    let prefix = std::str::from_utf8(&bytes[..object])?.trim();
+    let object = unwrapped.iter().position(|byte| *byte == b'{').unwrap_or(0);
+    let prefix = std::str::from_utf8(&unwrapped[..object])?.trim();
     if !prefix.is_empty()
         && (!prefix.chars().next().is_some_and(char::is_alphabetic)
             || serde_json::from_str::<Value>(prefix).is_ok())
     {
         return Err("ambiguous worker report wrapper".into());
     }
-    let model: Report<ModelVerification> = serde_json::from_slice(&bytes[object..])?;
+    let model: Report<ModelVerification> = serde_json::from_slice(&unwrapped[object..])?;
     let mut verification = Vec::with_capacity(model.verification.len());
     let mut selected = BTreeSet::new();
     let mut reference_format = None;
@@ -529,16 +554,19 @@ pub fn with_long_work(
     Ok(config)
 }
 
-/// Write final verified `ledger.json` and `long-work-summary.json` into `records`
-/// when long-work context or structured summaries were configured.
+/// Write final verified `ledger.json`, `long-work-summary.json`, and (when
+/// compactions occurred) `compaction-pairs.jsonl` into `records`.
+#[allow(clippy::too_many_arguments)]
 pub fn save_long_work_artifacts(
     records: &PrivateDirectory,
     session_path: &std::path::Path,
-    turn_id: &str,
+    turn_id: Option<&str>,
+    checkpoint: Option<&playtime_engine::chat::ConversationCheckpoint>,
     state: Option<&playtime_protocol::long_work::LongWorkState>,
     structured_summary: bool,
+    summary_overridden: bool,
 ) -> Result<()> {
-    if state.is_none() && !structured_summary {
+    if state.is_none() && !structured_summary && !summary_overridden {
         return Ok(());
     }
     if let Some(state) = state {
@@ -546,12 +574,20 @@ pub fn save_long_work_artifacts(
         records.write_new("ledger.json", &ledger_bytes)?;
     }
     let mut summary_checks = Vec::new();
+    let mut repair_requests = Vec::new();
+    let mut summary_overrides = Vec::new();
+    let mut compactions = Vec::new();
     let mut ledger_events = Vec::new();
+    let mut last_applied_summary: Option<String> = None;
+    let mut last_override_summary: Option<String> = None;
+    let mut last_source: Option<&'static str> = None;
     if let Ok(dir) = PrivateDirectory::open(session_path, false)
         && let Ok(mut names) = dir.names()
     {
         names.sort();
-        let prefix = format!("events-{turn_id}-");
+        let prefix = turn_id
+            .map(|id| format!("events-{id}-"))
+            .unwrap_or_else(|| "events-".to_owned());
         for name in names {
             if !name.starts_with(&prefix) || !name.ends_with(".jsonl") {
                 continue;
@@ -560,7 +596,33 @@ pub fn save_long_work_artifacts(
                 for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                     if let Ok(rec) = serde_json::from_slice::<playtime_engine::Record>(line) {
                         match rec.kind.as_str() {
+                            "compaction_applied" => {
+                                let text = rec.data["summary"].as_str().unwrap_or("");
+                                let sha: String = Sha256::digest(text.as_bytes())
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                last_applied_summary = Some(text.to_owned());
+                                last_source = Some("compaction");
+                                compactions.push(json!({
+                                    "ordinal": rec.data["ordinal"],
+                                    "summary_request_id": rec.data["summary_request_id"],
+                                    "summary": text,
+                                    "summary_sha256": sha,
+                                    "summary_chars": text.chars().count(),
+                                    "input_bound": rec.data["input_bound"],
+                                    "projected_tokens": rec.data["projected_tokens"],
+                                }));
+                            }
                             "summary_checked" => summary_checks.push(rec.data),
+                            "summary_repair_requested" => repair_requests.push(rec.data),
+                            "summary_overridden" => {
+                                if let Some(text) = rec.data["summary"].as_str() {
+                                    last_override_summary = Some(text.to_owned());
+                                    last_source = Some("override");
+                                }
+                                summary_overrides.push(rec.data);
+                            }
                             "ledger_updated" | "ledger_update_rejected" => {
                                 ledger_events.push(json!({"kind": rec.kind, "data": rec.data}));
                             }
@@ -571,6 +633,31 @@ pub fn save_long_work_artifacts(
             }
         }
     }
+    let checkpoint_summary = checkpoint
+        .and_then(|cp| cp.history.summary.as_ref())
+        .and_then(|msg| msg["content"].as_str())
+        .map(|raw| {
+            raw.strip_prefix(playtime_protocol::pair_record::PLAYTIME_SUMMARY_PREFIX)
+                .unwrap_or(raw)
+                .to_owned()
+        });
+    let latest_text = checkpoint_summary.or_else(|| match last_source {
+        Some("compaction") => last_applied_summary.or(last_override_summary),
+        Some("override") => last_override_summary.or(last_applied_summary),
+        _ => last_applied_summary.or(last_override_summary),
+    });
+    let latest_summary = latest_text.map(|text| {
+        let sha: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        json!({
+            "text": text,
+            "sha256": sha,
+            "chars": text.chars().count(),
+            "source": last_source.unwrap_or("checkpoint"),
+        })
+    });
     let summary = json!({
         "schema_version": 1,
         "structured_summary": structured_summary || state.is_some(),
@@ -582,6 +669,12 @@ pub fn save_long_work_artifacts(
             "passed_commands": s.observed.passed_commands.len(),
             "commits": s.observed.commits.len(),
         })),
+        "compaction_count": compactions.len(),
+        "total_compactions": checkpoint.map(|cp| cp.history.compactions),
+        "latest_summary": latest_summary,
+        "compactions": compactions,
+        "repair_requests": repair_requests,
+        "summary_overrides": summary_overrides,
         "summary_checks": summary_checks,
         "ledger_events": ledger_events,
     });
@@ -589,6 +682,23 @@ pub fn save_long_work_artifacts(
         "long-work-summary.json",
         &serde_json::to_vec_pretty(&summary)?,
     )?;
+    if let Ok(bundle) = playtime_harness::pair_records::extract_session(session_path)
+        && !bundle.records.is_empty()
+    {
+        const MAX_PAIR_BYTES: usize = 4 * 1024 * 1024;
+        let mut pair_bytes = Vec::new();
+        for pair in &bundle.records {
+            let line = serde_json::to_vec(pair)?;
+            if pair_bytes.len() + line.len() + 1 > MAX_PAIR_BYTES {
+                break;
+            }
+            pair_bytes.extend_from_slice(&line);
+            pair_bytes.push(b'\n');
+        }
+        if !pair_bytes.is_empty() {
+            records.write_new("compaction-pairs.jsonl", &pair_bytes)?;
+        }
+    }
     Ok(())
 }
 

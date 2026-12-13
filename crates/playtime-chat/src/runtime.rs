@@ -74,10 +74,30 @@ pub async fn run_turn<E: Effects>(
     events: mpsc::Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<Completed> {
+    run_turn_with_summary_override(session, input, None, effects, events, cancel).await
+}
+
+pub async fn run_turn_with_summary_override<E: Effects>(
+    session: Session,
+    input: String,
+    summary_override: Option<String>,
+    effects: Arc<Mutex<E>>,
+    events: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+) -> Result<Completed> {
     let start = Instant::now();
     let owned = cancel.child_token();
     let _on_drop = owned.clone().drop_guard();
-    let result = drive(session, input, effects.clone(), &events, owned, start).await;
+    let result = drive(
+        session,
+        input,
+        summary_override,
+        effects.clone(),
+        &events,
+        owned,
+        start,
+    )
+    .await;
     if result.as_ref().is_ok_and(|done| {
         done.result.cleanup == playtime_protocol::events::CleanupOutcome::Complete
     }) {
@@ -99,13 +119,16 @@ pub async fn run_turn<E: Effects>(
 async fn drive<E: Effects>(
     session: Session,
     input: String,
+    summary_override: Option<String>,
     effects: Arc<Mutex<E>>,
     events: &mpsc::Sender<Event>,
     cancel: CancellationToken,
     start: Instant,
 ) -> Result<Completed> {
-    let mut turn =
-        tokio::task::spawn_blocking(move || session.begin(input, SequentialIds, 0)).await??;
+    let mut turn = tokio::task::spawn_blocking(move || {
+        session.begin_with_summary_override(input, summary_override, SequentialIds, 0)
+    })
+    .await??;
     emit(
         events,
         Event::Started {

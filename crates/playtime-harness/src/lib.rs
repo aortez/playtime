@@ -147,7 +147,17 @@ impl Session {
             .and_then(|saved| saved.history.long_work.as_ref())
     }
 
-    pub fn begin<I: IdSource>(mut self, input: String, ids: I, now_ms: u64) -> io::Result<Turn<I>> {
+    pub fn begin<I: IdSource>(self, input: String, ids: I, now_ms: u64) -> io::Result<Turn<I>> {
+        self.begin_with_summary_override(input, None, ids, now_ms)
+    }
+
+    pub fn begin_with_summary_override<I: IdSource>(
+        mut self,
+        input: String,
+        summary_override: Option<String>,
+        ids: I,
+        now_ms: u64,
+    ) -> io::Result<Turn<I>> {
         let run_id =
             RunId::new(format!("turn-{}", Token::generate()?.expose())).map_err(invalid)?;
         let raw_input = input;
@@ -161,23 +171,35 @@ impl Session {
             || raw_input.clone(),
             |notice| format!("{notice}\n[New user message]\n{raw_input}"),
         );
+        let summary_override_sha256 = summary_override.as_deref().map(|text| {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
         let controller = Controller::chat(
             self.config.clone(),
             ConversationTurn {
                 input: input.clone(),
                 previous: self.checkpoint.clone(),
+                summary_override,
             },
             run_id.clone(),
             ids,
             now_ms,
         )
         .map_err(invalid)?;
+        let mut input_record = serde_json::json!({
+            "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
+            "raw_user_input":raw_input, "recovery_context":recovery_context,
+        });
+        if let Some(sha) = summary_override_sha256 {
+            input_record["summary_override_sha256"] = serde_json::json!(sha);
+        }
         self.directory.write_new(
             &format!("input-{run_id}.json"),
-            &serde_json::to_vec(&serde_json::json!({
-                "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
-                "raw_user_input":raw_input, "recovery_context":recovery_context,
-            }))?,
+            &serde_json::to_vec(&input_record)?,
         )?;
         self.head.active_turn = Some(run_id.clone());
         // Commit the fence before exposing even the workspace-start effect.

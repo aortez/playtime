@@ -52,6 +52,7 @@ enum Step {
     Call(&'static str, Value),
     /// A final message, given the first evidence reference.
     Answer(fn(&str) -> String),
+    AnswerLatest(fn(&str) -> String),
 }
 
 /// A loopback model that takes `steps` in order, one per request.
@@ -89,6 +90,10 @@ fn model(steps: Vec<Step>) -> Server {
             (_, Step::Answer(answer)) => {
                 let first = references(&body.to_string()).into_iter().next();
                 stream.item("message", &answer(&first.unwrap_or_default()), "completed");
+            }
+            (_, Step::AnswerLatest(answer)) => {
+                let latest = references(&body.to_string()).into_iter().last();
+                stream.item("message", &answer(&latest.unwrap_or_default()), "completed");
             }
         }
         stream.terminal("completed");
@@ -607,6 +612,9 @@ fn a_long_work_worker_runs_in_place_with_ledger_and_structured_summary() {
             json!({"id": "L1", "status": "done", "evidence": [format!("cmd:{CHECK}")]}),
         ),
         Step::Answer(report),
+        // Resumed turn 2 with --summary-override
+        Step::Exec(json!({"command": CHECK})),
+        Step::AnswerLatest(report),
     ]);
     let run = fixture.run(&[
         ("mission.md", b"Run the check cleanly."),
@@ -638,4 +646,56 @@ fn a_long_work_worker_runs_in_place_with_ledger_and_structured_summary() {
     assert_eq!(summary["in_force"]["done_ids"], json!(["L1"]));
     assert_eq!(summary["in_force"]["ledger_revision"], 1);
     assert!(!fixture.project().join("active").exists());
+
+    // Resume the same worker session with a caller/supervisor --summary-override file.
+    let session_id = read(&run.join("worker-result.json"))["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let override_body = b"## Rules in force\n- R1: Obey scope.\n## Open items\n- none\n## Items done\n- L1: done\n## Work in progress\n- none\n## Settled results\n- Supervisor override applied\n## Open questions\n- none\n## Free notes\n- smoke";
+    let run2 = fixture.run(&[
+        ("mission.md", b"Run the check cleanly."),
+        ("rules.md", b"R1: Obey scope."),
+        ("initial-ledger.json", &ledger),
+        ("override.md", override_body),
+    ]);
+    let output2 = fixture
+        .task(
+            &run2,
+            &server.endpoint,
+            &[
+                "--environment-identity",
+                "image@sha256:b2",
+                "--worker-session",
+                &session_id,
+                "--mission",
+                "mission.md",
+                "--rules",
+                "rules.md",
+                "--ledger",
+                "initial-ledger.json",
+                "--structured-summary",
+                "--summary-override",
+                "override.md",
+            ],
+        )
+        .output()
+        .unwrap();
+    succeeded(&output2);
+    let summary2 = read(&run2.join("long-work-summary.json"));
+    assert_eq!(summary2["summary_overrides"].as_array().unwrap().len(), 1);
+    assert_eq!(summary2["latest_summary"]["source"], "override");
+    assert!(
+        summary2["latest_summary"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Supervisor override applied")
+    );
+    let sent = server.posts();
+    assert!(
+        serde_json::to_string(sent.last().unwrap())
+            .unwrap()
+            .contains("Supervisor override applied"),
+        "resumed model must receive the overridden summary"
+    );
 }

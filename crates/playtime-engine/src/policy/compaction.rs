@@ -4,10 +4,15 @@
 use std::collections::VecDeque;
 
 use playtime_core::{RequestId, RequestPurpose, StopReason};
-use playtime_protocol::long_work::{
-    LongWorkState, check_structured_summary, parse_ledger_update_arguments,
+use playtime_protocol::{
+    long_work::{
+        LongWorkState, check_structured_summary, format_summary_repair_feedback,
+        parse_ledger_update_arguments,
+    },
+    pair_record::PLAYTIME_SUMMARY_PREFIX,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::failures::{Failures, ModelErrorSource, ToolResultSource};
 use super::{Inference, Proposal, View, parse_retry_notice};
@@ -44,9 +49,32 @@ enum Stage {
     Starting,
     Ready,
     Calls,
-    Summary { older: usize, before_bytes: u64 },
+    Summary {
+        older: usize,
+        before_bytes: u64,
+        repair_attempts: u8,
+        original_messages: Vec<Value>,
+    },
+    SummaryRepair {
+        older: usize,
+        before_bytes: u64,
+        messages: Vec<Value>,
+    },
     Failed(StopReason),
     Published,
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn strip_summary_prefix(content: &str) -> &str {
+    content
+        .strip_prefix(PLAYTIME_SUMMARY_PREFIX)
+        .unwrap_or(content)
 }
 
 pub(crate) struct Compaction {
@@ -97,6 +125,64 @@ impl Compaction {
             self.long_work = Some(long_work.clone());
         }
         self.notices.push(message("user", input));
+        Ok(())
+    }
+
+    /// Replace (on resume) or seed (on a fresh session) the carried compaction
+    /// summary with a caller/supervisor-approved summary.
+    pub fn apply_summary_override(
+        &mut self,
+        override_text: &str,
+        fresh: bool,
+        structured: bool,
+    ) -> Result<(), playtime_core::InvalidValue> {
+        let trimmed = override_text.trim();
+        if trimmed.is_empty() || override_text.len() > crate::chat::MAX_SUMMARY_OVERRIDE_BYTES {
+            return Err(playtime_core::InvalidValue(
+                "summary override must be nonempty UTF-8 of at most 32 KiB",
+            ));
+        }
+        let previous_sha256 = self
+            .summary
+            .as_ref()
+            .and_then(|msg| msg["content"].as_str())
+            .map(strip_summary_prefix)
+            .map(sha256_hex);
+        let candidate = message("assistant", format!("{PLAYTIME_SUMMARY_PREFIX}{trimmed}"));
+        let fresh_notice = fresh.then(|| {
+            message(
+                "user",
+                "Carry out the task above using the reviewed summary above.",
+            )
+        });
+        if fresh {
+            let mut initial = self.work_messages(&self.exchanges, Some(&candidate), &self.failures);
+            if let Some(notice) = &fresh_notice {
+                initial.push(notice.clone());
+            }
+            if !self.context_policy.initial_fits(&initial) {
+                return Err(playtime_core::InvalidValue(
+                    "seeded summary override cannot fit below the compaction trigger with its required reserves",
+                ));
+            }
+        }
+        let summary_check =
+            structured.then(|| check_structured_summary(trimmed, self.long_work.as_ref()));
+        self.summary = Some(candidate);
+        if let Some(notice) = fresh_notice {
+            self.notices.push(notice);
+        }
+        self.observations.push_back((
+            "summary_overridden",
+            json!({
+                "previous_summary_sha256": previous_sha256,
+                "summary": trimmed,
+                "summary_sha256": sha256_hex(trimmed),
+                "summary_chars": trimmed.chars().count(),
+                "seeded_fresh": fresh,
+                "summary_check": summary_check,
+            }),
+        ));
         Ok(())
     }
 
@@ -324,7 +410,7 @@ impl Compaction {
     }
 
     pub fn propose(&mut self, view: View<'_>, context: &ContextWindow) -> Proposal {
-        match self.stage {
+        match &self.stage {
             Stage::Starting => Proposal::StartWorkspace,
             Stage::Ready => self.next_request(view, context),
             Stage::Calls => self
@@ -336,8 +422,29 @@ impl Compaction {
                         arguments: call["function"]["arguments"].clone(),
                     })
                 }),
+            Stage::SummaryRepair { .. } => {
+                let Stage::SummaryRepair {
+                    older,
+                    before_bytes,
+                    messages,
+                } = std::mem::replace(&mut self.stage, Stage::Ready)
+                else {
+                    unreachable!();
+                };
+                self.stage = Stage::Summary {
+                    older,
+                    before_bytes,
+                    repair_attempts: 1,
+                    original_messages: Vec::new(),
+                };
+                Proposal::Infer(Inference {
+                    purpose: RequestPurpose::Compaction,
+                    messages,
+                    tools: Vec::new(),
+                })
+            }
             Stage::Summary { .. } => unreachable!("summary has a pending model effect"),
-            Stage::Failed(reason) => Proposal::Stop(reason),
+            Stage::Failed(reason) => Proposal::Stop(*reason),
             Stage::Published => Proposal::Finish(StopReason::AgentFinished),
         }
     }
@@ -396,9 +503,20 @@ impl Compaction {
                     "progress_input_bytes":plan.before_bytes,
                     "calibration":facts.calibration
                 })));
+                let structured = view
+                    .config
+                    .compaction
+                    .as_ref()
+                    .is_some_and(|c| c.settings.is_structured_summary());
                 self.stage = Stage::Summary {
                     older,
                     before_bytes: plan.before_bytes,
+                    repair_attempts: 0,
+                    original_messages: if structured {
+                        plan.messages.clone()
+                    } else {
+                        Vec::new()
+                    },
                 };
                 Proposal::Infer(Inference {
                     purpose: RequestPurpose::Compaction,
@@ -432,25 +550,86 @@ impl Compaction {
         request_id: RequestId,
         response: ModelResponse,
     ) {
-        if let Stage::Summary {
-            older,
-            before_bytes,
-        } = self.stage
-        {
+        if matches!(self.stage, Stage::Summary { .. }) {
+            let Stage::Summary {
+                older,
+                before_bytes,
+                repair_attempts,
+                original_messages,
+            } = std::mem::replace(&mut self.stage, Stage::Ready)
+            else {
+                unreachable!();
+            };
             let summary = response.message["content"].as_str().unwrap_or("");
-            if summary.trim().is_empty() {
+            let structured = view
+                .config
+                .compaction
+                .as_ref()
+                .is_some_and(|c| c.settings.is_structured_summary());
+            let empty = summary.trim().is_empty();
+            let mut repair_skipped: Option<&'static str> = None;
+            let structured_eval = if structured {
+                let report = check_structured_summary(summary, self.long_work.as_ref());
+                let previous_body = self
+                    .summary
+                    .as_ref()
+                    .and_then(|msg| msg["content"].as_str())
+                    .map(strip_summary_prefix);
+                let span_had_work = self.exchanges[..older].iter().any(|exchange| {
+                    exchange.messages.iter().any(|msg| {
+                        msg["role"] == "tool"
+                            && matches!(
+                                msg["tool_name"].as_str(),
+                                Some("write_file" | "exec" | "update_ledger")
+                            )
+                    })
+                });
+                let stale_unchanged = !empty
+                    && span_had_work
+                    && previous_body.is_some_and(|prev| prev.trim() == summary.trim());
+                let needs_repair = empty || !report.ok || stale_unchanged;
+                if needs_repair && repair_attempts == 0 {
+                    let feedback = format_summary_repair_feedback(&report, empty, stale_unchanged);
+                    let mut repair_messages = original_messages;
+                    repair_messages.push(message("assistant", summary));
+                    repair_messages.push(message("user", feedback));
+                    if view.facts.remaining_tokens >= self.context_policy.summary_tokens()
+                        && self
+                            .context_policy
+                            .summary_messages_fit(&repair_messages, view.facts.calibration)
+                    {
+                        self.observations.push_back((
+                            "summary_repair_requested",
+                            json!({
+                                "ordinal": self.ordinal,
+                                "summary_request_id": request_id,
+                                "empty": empty,
+                                "stale_unchanged": stale_unchanged,
+                                "rejected_summary_chars": summary.chars().count(),
+                                "report": report,
+                            }),
+                        ));
+                        self.stage = Stage::SummaryRepair {
+                            older,
+                            before_bytes,
+                            messages: repair_messages,
+                        };
+                        return;
+                    }
+                    repair_skipped = Some("budget_or_fit");
+                }
+                Some((report, stale_unchanged))
+            } else {
+                None
+            };
+            if empty {
                 self.reject(
                     StopReason::CompactionFailed,
                     "summary has no final-answer content",
                 );
                 return;
             }
-            let candidate = message(
-                "assistant",
-                format!(
-                    "Derived memory from earlier exchanges; retain uncertainty and verify claims:\n{summary}"
-                ),
-            );
+            let candidate = message("assistant", format!("{PLAYTIME_SUMMARY_PREFIX}{summary}"));
             let mut failures = self.failures.clone();
             for exchange in &self.exchanges[..older] {
                 failures.extend(&exchange.failures);
@@ -477,22 +656,22 @@ impl Compaction {
                 applied["in_force"] = json!(long_work.in_force());
             }
             self.observations.push_back(("compaction_applied", applied));
-            if view
-                .config
-                .compaction
-                .as_ref()
-                .is_some_and(|c| c.settings.is_structured_summary())
-            {
-                let report = check_structured_summary(summary, self.long_work.as_ref());
-                self.observations.push_back((
-                    "summary_checked",
-                    json!({
-                        "ordinal": self.ordinal,
-                        "summary_request_id": request_id,
-                        "report": report,
-                        "in_force": self.long_work.as_ref().map(LongWorkState::in_force),
-                    }),
-                ));
+            if let Some((report, stale_unchanged)) = structured_eval {
+                let mut checked = json!({
+                    "ordinal": self.ordinal,
+                    "summary_request_id": request_id,
+                    "report": report,
+                    "in_force": self.long_work.as_ref().map(LongWorkState::in_force),
+                    "repair_attempted": repair_attempts > 0,
+                    "repaired": repair_attempts > 0 && report.ok && !stale_unchanged,
+                });
+                if stale_unchanged {
+                    checked["stale_unchanged"] = json!(true);
+                }
+                if let Some(reason) = repair_skipped {
+                    checked["repair_skipped"] = json!(reason);
+                }
+                self.observations.push_back(("summary_checked", checked));
             }
             self.exchanges.drain(..older);
             self.summary = Some(candidate);

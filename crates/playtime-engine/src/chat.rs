@@ -14,11 +14,28 @@ use crate::{
 
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_USER_BYTES: usize = 256 * 1024;
+pub const MAX_SUMMARY_OVERRIDE_BYTES: usize = 32 * 1024;
 pub const HARNESS: &str = "compacting_chat_v1";
 
 pub struct ConversationTurn {
     pub input: String,
     pub previous: Option<ConversationCheckpoint>,
+    pub summary_override: Option<String>,
+}
+
+impl ConversationTurn {
+    pub fn new(input: String, previous: Option<ConversationCheckpoint>) -> Self {
+        Self {
+            input,
+            previous,
+            summary_override: None,
+        }
+    }
+
+    pub fn with_summary_override(mut self, summary_override: Option<String>) -> Self {
+        self.summary_override = summary_override;
+        self
+    }
 }
 
 /// `model` binds the exact backend/model/template/options; `workspace` binds

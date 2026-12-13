@@ -106,6 +106,10 @@ struct Args {
     trigger_percent: Option<u8>,
     #[arg(long)]
     recent_exchanges: Option<u8>,
+    /// Private UTF-8 file containing a caller/supervisor-approved compaction summary
+    /// to replace (on resume) or seed (on a fresh session) the worker's carried memory.
+    #[arg(long)]
+    summary_override: Option<PathBuf>,
 }
 
 struct Events {
@@ -251,14 +255,16 @@ type TaskEffects = Arc<Mutex<worker::EvidenceEffects<worker::ProjectEffects>>>;
 async fn turn(
     session: Session,
     prompt: String,
+    summary_override: Option<String>,
     effects: TaskEffects,
     log: &Arc<std::sync::Mutex<Events>>,
     cancel: &CancellationToken,
 ) -> Result<runtime::Completed> {
     let (tx, mut rx) = runtime::events();
-    let mut task = tokio::spawn(runtime::run_turn(
+    let mut task = tokio::spawn(runtime::run_turn_with_summary_override(
         session,
         prompt,
+        summary_override,
         effects,
         tx,
         cancel.clone(),
@@ -395,10 +401,13 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         );
     }
     if kind == Kind::Readonly
-        && (args.mission.is_some() || args.rules.is_some() || args.ledger.is_some())
+        && (args.mission.is_some()
+            || args.rules.is_some()
+            || args.ledger.is_some()
+            || args.summary_override.is_some())
     {
         return Err(
-            "pinned mission/rules/ledger with update_ledger belong to worker or contract invocations"
+            "pinned mission/rules/ledger and summary override belong to worker or contract invocations"
                 .into(),
         );
     }
@@ -507,6 +516,24 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     let mission_path = args.mission.map(|p| p.canonicalize()).transpose()?;
     let rules_path = args.rules.map(|p| p.canonicalize()).transpose()?;
     let ledger_path = args.ledger.map(|p| p.canonicalize()).transpose()?;
+    let summary_override_path = args
+        .summary_override
+        .map(|p| p.canonicalize())
+        .transpose()?;
+    let summary_override = match &summary_override_path {
+        Some(path) => {
+            let text = String::from_utf8(playtime_local::read_private(
+                path,
+                playtime_engine::chat::MAX_SUMMARY_OVERRIDE_BYTES as u64,
+            )?)?;
+            if text.trim().is_empty() {
+                return Err("summary override file must be nonempty UTF-8".into());
+            }
+            Some(text)
+        }
+        None => None,
+    };
+    let summary_overridden = summary_override.is_some();
     let long_work = if mission_path.is_some() || rules_path.is_some() || ledger_path.is_some() {
         let mission = match &mission_path {
             Some(path) => String::from_utf8(playtime_local::read_private(
@@ -544,6 +571,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     protected.extend(mission_path);
     protected.extend(rules_path);
     protected.extend(ledger_path);
+    protected.extend(summary_override_path);
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&model_path)?)?;
     let limits = ProjectLimits {
         nano_cpus: 2_000_000_000,
@@ -822,7 +850,15 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     } else {
         effects
     }));
-    let mut completed = turn(session, prompt, effects.clone(), &log, &cancel).await?;
+    let mut completed = turn(
+        session,
+        prompt,
+        summary_override,
+        effects.clone(),
+        &log,
+        &cancel,
+    )
+    .await?;
     let mut rejected: Vec<Value> = Vec::new();
     // Contract receipts always report repair turns. Read-only receipts report them
     // only when the caller offered one, so other invocations keep their bytes.
@@ -833,6 +869,17 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         if completed.result.reason != playtime_core::StopReason::AgentFinished
             || cleanup != playtime_protocol::events::CleanupOutcome::Complete
         {
+            if kind != Kind::Readonly {
+                let _ = worker::save_long_work_artifacts(
+                    &records,
+                    &session_path,
+                    Some(completed.result.run_id.as_str()),
+                    None,
+                    None,
+                    structured_summary,
+                    summary_overridden,
+                );
+            }
             let failure = repairs(
                 reported,
                 &rejected,
@@ -942,15 +989,17 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         } else {
             contract::repair_request(&rejection)
         };
-        completed = turn(session, correction, effects.clone(), &log, &cancel).await?;
+        completed = turn(session, correction, None, effects.clone(), &log, &cancel).await?;
     };
     if let Some(turn_id) = result.get("turn_id").and_then(Value::as_str) {
         worker::save_long_work_artifacts(
             &records,
             &session_path,
-            turn_id,
+            Some(turn_id),
+            session.checkpoint(),
             session.long_work_state(),
             structured_summary,
+            summary_overridden,
         )?;
     }
     records.write_new(

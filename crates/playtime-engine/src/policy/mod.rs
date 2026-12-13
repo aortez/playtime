@@ -209,10 +209,20 @@ impl Policy {
         config: &crate::compaction::PolicyConfig,
         saved: Option<&playtime_protocol::conversation::History>,
         input: &str,
+        summary_override: Option<&str>,
     ) -> Result<Self, playtime_core::InvalidValue> {
         let mut policy = Self::compaction(config)?;
-        if let (Self::Compaction(p), Some(saved)) = (&mut policy, saved) {
-            p.resume(saved, input)?;
+        if let Self::Compaction(p) = &mut policy {
+            if let Some(saved) = saved {
+                p.resume(saved, input)?;
+            }
+            if let Some(override_text) = summary_override {
+                p.apply_summary_override(
+                    override_text,
+                    saved.is_none(),
+                    config.settings.is_structured_summary(),
+                )?;
+            }
         }
         Ok(policy)
     }

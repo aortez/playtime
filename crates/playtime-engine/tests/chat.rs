@@ -49,10 +49,7 @@ impl Chat {
         let run_id = RunId::new(format!("turn-{now}")).unwrap();
         let controller = Controller::chat(
             config,
-            ConversationTurn {
-                input: input.into(),
-                previous,
-            },
+            ConversationTurn::new(input.into(), previous),
             run_id,
             SequentialIds,
             now,
