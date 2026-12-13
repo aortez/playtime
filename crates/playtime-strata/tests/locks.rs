@@ -82,6 +82,21 @@ fn strata_locks_pin_their_server_release_and_keep_earlier_sessions_resumable() {
     let mut mario_wrong_manifest = mario.clone();
     mario_wrong_manifest.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
     assert!(mario_wrong_manifest.validate().is_err());
+
+    // Mario Strata 0.1.79 (strata-q4-lite) / terminal 0.1.79 v1 lock for Qwen4-35B-A3B Ultra.
+    let mario_ultra = lock(include_str!(
+        "../../../models/mario-strata-qwen4-ultra-v1.lock.json"
+    ));
+    assert_eq!(
+        mario_ultra.fingerprint().unwrap(),
+        sha("e2e2322a440c28a2edf9dd88f5c41eef3268573a2b9466363e6d32d6aade9d36")
+    );
+    let mut ultra_wrong_engine = mario_ultra.clone();
+    ultra_wrong_engine.identity.engine = "0.1.58".into();
+    assert!(ultra_wrong_engine.validate().is_err());
+    let mut ultra_wrong_manifest = mario_ultra.clone();
+    ultra_wrong_manifest.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
+    assert!(ultra_wrong_manifest.validate().is_err());
 }
 
 #[test]

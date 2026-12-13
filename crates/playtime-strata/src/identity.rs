@@ -45,7 +45,7 @@ pub struct HostIdentity {
 
 /// Each reviewed Strata server release, by the engine version its server reports,
 /// its `serve/responses.py` digest, and the digest of its complete file manifest.
-const STRATA_RELEASES: [(&str, &str, &str); 4] = [
+const STRATA_RELEASES: [(&str, &str, &str); 5] = [
     (
         "0.1.57",
         "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
@@ -63,6 +63,11 @@ const STRATA_RELEASES: [(&str, &str, &str); 4] = [
     ),
     (
         "0.1.73",
+        "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+        "6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3",
+    ),
+    (
+        "0.1.79",
         "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
         "6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3",
     ),

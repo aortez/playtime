@@ -221,7 +221,12 @@ def check_ready(ready, lock):
         if {key: ready.get(key) for key in expected} != expected:
             raise HostError("mismatch", "llama-server returned a different model, context or slot count")
         return
-    drafting = "mtp8" if identity.get("service") == "basalt" else "dflash2"
+    if identity.get("service") == "basalt":
+        drafting = "mtp8"
+    elif lock.get("host", {}).get("quantization", "").startswith("STRATA_"):
+        drafting = "off"
+    else:
+        drafting = "dflash2"
     slots = ready.get("engine_slots", ready.get("parallel"))
     clients = ready.get("parallel")
     basalt_slots_bad = (

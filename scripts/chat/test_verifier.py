@@ -354,6 +354,93 @@ class HostVerificationTests(unittest.TestCase):
                     p3.terminate()
                     p3.communicate(timeout=5)
 
+    def test_q4_lite_verifies_shape_engine_and_strata_experts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            engine = root / '.local/share/strata/components/shapes/q4_lite/engine/0.1.79-linux-x86_64-cuda-cuda13/strata'
+            engine.parent.mkdir(parents=True)
+            shutil.copyfile(sys.executable, engine)
+            engine.chmod(0o700)
+            model_dir = root / 'qwen4-ultra'
+            pack = model_dir / 'main/ultra/pack'
+            pack.mkdir(parents=True)
+            (pack / 'dense.bin').write_bytes(b'dense weights')
+            ple = model_dir / 'PLE.gguf'
+            ple.write_bytes(b'ple table')
+            profile = model_dir / 'main/ultra/profile.bin'
+            profile.write_bytes(b'profile')
+            strata_experts = model_dir / 'Qwen4-35B-A3B-Ultra.strata'
+            strata_experts.write_bytes(b'strata expert weights')
+            native = model_dir / 'main/ultra/Ultra.gguf'
+            qwen4_gguf(native, str(strata_experts), tier='ultra')
+            release = self.release(root)
+            argv = [str(engine), '-c', 'import time; time.sleep(60)', '--serve',
+                    '--pack', str(pack), '--native', str(native), '--native-dense-gguf', str(native),
+                    '--ple-gguf', str(ple), '--expert-profile', str(profile), '--spec', '2']
+            config = {'exe': 'component:strata-q4-lite', 'arch': 'qwen4exp_q4_lite',
+                      'args': argv, 'backend': 'cuda', 'drafting': 'off', 'cwd': str(release)}
+            (root / 'engine-config.json').write_text(json.dumps(config))
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    with patch.object(verifier.Path, 'home', return_value=root):
+                        discovered = verifier.verify(root, None)
+                        expected = discovered['host']
+                        self.assertEqual(expected['backend'], 'cuda')
+                        self.assertEqual(expected['quantization'], 'STRATA_ULTRA')
+                        artifact_paths = {a['path'] for a in discovered['artifacts']}
+                        self.assertIn(str(strata_experts), artifact_paths)
+                        self.assertIn(str(native), artifact_paths)
+                        self.assertIn(str(ple), artifact_paths)
+                        self.assertIn(str(pack / 'dense.bin'), artifact_paths)
+                        self.assertIn(str(profile), artifact_paths)
+                        cold = verifier.verify(root, expected)
+                        warm = verifier.verify(root, expected)
+                        self.assertEqual(cold['host'], expected)
+                        self.assertEqual(warm['host'], expected)
+                        self.assertEqual(warm['verification']['reused_files'], 5)
+                        # Tampering with the external .strata experts file breaks verification.
+                        strata_experts.write_bytes(b'tampered experts')
+                        with self.assertRaisesRegex(RuntimeError, 'differ from the reviewed'):
+                            verifier.verify(root, expected)
+                        strata_experts.write_bytes(b'strata expert weights')
+                        # Missing/non-absolute strata_experts or unreviewed tier are refused.
+                        qwen4_gguf(native, 'relative.strata', tier='ultra')
+                        with self.assertRaisesRegex(RuntimeError, 'missing or non-absolute'):
+                            verifier.verify(root, None)
+                        qwen4_gguf(native, str(strata_experts), tier='experimental')
+                        with self.assertRaisesRegex(RuntimeError, 'unreviewed Qwen4 strata_tier'):
+                            verifier.verify(root, None)
+                        qwen4_gguf(native, str(strata_experts), tier='ultra')
+                        # Unreviewed arch or drafting setting is refused.
+                        bad_arch = dict(config, arch='unknown_arch')
+                        (root / 'engine-config.json').write_text(json.dumps(bad_arch))
+                        with self.assertRaisesRegex(RuntimeError, 'unreviewed strata-q4-lite architecture'):
+                            verifier.verify(root, None)
+                        bad_draft = dict(config, drafting='dflash2')
+                        (root / 'engine-config.json').write_text(json.dumps(bad_draft))
+                        with self.assertRaisesRegex(RuntimeError, 'reviewed q4_lite settings'):
+                            verifier.verify(root, None)
+                finally:
+                    process.terminate()
+                    process.communicate(timeout=5)
+
+
+def qwen4_gguf(path, strata_experts, tier='ultra'):
+    """A tensorless GGUF v3 file with `qwen4exp.strata_experts` and `qwen4exp.strata_tier`."""
+    def number(value, size):
+        return value.to_bytes(size, 'little')
+
+    def string(text):
+        raw = text.encode('utf-8')
+        return number(len(raw), 8) + raw
+
+    entries = [
+        string('general.architecture') + number(8, 4) + string('qwen4exp'),
+        string('qwen4exp.strata_experts') + number(8, 4) + string(strata_experts),
+        string('qwen4exp.strata_tier') + number(8, 4) + string(tier),
+    ]
+    path.write_bytes(b'GGUF' + number(3, 4) + number(0, 8) + number(len(entries), 8) + b''.join(entries))
+
 
 def gguf(path, file_type=15):
     """A tensorless GGUF v3 file whose header ends with `general.file_type`."""

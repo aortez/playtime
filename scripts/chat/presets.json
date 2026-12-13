@@ -31,6 +31,15 @@
       "startup_timeout": 630,
       "cleanup_timeout": 110
     },
+    "mario-qwen4-ultra": {
+      "host": "oldman@oldman-mario.local",
+      "ssh_options": [],
+      "helper": ".local/lib/codex-mario-gyro/warm-session.py",
+      "state_parent": ".local/state/codex-mario-gyro",
+      "model_lock": "mario-strata-qwen4-ultra-v1.lock.json",
+      "startup_timeout": 630,
+      "cleanup_timeout": 110
+    },
     "bird-basalt-iq4": {
       "host": "oldman@oldman-bird.local",
       "ssh_options": [

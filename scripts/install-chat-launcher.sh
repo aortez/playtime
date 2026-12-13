@@ -65,6 +65,7 @@ install -m 644 scripts/chat/launch_protocol.py "$destination/"
 install -m 600 scripts/chat/presets.json models/framework-strata-gyro-m-fast-v2.lock.json \
     models/framework-strata-gyro-m-fast-v3.lock.json \
     models/mario-strata-gyro-m-fast-v1.lock.json \
+    models/mario-strata-qwen4-ultra-v1.lock.json \
     models/bird-strata-gyro-m-fast-v2.lock.json models/bird-basalt-iq4-v1.lock.json \
     models/bird-basalt-iq4-v2.lock.json models/bird-basalt-nvfp4-v1.lock.json \
     models/bird-basalt-nvfp4-v2.lock.json models/local-llama-lfm2.5-350m-v1.lock.json \

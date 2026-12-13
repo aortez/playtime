@@ -1116,6 +1116,14 @@ print(json.dumps({'host': host, 'verification': {'reused_files': 1, 'hashed_file
         for changed in ({'parallel': 2}, {'context': 4096}, {'model': 'other'}, {'parallel': None}):
             with self.assertRaises(RuntimeError):
                 launcher.check_ready(dict(ready, **changed), lock)
+        # Strata q4_lite locks (STRATA_ULTRA etc.) report drafting "off".
+        lock = {'identity': {'model': 'qwen4-35b-a3b-ultra', 'context_tokens': 131072},
+                'host': {'quantization': 'STRATA_ULTRA'}}
+        ready = {'model': 'qwen4-35b-a3b-ultra', 'context': 131072, 'drafting': 'off'}
+        launcher.check_ready(ready, lock)
+        for changed in ({'drafting': 'dflash2'}, {'context': 163840}, {'model': 'other'}):
+            with self.assertRaises(RuntimeError):
+                launcher.check_ready(dict(ready, **changed), lock)
 
 
 if __name__ == '__main__':

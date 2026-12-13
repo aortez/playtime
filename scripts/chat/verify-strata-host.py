@@ -233,19 +233,31 @@ def release_manifest(release, hashes):
 # Reviewed `general.file_type` values from llama.cpp's llama.h.
 GGUF_FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 14: "Q4_K_S", 15: "Q4_K_M",
                    17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
+# Reviewed Qwen4 `.strata` tier names recorded in `qwen4exp.strata_tier`.
+QWEN4_STRATA_TIERS = {"compact": "STRATA_COMPACT", "balanced": "STRATA_BALANCED", "ultra": "STRATA_ULTRA"}
 # Byte widths of GGUF's fixed-size value types; 8 is a string and 9 an array.
 GGUF_WIDTHS = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 GGUF_HEADER_LIMIT = 256 << 20
 
 
-def gguf_quantization(path):
-    """The quantization that a GGUF v3 file's `general.file_type` header names."""
+def _gguf_kv(path, wanted):
+    """Read selected uint32 (type 4) or UTF-8 string (type 8) keys from a GGUF v3 header."""
+    found = {}
     with path.open("rb") as source:
         def number(size):
             data = source.read(size)
             if len(data) != size or source.tell() > GGUF_HEADER_LIMIT:
                 raise RuntimeError(f"unreadable GGUF header: {path}")
             return int.from_bytes(data, "little")
+
+        def read_string():
+            length = number(8)
+            if length > GGUF_HEADER_LIMIT or source.tell() + length > GGUF_HEADER_LIMIT:
+                raise RuntimeError(f"unreadable GGUF header: {path}")
+            data = source.read(length)
+            if len(data) != length:
+                raise RuntimeError(f"unreadable GGUF header: {path}")
+            return data.decode("utf-8")
 
         def skip(kind):
             if kind == 8:
@@ -270,13 +282,45 @@ def gguf_quantization(path):
             if length > 1024:
                 raise RuntimeError(f"unreadable GGUF header: {path}")
             key, kind = source.read(length), number(4)
-            if key == b"general.file_type":
-                file_type = number(4) if kind == 4 else None
-                if file_type not in GGUF_FILE_TYPES:
-                    raise RuntimeError(f"unreviewed GGUF file type {file_type}: {path}")
-                return GGUF_FILE_TYPES[file_type]
-            skip(kind)
-    raise RuntimeError(f"GGUF header names no file type: {path}")
+            if key in wanted:
+                if kind == 4:
+                    found[key] = number(4)
+                elif kind == 8:
+                    found[key] = read_string()
+                else:
+                    found[key] = None
+                    skip(kind)
+                if len(found) == len(wanted):
+                    break
+            else:
+                skip(kind)
+    return found
+
+
+def gguf_quantization(path):
+    """The quantization that a GGUF v3 file's `general.file_type` header names."""
+    values = _gguf_kv(path, {b"general.file_type"})
+    if b"general.file_type" not in values:
+        raise RuntimeError(f"GGUF header names no file type: {path}")
+    file_type = values[b"general.file_type"]
+    if file_type not in GGUF_FILE_TYPES:
+        raise RuntimeError(f"unreviewed GGUF file type {file_type}: {path}")
+    return GGUF_FILE_TYPES[file_type]
+
+
+def qwen4_strata_metadata(path):
+    """The external `.strata` experts file and tier named by a Qwen4 main-route GGUF."""
+    values = _gguf_kv(path, {b"qwen4exp.strata_experts", b"qwen4exp.strata_tier"})
+    experts = values.get(b"qwen4exp.strata_experts")
+    tier = values.get(b"qwen4exp.strata_tier")
+    if not isinstance(experts, str) or not experts:
+        raise RuntimeError(f"Qwen4 GGUF header names no strata_experts file: {path}")
+    experts_path = Path(experts)
+    if not experts_path.is_absolute() or not experts_path.is_file():
+        raise RuntimeError(f"missing or non-absolute Qwen4 strata_experts artifact: {experts}")
+    if not isinstance(tier, str) or tier not in QWEN4_STRATA_TIERS:
+        raise RuntimeError(f"unreviewed Qwen4 strata_tier {tier!r}: {path}")
+    return experts_path, QWEN4_STRATA_TIERS[tier]
 
 
 def serves(pid, port):
@@ -362,11 +406,16 @@ def verify(root, expected_host, full=False):
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
     config = json.loads((root / "engine-config.json").read_text())
     native = config["args"][config["args"].index("--native") + 1]
+    q4_lite = config.get("exe") == "component:strata-q4-lite"
+    if q4_lite and config.get("arch") != "qwen4exp_q4_lite":
+        raise RuntimeError("unreviewed strata-q4-lite architecture")
+    engine_prefix = str(Path.home() / (".local/share/strata/components/shapes/q4_lite/engine/"
+                                       if q4_lite else ".local/share/strata/components/engine/"))
     processes = []
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             argv = [v.decode() for v in path.read_bytes().split(b"\0") if v]
-            if (argv and argv[0].startswith(str(Path.home() / ".local/share/strata/components/engine/"))
+            if (argv and argv[0].startswith(engine_prefix)
                     and "--serve" in argv and "--native" in argv
                     and argv[argv.index("--native") + 1] == native):
                 processes.append({"pid": int(path.parent.name), "argv": argv})
@@ -379,16 +428,26 @@ def verify(root, expected_host, full=False):
     backend = "cuda" if "-cuda-" in argv[0] else "hip" if "-hip-" in argv[0] else None
     if backend is None or config.get("backend", backend) != backend:
         raise RuntimeError("unrecognized Strata backend")
-    if (config["drafting"] != "dflash2" or argv[argv.index("--draft") + 1] != "dflash2"
+    if q4_lite:
+        if (config["drafting"] != "off" or "--draft" in argv or "--mtp" in argv
+                or "--spec" not in argv or argv[argv.index("--spec") + 1] != "2"):
+            raise RuntimeError("engine does not use the reviewed q4_lite settings")
+    elif (config["drafting"] != "dflash2" or argv[argv.index("--draft") + 1] != "dflash2"
             or argv[argv.index("--draft-fallback") + 1] != "none" or "--mtp" in argv):
         raise RuntimeError("engine does not use the reviewed fast drafting settings")
     sources = set()
-    for flag in ("--native", "--ple-gguf", "--pack", "--expert-profile", "--draft-model", "--mtp-draft-vocab"):
+    for flag in ("--native", "--native-dense-gguf", "--ple-gguf", "--pack",
+                 "--expert-profile", "--draft-model", "--mtp-draft-vocab"):
         if flag in argv:
             path = Path(argv[argv.index(flag) + 1])
             if not path.exists():
                 raise RuntimeError(f"missing artifact: {path}")
             sources.update([path] if path.is_file() else (p for p in path.rglob("*") if p.is_file()))
+    if q4_lite:
+        strata_experts, quantization = qwen4_strata_metadata(Path(native))
+        sources.add(strata_experts)
+    else:
+        quantization = "TQ2_0"
     artifacts = [hashes.hash_file(path, reusable=True) for path in sorted(sources)]
     proc = Path("/proc") / str(process["pid"])
     environment = proc.joinpath("environ").read_bytes().decode().split("\0")
@@ -410,7 +469,7 @@ def verify(root, expected_host, full=False):
     release_files = release_manifest(release, hashes)
     host = {
         "backend": backend,
-        "quantization": "TQ2_0",
+        "quantization": quantization,
         "engine_sha256": hashes.hash_file(proc / "exe")["sha256"],
         "artifacts_manifest_sha256": digest_json(artifacts),
         "launch_configuration_sha256": digest_json(launch),

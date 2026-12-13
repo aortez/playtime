@@ -60,6 +60,7 @@ writes them at runtime. Validation accepts only these reviewed pairs:
 | 0.1.58 | 6,176 | 1,047 | `f49826e2c75d33790f0bce86651e740c0b40fe34c9e63e31b1134155e79466b6` |
 | 0.1.73 (`control/0.1.78`) | 5,437 | 1,047 | `a293c5e6ee062bad323ac9646a016fda57bc8d5a9c0a43f3ade30150b29b1277` |
 | 0.1.73 (`terminal/0.1.79`) | 5,443 | 1,047 | `6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3` |
+| 0.1.79 (`terminal/0.1.79`, `strata-q4-lite`) | 5,443 | 1,047 | `6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3` |
 
 The engine component's own libraries and kernels, the running API server process
 and stale bytecode caches remain unchecked; see #235.
