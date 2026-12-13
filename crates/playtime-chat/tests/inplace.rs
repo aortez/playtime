@@ -874,3 +874,80 @@ fn non_finished_worker_turn_still_saves_verified_ledger_and_observed_counts() {
     assert_eq!(summary["observed_counts"]["files_written"], 1);
     assert_eq!(summary["ledger_events"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn worker_repair_turn_recovers_after_citing_nonzero_verification_ref() {
+    let fixture = Fixture::new();
+    let server = model(vec![
+        // 1) Exploratory failing command (exit 1) -> first reference
+        Step::Exec(json!({"command": "false"})),
+        // 2) Passing check (exit 0) -> latest reference
+        Step::Exec(json!({"command": "true"})),
+        // 3) First draft accidentally cites the exploratory exit=1 ref
+        Step::Answer(|first_ref| {
+            json!({
+                "status": "completed",
+                "summary": "first draft cites exploratory false",
+                "changes": ["none"],
+                "verification": [{"evidence_ref": first_ref}],
+                "remaining_work": [],
+                "questions": [],
+                "blockers": []
+            })
+            .to_string()
+        }),
+        // 4) Repair turn drops the failing ref and cites the passing check
+        Step::AnswerLatest(|latest_ref| {
+            json!({
+                "status": "completed",
+                "summary": "repaired report citing only passing check",
+                "changes": ["none"],
+                "verification": [{"evidence_ref": latest_ref}],
+                "remaining_work": [],
+                "questions": [],
+                "blockers": []
+            })
+            .to_string()
+        }),
+    ]);
+    let run = fixture.run(&[]);
+    let output = fixture
+        .task(
+            &run,
+            &server.endpoint,
+            &[
+                "--environment-identity",
+                "image@sha256:worker-repair",
+                "--repair-turns",
+                "1",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "repaired worker turn should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt = read(&run.join("worker-result.json"));
+    assert_eq!(receipt["type"], "worker_finished");
+    assert_eq!(receipt["status"], "completed");
+    assert_eq!(receipt["repair_turns_used"], 1);
+    assert_eq!(receipt["rejected"].as_array().unwrap().len(), 1);
+    let rejection_detail = receipt["rejected"][0]["detail"].as_str().unwrap();
+    assert!(
+        rejection_detail.contains("exit_code=1"),
+        "rejection detail must name offending non-zero ref: {rejection_detail}"
+    );
+    assert!(run.join("worker-report.raw.txt").is_file());
+    assert!(run.join("worker-report.repair-1.raw.txt").is_file());
+    let posts = server.posts();
+    let repair_req = posts.last().unwrap().to_string();
+    assert!(
+        repair_req.contains("exit_code=1"),
+        "repair prompt must name offending non-zero ref: {repair_req}"
+    );
+    let final_report = read(&run.join("worker-report.json"));
+    assert_eq!(final_report["verification"].as_array().unwrap().len(), 1);
+    assert_eq!(final_report["verification"][0]["exit_code"], 0);
+}

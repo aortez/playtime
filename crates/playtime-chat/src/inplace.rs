@@ -13,12 +13,12 @@ use playtime_local::{PrivateDirectory, Token};
 use rustix::process::{Pid, Signal, WaitOptions};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         process::ExitStatusExt,
     },
     path::{Component, Path, PathBuf},
@@ -38,6 +38,11 @@ pub const CAPABILITY: &str = "project-inplace-v1";
 /// Each command's limits, as for the Docker worker.
 pub const COMMAND_SECONDS: u64 = 90;
 pub const OUTPUT_BYTES: u32 = 16384;
+/// Tighter inline `exec` budget for bounded helpers (8 KiB head+tail per stream)
+/// to conserve single-turn prompt context while spilling full output to scratch.
+const HELPER_EXEC_OUTPUT_BYTES: usize = 8192;
+/// Maximum full untruncated bytes spilled per stream when `exec` truncates.
+const SPILL_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// The Docker bridge's argument bounds.
 const COMMAND_BYTES: usize = 65536;
 const WRITE_BYTES: usize = 131072;
@@ -64,6 +69,12 @@ pub struct Workspace {
     /// Direct child PIDs owned by a higher-level orchestrator (e.g. Lead helper
     /// subprocesses) that `exec`'s post-command sweep must not reap.
     external_pids: Arc<Mutex<BTreeSet<i32>>>,
+    /// Optional private directory outside the checkout where truncated `exec`
+    /// streams spill their full output (up to `SPILL_LIMIT_BYTES`) so models can
+    /// inspect omitted sections without re-running commands or mutating history.
+    spill_dir: Option<PathBuf>,
+    /// Monotonic counter naming spilled `exec` output files in `spill_dir`.
+    exec_seq: u64,
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
@@ -119,6 +130,15 @@ impl Workspace {
     /// helper subprocesses) so `exec`'s non-killing sweep does not reap them.
     pub fn with_external_pids(mut self, pids: Arc<Mutex<BTreeSet<i32>>>) -> Self {
         self.external_pids = pids;
+        self
+    }
+
+    /// Set the private directory where truncated `exec` output spills its full
+    /// stdout/stderr logs. Must live outside the project checkout.
+    pub fn with_spill_dir(mut self, dir: PathBuf) -> Self {
+        if !dir.starts_with(&self.root) {
+            self.spill_dir = Some(dir);
+        }
         self
     }
 
@@ -223,6 +243,9 @@ impl Workspace {
         } else {
             "active".into()
         };
+        let spill_dir = scratch
+            .as_ref()
+            .map(|dir| dir.join(".playtime-tool-outputs"));
         Ok(Self {
             root,
             identity: (metadata.dev(), metadata.ino()),
@@ -236,6 +259,8 @@ impl Workspace {
             residual: false,
             stuck: vec![],
             external_pids: Arc::new(Mutex::new(BTreeSet::new())),
+            spill_dir,
+            exec_seq: 0,
         })
     }
     pub fn root(&self) -> &Path {
@@ -422,7 +447,24 @@ impl Workspace {
             .expect("an unreaped child has a PID");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
-        let (mut out, mut err, mut kept, mut truncated) = (vec![], vec![], 0, false);
+        self.exec_seq += 1;
+        let inline_limit = if self.scratch.is_some() {
+            HELPER_EXEC_OUTPUT_BYTES
+        } else {
+            OUTPUT_BYTES as usize
+        };
+        let mut out_cap = StreamCapture::new(
+            inline_limit,
+            self.spill_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("exec-{:03}-stdout.log", self.exec_seq))),
+        );
+        let mut err_cap = StreamCapture::new(
+            inline_limit,
+            self.spill_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("exec-{:03}-stderr.log", self.exec_seq))),
+        );
         let (mut out_open, mut err_open) = (true, true);
         let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
         let stop = start + limit;
@@ -430,11 +472,11 @@ impl Workspace {
         while out_open || err_open {
             tokio::select! {
                 read = stdout.read(&mut a), if out_open => match read {
-                    Ok(n) if n > 0 => keep(&mut out, &a[..n], &mut kept, &mut truncated),
+                    Ok(n) if n > 0 => out_cap.push(&a[..n]),
                     _ => out_open = false,
                 },
                 read = stderr.read(&mut b), if err_open => match read {
-                    Ok(n) if n > 0 => keep(&mut err, &b[..n], &mut kept, &mut truncated),
+                    Ok(n) if n > 0 => err_cap.push(&b[..n]),
                     _ => err_open = false,
                 },
                 _ = tokio::time::sleep_until(stop) => {
@@ -480,14 +522,16 @@ impl Workspace {
         if cancelled {
             return Ok(error("the command was cancelled"));
         }
+        let (stdout_text, out_truncated) = out_cap.finish();
+        let (stderr_text, err_truncated) = err_cap.finish();
         Ok(ToolReply::Exec {
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).into_owned(),
+            stdout: stdout_text,
+            stderr: stderr_text,
             exit_code: status
                 .code()
                 .map_or_else(|| -i64::from(status.signal().unwrap_or(0)), i64::from),
             timed_out,
-            output_truncated: truncated,
+            output_truncated: out_truncated || err_truncated,
             duration_seconds: (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
         })
     }
@@ -572,14 +616,176 @@ fn error(message: impl Into<String>) -> ToolReply {
     }
 }
 
-/// Keep the start of the combined output, as the Docker bridge does.
-fn keep(stream: &mut Vec<u8>, data: &[u8], kept: &mut usize, truncated: &mut bool) {
-    let room = (OUTPUT_BYTES as usize)
-        .saturating_sub(*kept)
-        .min(data.len());
-    stream.extend_from_slice(&data[..room]);
-    *kept += room;
-    *truncated |= room < data.len();
+/// KV-cache-safe head + tail capture for a single `exec` stream.
+///
+/// While total bytes fit within `limit`, bytes accumulate verbatim with zero
+/// disk I/O. Once output exceeds `limit`, the stream keeps the first 40%
+/// (`head_cap`) and a rolling last 60% (`tail_cap`) and lazily spills up to
+/// `SPILL_LIMIT_BYTES` of the full output to `spill_path` when configured.
+struct StreamCapture {
+    limit: usize,
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total_bytes: usize,
+    truncated: bool,
+    spill_path: Option<PathBuf>,
+    spill_file: Option<File>,
+    spill_bytes: usize,
+    spill_failed: bool,
+}
+
+impl StreamCapture {
+    fn new(limit: usize, spill_path: Option<PathBuf>) -> Self {
+        let head_cap = (limit * 2) / 5;
+        let tail_cap = limit.saturating_sub(head_cap);
+        Self {
+            limit,
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+            truncated: false,
+            spill_path,
+            spill_file: None,
+            spill_bytes: 0,
+            spill_failed: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        if !self.truncated {
+            if self.head.len() + data.len() <= self.limit {
+                self.head.extend_from_slice(data);
+                return;
+            }
+            self.truncated = true;
+            self.open_spill_and_flush_head();
+            let overflow = if self.head.len() > self.head_cap {
+                self.head.split_off(self.head_cap)
+            } else {
+                Vec::new()
+            };
+            self.push_tail(&overflow);
+            if self.head.len() < self.head_cap {
+                let take = (self.head_cap - self.head.len()).min(data.len());
+                self.head.extend_from_slice(&data[..take]);
+                self.write_spill(data);
+                self.push_tail(&data[take..]);
+                return;
+            }
+        }
+        self.write_spill(data);
+        self.push_tail(data);
+    }
+
+    fn push_tail(&mut self, data: &[u8]) {
+        if self.tail_cap == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.tail_cap {
+            self.tail.clear();
+            self.tail.extend(&data[data.len() - self.tail_cap..]);
+            return;
+        }
+        let excess = (self.tail.len() + data.len()).saturating_sub(self.tail_cap);
+        if excess > 0 {
+            self.tail.drain(..excess);
+        }
+        self.tail.extend(data);
+    }
+
+    fn open_spill_and_flush_head(&mut self) {
+        if self.spill_failed || self.spill_file.is_some() {
+            return;
+        }
+        let Some(path) = &self.spill_path else {
+            return;
+        };
+        let created = (|| -> io::Result<File> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            Ok(file)
+        })();
+        match created {
+            Ok(file) => {
+                self.spill_file = Some(file);
+                let head_copy = self.head.clone();
+                self.write_spill(&head_copy);
+            }
+            Err(_) => {
+                self.spill_failed = true;
+            }
+        }
+    }
+
+    fn write_spill(&mut self, data: &[u8]) {
+        if self.spill_failed || self.spill_bytes >= SPILL_LIMIT_BYTES {
+            return;
+        }
+        let Some(file) = self.spill_file.as_mut() else {
+            return;
+        };
+        let room = (SPILL_LIMIT_BYTES - self.spill_bytes).min(data.len());
+        if room == 0 {
+            return;
+        }
+        if file.write_all(&data[..room]).is_ok() {
+            self.spill_bytes += room;
+        } else {
+            self.spill_failed = true;
+            self.spill_file = None;
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        if !self.truncated {
+            return (String::from_utf8_lossy(&self.head).into_owned(), false);
+        }
+        // Flush and close the spill file before reporting its path.
+        if let Some(mut file) = self.spill_file.take() {
+            let _ = file.flush();
+        }
+        let head_str = String::from_utf8_lossy(&self.head);
+        let tail_bytes: Vec<u8> = self.tail.into_iter().collect();
+        let tail_str = String::from_utf8_lossy(&tail_bytes);
+        let omitted = self
+            .total_bytes
+            .saturating_sub(self.head.len() + tail_bytes.len());
+        let marker = match (&self.spill_path, !self.spill_failed && self.spill_bytes > 0) {
+            (Some(path), true) => {
+                let capped = if self.total_bytes > self.spill_bytes {
+                    format!("first {} of {} bytes", self.spill_bytes, self.total_bytes)
+                } else {
+                    format!("{} bytes", self.spill_bytes)
+                };
+                format!(
+                    "\n... [truncated: {omitted} of {} bytes omitted; full output ({capped}) saved to {}] ...\n",
+                    self.total_bytes,
+                    path.display()
+                )
+            }
+            _ => format!(
+                "\n... [truncated: {omitted} of {} bytes omitted] ...\n",
+                self.total_bytes
+            ),
+        };
+        (format!("{head_str}{marker}{tail_str}"), true)
+    }
 }
 
 fn kill_group(group: Pid) {
@@ -1107,5 +1313,94 @@ mod tests {
             .write_new("active-ro-deadbeef", b"{}")
             .unwrap();
         assert!(Workspace::open(&checkout, &state, &[], "env").is_err());
+    }
+
+    #[tokio::test]
+    async fn helper_exec_preserves_head_tail_and_spills_full_output_when_truncated() {
+        let root = Root::new();
+        let checkout = root.0.join("checkout");
+        let scratch = root.0.join("scratch");
+        let state = root.0.join("state");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&scratch).unwrap();
+        PrivateDirectory::open(&state, true).unwrap();
+
+        let mut helper = Workspace::open_helper(&checkout, &scratch, &state, &[], "env").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        // Short output stays verbatim with zero spill files created.
+        let short = helper
+            .tool(
+                &ToolRequest {
+                    name: "exec".into(),
+                    arguments: json!({"command": "printf 'short-ok\\n'"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short["output_truncated"], false);
+        assert_eq!(short["stdout"], "short-ok\n");
+        assert!(!scratch.join(".playtime-tool-outputs").exists());
+
+        // Large output (> 8 KiB helper cap) keeps both head and tail markers
+        // and spills the complete untruncated stream to scratch.
+        let long = helper
+            .tool(
+                &ToolRequest {
+                    name: "exec".into(),
+                    arguments: json!({
+                        "command": "python3 -c \"print('HEAD_MARKER'); print('M' * 20000); print('TAIL_MARKER')\""
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(long["output_truncated"], true);
+        let stdout = long["stdout"].as_str().unwrap();
+        assert!(stdout.contains("HEAD_MARKER"), "missing head: {stdout}");
+        assert!(stdout.contains("TAIL_MARKER"), "missing tail: {stdout}");
+        assert!(
+            stdout.contains("truncated:"),
+            "missing omission marker: {stdout}"
+        );
+        assert!(
+            stdout.len() < HELPER_EXEC_OUTPUT_BYTES + 512,
+            "inline output should stay bounded near 8 KiB, got {} bytes",
+            stdout.len()
+        );
+        let spill = scratch.join(".playtime-tool-outputs/exec-002-stdout.log");
+        assert!(
+            spill.is_file(),
+            "expected spill file at {}",
+            spill.display()
+        );
+        let spilled = fs::read_to_string(&spill).unwrap();
+        assert!(spilled.len() > 20000);
+        assert!(spilled.contains("HEAD_MARKER"));
+        assert!(spilled.contains("TAIL_MARKER"));
+
+        // Spilled file is readable via read_file inside scratch.
+        let read_back = helper
+            .tool(
+                &ToolRequest {
+                    name: "read_file".into(),
+                    arguments: json!({"path": spill.display().to_string()}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+            .unwrap();
+        assert!(
+            read_back["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("HEAD_MARKER")
+        );
     }
 }

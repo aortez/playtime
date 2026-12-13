@@ -381,14 +381,39 @@ pub fn validate_report(
         Status::Blocked if report.blockers.is_empty() => {
             return Err("blocked requires a blocker".into());
         }
-        Status::Completed
-            if report.verification.is_empty()
-                || !report.remaining_work.is_empty()
-                || !report.questions.is_empty()
-                || !report.blockers.is_empty()
-                || report.verification.iter().any(|v| v.exit_code != 0) =>
-        {
-            return Err("completed requires passing checks and no unresolved work".into());
+        Status::Completed => {
+            let mut reasons = Vec::new();
+            if report.verification.is_empty() {
+                reasons.push("verification is empty".to_owned());
+            }
+            let failing: Vec<String> = report
+                .verification
+                .iter()
+                .filter(|v| v.exit_code != 0)
+                .map(|v| format!("{} (exit_code={})", v.log_path, v.exit_code))
+                .collect();
+            if !failing.is_empty() {
+                reasons.push(format!(
+                    "non-zero verification ref(s): {}",
+                    failing.join(", ")
+                ));
+            }
+            if !report.remaining_work.is_empty() {
+                reasons.push("remaining_work is non-empty".to_owned());
+            }
+            if !report.questions.is_empty() {
+                reasons.push("questions is non-empty".to_owned());
+            }
+            if !report.blockers.is_empty() {
+                reasons.push("blockers is non-empty".to_owned());
+            }
+            if !reasons.is_empty() {
+                return Err(format!(
+                    "completed requires passing checks and no unresolved work ({})",
+                    reasons.join("; ")
+                )
+                .into());
+            }
         }
         _ => (),
     }
@@ -403,20 +428,66 @@ pub fn save_report(
     artifacts: &PrivateDirectory,
     evidence: &CommittedEvidence,
 ) -> Result<(Report, String)> {
-    records.write_new("worker-report.raw.txt", response.as_bytes())?;
-    let report = validate_report(response.as_bytes(), artifacts, evidence)?;
+    match save_report_with_raw(
+        response,
+        records,
+        "worker-report.raw.txt",
+        artifacts,
+        evidence,
+    )? {
+        Ok(saved) => Ok(saved),
+        Err(rejection) => Err(rejection.detail.into()),
+    }
+}
+
+/// Persist `raw_name` and validate a worker/lead JSON report, returning a
+/// structured `Rejection` when validation fails so a bounded repair turn can
+/// fix report formatting or verification references without redoing work.
+pub fn save_report_with_raw(
+    response: &str,
+    records: &PrivateDirectory,
+    raw_name: &str,
+    artifacts: &PrivateDirectory,
+    evidence: &CommittedEvidence,
+) -> Result<std::result::Result<(Report, String), crate::contract::Rejection>> {
+    records.write_new(raw_name, response.as_bytes())?;
+    let report = match validate_report(response.as_bytes(), artifacts, evidence) {
+        Ok(report) => report,
+        Err(error) => {
+            return Ok(Err(crate::contract::Rejection::new(
+                "invalid_output",
+                error.to_string(),
+            )));
+        }
+    };
     let bytes = serde_json::to_vec(&report)?;
     if bytes.len() as u64 > MAX_REPORT {
-        return Err("canonical worker report exceeds 1 MiB".into());
+        return Ok(Err(crate::contract::Rejection::new(
+            "invalid_output",
+            "canonical worker report exceeds 1 MiB",
+        )));
     }
     records.write_new("worker-report.json", &bytes)?;
-    Ok((
+    Ok(Ok((
         report,
         Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
-    ))
+    )))
+}
+
+/// Follow-up prompt for a bounded single repair turn after a rejected final
+/// worker or lead report.
+pub fn repair_request(rejection: &crate::contract::Rejection) -> String {
+    format!(
+        "Your final worker JSON report was rejected ({}): {}. \
+Fix the report without redoing already-completed work: return ONLY one raw JSON object \
+(no prose before or after, no Markdown code fences). When reporting \"status\": \"completed\", \
+include ONLY passing (exit_code 0) exec evidence_log_path references in verification and leave \
+remaining_work, questions, and blockers empty.",
+        rejection.reason, rejection.detail
+    )
 }
 
 pub fn session_id(value: &str) -> Result<()> {

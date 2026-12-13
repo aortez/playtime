@@ -498,11 +498,9 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     if kind != Kind::Contract && args.evidence_property.is_some() {
         return Err("evidence resolution belongs to worker contract invocations".into());
     }
-    if matches!(kind, Kind::Worker | Kind::Lead)
-        && (args.repair_turns != 0 || args.caller_deadline_unix_ms.is_some())
-    {
+    if matches!(kind, Kind::Worker | Kind::Lead) && args.caller_deadline_unix_ms.is_some() {
         return Err(
-            "repair turns and caller deadlines belong to contract, helper, and read-only invocations".into(),
+            "caller deadlines belong to contract, helper, and read-only invocations".into(),
         );
     }
     if matches!(kind, Kind::Readonly | Kind::Helper)
@@ -728,14 +726,18 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         let private = state.clone();
         let scratch_for_open = scratch_dir.clone();
         let external_pids_for_ws = external_pids.clone();
+        let spill_for_ws = run_dir.join("tool-outputs");
         let tools = tokio::task::spawn_blocking(move || {
             if let Some(scratch) = scratch_for_open {
                 inplace::Workspace::open_helper(&root, &scratch, &private, &protected, &identity)
             } else if read_only {
                 inplace::Workspace::open_readonly(&root, &private, &protected, &identity)
+                    .map(|ws| ws.with_spill_dir(spill_for_ws))
             } else {
-                inplace::Workspace::open(&root, &private, &protected, &identity)
-                    .map(|ws| ws.with_external_pids(external_pids_for_ws))
+                inplace::Workspace::open(&root, &private, &protected, &identity).map(|ws| {
+                    ws.with_external_pids(external_pids_for_ws)
+                        .with_spill_dir(spill_for_ws)
+                })
             }
         })
         .await??;
@@ -1010,11 +1012,12 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     )
     .await?;
     let mut rejected: Vec<Value> = Vec::new();
-    // Contract and helper receipts always report repair turns. Read-only receipts
-    // report them only when the caller offered one, so other invocations keep their bytes.
+    // Contract and helper receipts always report repair turns. Read-only, worker,
+    // and lead receipts report them only when the caller offered one, so other
+    // invocations keep their exact bytes.
     let reported = kind == Kind::Contract
         || kind == Kind::Helper
-        || (kind == Kind::Readonly && args.repair_turns > 0);
+        || (matches!(kind, Kind::Readonly | Kind::Worker | Kind::Lead) && args.repair_turns > 0);
     // The completed session keeps its lock until the terminal receipt is written.
     let (result, session) = loop {
         let cleanup = completed.result.cleanup;
@@ -1053,21 +1056,30 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             .ok_or("completed session unavailable")?;
         let (turn_id, response) = final_response(&session)?;
         let raw = match (kind, rejected.len()) {
+            (Kind::Worker | Kind::Lead, 0) => "worker-report.raw.txt".to_owned(),
+            (Kind::Worker | Kind::Lead, attempt) => {
+                format!("worker-report.repair-{attempt}.raw.txt")
+            }
             (Kind::Helper, 0) => "helper-report.raw.txt".to_owned(),
             (Kind::Helper, attempt) => format!("helper-report.repair-{attempt}.raw.txt"),
             (_, 0) => "response.raw.txt".to_owned(),
             (_, attempt) => format!("response.repair-{attempt}.raw.txt"),
         };
         let saved = match kind {
-            Kind::Worker | Kind::Lead => match worker::save_report(
+            Kind::Worker | Kind::Lead => match worker::save_report_with_raw(
                 &response,
                 &records,
+                &raw,
                 &artifact_directory,
                 effects.lock().await.evidence(),
-            ) {
+            )? {
                 Ok((report, report_sha256)) => {
-                    let mut receipt = bound(
-                        json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
+                    let mut receipt = repairs(
+                        reported,
+                        &rejected,
+                        bound(
+                            json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
+                        ),
                     );
                     if kind == Kind::Lead
                         && let Ok(summary_bytes) =
@@ -1082,17 +1094,20 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     }
                     break (receipt, session);
                 }
-                Err(error) => {
-                    let _ = worker::save_long_work_artifacts(
-                        &records,
-                        &session_path,
-                        turn_id.as_str(),
-                        session.checkpoint(),
-                        session.long_work_state(),
-                        structured_summary,
-                        summary_overridden,
-                    );
-                    return Err(error);
+                Err(rejection) => {
+                    if args.repair_turns == 0 {
+                        let _ = worker::save_long_work_artifacts(
+                            &records,
+                            &session_path,
+                            turn_id.as_str(),
+                            session.checkpoint(),
+                            session.long_work_state(),
+                            structured_summary,
+                            summary_overridden,
+                        );
+                        return Err(rejection.detail.into());
+                    }
+                    Err(rejection)
                 }
             },
             Kind::Helper => {
@@ -1194,10 +1209,10 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     summary_overridden,
                 );
             }
-            let fail_type = if kind == Kind::Helper {
-                "helper_failed"
-            } else {
-                "invocation_failed"
+            let fail_type = match kind {
+                Kind::Helper => "helper_failed",
+                Kind::Worker | Kind::Lead => "worker_failed",
+                Kind::Readonly | Kind::Contract => "invocation_failed",
             };
             let mut failure = json!({"schema_version":1,"type":fail_type,"session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage});
             // A read-only invocation offered no repair turn keeps its original receipt.
@@ -1208,12 +1223,11 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             if late {
                 failure["repair_skipped"] = "caller_deadline".into();
             }
-            let fail_file = if kind == Kind::Helper {
-                "helper-result.json"
-            } else {
-                "invocation-result.json"
-            };
-            records.write_new(fail_file, &serde_json::to_vec(&failure)?)?;
+            if kind == Kind::Helper {
+                records.write_new("helper-result.json", &serde_json::to_vec(&failure)?)?;
+            } else if !matches!(kind, Kind::Worker | Kind::Lead) {
+                records.write_new("invocation-result.json", &serde_json::to_vec(&failure)?)?;
+            }
             emit(&log, failure).await?;
             return Err(rejection.into());
         }
@@ -1221,7 +1235,8 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         let correction = match kind {
             Kind::Readonly => readonly::repair_request(&rejection),
             Kind::Helper => helper::repair_request(&rejection),
-            _ => contract::repair_request(&rejection),
+            Kind::Worker | Kind::Lead => worker::repair_request(&rejection),
+            Kind::Contract => contract::repair_request(&rejection),
         };
         completed = turn(session, correction, None, effects.clone(), &log, &cancel).await?;
     };
