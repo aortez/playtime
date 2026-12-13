@@ -222,10 +222,22 @@ def check_ready(ready, lock):
             raise HostError("mismatch", "llama-server returned a different model, context or slot count")
         return
     drafting = "mtp8" if identity.get("service") == "basalt" else "dflash2"
+    slots = ready.get("engine_slots", ready.get("parallel"))
+    clients = ready.get("parallel")
+    basalt_slots_bad = (
+        drafting == "mtp8"
+        and (
+            slots != lock["identity"]["parallel"]
+            or not isinstance(clients, int)
+            or isinstance(clients, bool)
+            or clients < 1
+            or clients > slots
+        )
+    )
     if (ready.get("model") != lock["identity"]["model"]
             or ready.get("context") != lock["identity"]["context_tokens"]
             or ready.get("drafting") != drafting
-            or (drafting == "mtp8" and ready.get("parallel") != lock["identity"]["parallel"])):
+            or basalt_slots_bad):
         raise HostError("mismatch", "helper returned a different model, context or drafting preset")
 
 

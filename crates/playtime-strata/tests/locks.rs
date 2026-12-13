@@ -79,6 +79,14 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             include_str!("../../../models/bird-basalt-nvfp4-v1.lock.json"),
             "374a9c0439c5d925db789bf906e99f59bff68c4b6c61d96cc44bd6a49ba59f69",
         ),
+        (
+            include_str!("../../../models/bird-basalt-iq4-v2.lock.json"),
+            "5cc7687fe0152183f7ad7ecc1020970708065b4dfc9efcf48b34d273817dc5dd",
+        ),
+        (
+            include_str!("../../../models/bird-basalt-nvfp4-v2.lock.json"),
+            "44bde7030be2ea72df9ca7ada512fb4a94ed2ad7818a0b4b0be2cf7445a6542f",
+        ),
     ] {
         let basalt = lock(text);
         assert_eq!(basalt.fingerprint().unwrap(), sha(fingerprint));
@@ -86,5 +94,12 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
         let mut changed = basalt.clone();
         changed.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
         assert!(changed.validate().is_err());
+        let mut wrong_engine = basalt.clone();
+        wrong_engine.identity.engine = if basalt.identity.engine == "0.4.1" {
+            "0.7.3".into()
+        } else {
+            "0.4.1".into()
+        };
+        assert!(wrong_engine.validate().is_err());
     }
 }

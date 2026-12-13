@@ -31,7 +31,7 @@
       "helper": ".local/lib/codex-basalt/basalt-session.py",
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
-      "model_lock": "bird-basalt-iq4-v1.lock.json",
+      "model_lock": "bird-basalt-iq4-v2.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },
@@ -44,7 +44,7 @@
       "helper": ".local/lib/codex-basalt/basalt-session.py",
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
-      "model_lock": "bird-basalt-nvfp4-v1.lock.json",
+      "model_lock": "bird-basalt-nvfp4-v2.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },

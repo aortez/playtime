@@ -124,14 +124,31 @@ class ArtifactHashes:
                 temporary.unlink(missing_ok=True)
 
 
+def basalt_release(cwd, home=None):
+    """Validate that a Basalt process runs from a versioned release under ~/.local/share/basalt."""
+    base = ((home or Path.home()) / ".local/share/basalt").resolve()
+    release = Path(cwd).resolve()
+    try:
+        relative = release.relative_to(base)
+    except ValueError as error:
+        raise RuntimeError("owned Basalt API process runs outside ~/.local/share/basalt") from error
+    parts = relative.parts
+    if (len(parts) != 2
+            or not parts[0]
+            or not all(ch.isdigit() or ch == "." for ch in parts[0])
+            or parts[1] != f"basalt-v{parts[0]}-linux-x64"):
+        raise RuntimeError("owned Basalt API process runs from an unexpected release directory")
+    return release
+
+
 def verify_basalt(root, expected_host, full=False):
     """Attest the API process, its CUDA child, complete pack and serving code."""
     session = json.loads((root / "session.json").read_text())
     config_path = Path(session["config_path"])
     config = json.loads(config_path.read_text())
     model = config["models"][0]
-    release = Path.home() / ".local/share/basalt/0.4.1/basalt-v0.4.1-linux-x64"
     proc = Path("/proc") / str(session["launcher_pid"])
+    release = basalt_release(proc.joinpath("cwd").resolve())
     def argv(path):
         return [s.decode() for s in (path / "cmdline").read_bytes().split(b"\0") if s]
     expected_argv = [str(release / ".venv/bin/python"), "-m", "serve.server", "--engine-bin", str(release / "bin/basalt"), "--config", str(config_path)]

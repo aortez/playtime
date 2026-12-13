@@ -63,6 +63,21 @@ const STRATA_RELEASES: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// Each reviewed Basalt server release, by the engine version it reports,
+/// its `bin/basalt` binary digest, and its `serve/api/responses.py` digest.
+const BASALT_RELEASES: [(&str, &str, &str); 2] = [
+    (
+        "0.4.1",
+        "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8",
+        "c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23",
+    ),
+    (
+        "0.7.3",
+        "f68650d11dade472a1214d088317205b3f1526a61160388fab43bdf06055e5ce",
+        "869bb3b514a2a61d8acc3555f3a6fb9d9ef3db5a41be0af4bdd6d94fbfad3a7d",
+    ),
+];
+
 /// Each reviewed llama.cpp release, by its tag and the commit it names.
 const LLAMA_SERVER_RELEASES: [(&str, &str); 1] =
     [("v1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28")];
@@ -146,7 +161,7 @@ impl Identity {
             || props["default_generation_settings"]["n_ctx"] != context_tokens
             || status["context"]["max_positions"] != context_tokens
             || props["total_slots"] != parallel
-            || !(1..=2).contains(&parallel)
+            || !(1..=4).contains(&parallel)
             || (service == Service::Strata && parallel != 1)
             || !status["dialects"]
                 .as_array()
@@ -262,12 +277,6 @@ pub struct ModelLock {
 impl ModelLock {
     pub fn validate(&self) -> Result<()> {
         self.settings.validate()?;
-        let responses_source = |expected: &str| {
-            self.host
-                .responses_source_sha256
-                .as_ref()
-                .is_some_and(|digest| digest.as_str() == expected)
-        };
         let llama = self.identity.service == Service::LlamaServer;
         let reviewed_runtime = match self.identity.service {
             Service::Strata => {
@@ -288,15 +297,20 @@ impl ModelLock {
             }
             Service::Basalt => {
                 self.schema_version == 2
-                    && self.identity.engine == "0.4.1"
-                    && (1..=2).contains(&self.identity.parallel)
+                    && (1..=4).contains(&self.identity.parallel)
                     && self.identity.shared_settings.is_null()
                     && self.host.backend == "cuda"
-                    && self.host.engine_sha256.as_str()
-                        == "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8"
-                    && responses_source(
-                        "c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23",
-                    )
+                    && self
+                        .host
+                        .responses_source_sha256
+                        .as_ref()
+                        .is_some_and(|responses| {
+                            BASALT_RELEASES.contains(&(
+                                self.identity.engine.as_str(),
+                                self.host.engine_sha256.as_str(),
+                                responses.as_str(),
+                            ))
+                        })
                     // Basalt's serving code is already in its artifact manifest.
                     && self.host.server_release_manifest_sha256.is_none()
             }

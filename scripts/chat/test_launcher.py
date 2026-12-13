@@ -1102,6 +1102,13 @@ print(json.dumps({'host': host, 'verification': {'reused_files': 1, 'hashed_file
         for changed in ({'parallel': 1}, {'drafting': 'dflash2'}, {'model': 'other'}):
             with self.assertRaises(RuntimeError):
                 launcher.check_ready(dict(ready, **changed), lock)
+        # Basalt 0.7.3 may expose more engine slots than max_clients (`parallel`).
+        lock = {'identity': {'model': 'fixture', 'context_tokens': 163840, 'service': 'basalt', 'parallel': 3}}
+        ready = {'model': 'fixture', 'context': 163840, 'drafting': 'mtp8', 'parallel': 2, 'engine_slots': 3}
+        launcher.check_ready(ready, lock)
+        for changed in ({'engine_slots': 2}, {'parallel': 4}, {'parallel': 0}, {'parallel': True}):
+            with self.assertRaises(RuntimeError):
+                launcher.check_ready(dict(ready, **changed), lock)
         # A llama-server lock omits its one slot, and the server reports no drafting.
         lock = {'identity': {'model': 'fixture', 'context_tokens': 40960, 'service': 'llama_server'}}
         ready = {'model': 'fixture', 'context': 40960, 'parallel': 1}

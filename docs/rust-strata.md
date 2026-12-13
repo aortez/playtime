@@ -72,17 +72,22 @@ binding (`ModelLock::earlier_fingerprint`); new conversations take the v2
 fingerprint. The drafting-off `framework-strata-gyro-m-v1.lock.json` stays as the
 record of the 2026-11-13 result and has no successor.
 
-Basalt schema-2 locks additionally bind `service: basalt` and slot count. The
-reviewed runtime is CUDA Basalt 0.4.1, engine SHA-256
-`5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8`,
-Responses source SHA-256
-`c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23`.
+Basalt schema-2 locks additionally bind `service: basalt` and slot count (1–4).
+The reviewed CUDA Basalt runtimes are:
+
+| Engine | `bin/basalt` SHA-256 | `serve/api/responses.py` SHA-256 |
+| --- | --- | --- |
+| 0.4.1 | `5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8` | `c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23` |
+| 0.7.3 | `f68650d11dade472a1214d088317205b3f1526a61160388fab43bdf06055e5ce` | `869bb3b514a2a61d8acc3555f3a6fb9d9ef3db5a41be0af4bdd6d94fbfad3a7d` |
+
 The host verifier checks the API process, its CUDA child, selected GPU, complete
 model pack, serving Python/templates and launch configuration before lending it.
 `bird-basalt-iq4-v1.lock.json` and `bird-basalt-nvfp4-v1.lock.json` freeze the
-PRO 5000 profiles with two 163,840-token slots and MTP8. Both passed the owned
-live Docker tool/follow-up and local cancellation smoke. Basalt requests explicitly
-disable relaxed drafting. Existing schema-1 Strata fingerprints remain unchanged.
+Basalt 0.4.1 PRO 5000 profiles; `bird-basalt-iq4-v2.lock.json` (two slots) and
+`bird-basalt-nvfp4-v2.lock.json` (three engine slots, up to two clients) freeze
+the Basalt 0.7.3 profiles with 163,840-token context and MTP8. Basalt requests
+explicitly disable relaxed drafting. Existing schema-1 Strata fingerprints
+remain unchanged.
 
 Sampler settings are explicit on every request: temperature, top-p/top-k/min-p,
 repetition/presence/frequency penalties, penalty window and the controller's seed.

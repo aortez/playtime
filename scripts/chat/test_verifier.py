@@ -509,6 +509,21 @@ class LlamaVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, message):
                 verifier.gguf_quantization(self.model)
 
+    def test_basalt_release_must_be_versioned_under_local_share_basalt(self):
+        base = self.root / '.local/share/basalt'
+        for version in ('0.4.1', '0.7.3'):
+            release = base / version / f'basalt-v{version}-linux-x64'
+            release.mkdir(parents=True)
+            self.assertEqual(verifier.basalt_release(release, home=self.root), release.resolve())
+        bad_dir = base / '0.7.3' / 'basalt-v0.4.1-linux-x64'
+        bad_dir.mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, 'unexpected release directory'):
+            verifier.basalt_release(bad_dir, home=self.root)
+        outside = self.root / 'other/0.7.3/basalt-v0.7.3-linux-x64'
+        outside.mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, 'outside ~/.local/share/basalt'):
+            verifier.basalt_release(outside, home=self.root)
+
 
 if __name__ == '__main__':
     unittest.main()

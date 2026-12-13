@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "identity": {
+    "service": "basalt",
+    "parallel": 2,
+    "model": "bird-qwen38-flashnext-iq4-basalt",
+    "engine": "0.7.3",
+    "context_tokens": 163840,
+    "model_path": "/home/oldman/Basalt-data/models/Qwen3.8-FN-UD-IQ4_XS.basalt",
+    "template_sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce",
+    "defaults": {
+      "n_predict": -1,
+      "temperature": 1.0,
+      "top_k": 20,
+      "top_p": 0.95
+    },
+    "template_capabilities": {
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true,
+      "supports_reasoning_effort": true,
+      "supports_system_role": true,
+      "supports_tool_calls": true
+    },
+    "shared_settings": null
+  },
+  "host": {
+    "backend": "cuda",
+    "quantization": "UD-IQ4_XS",
+    "engine_sha256": "f68650d11dade472a1214d088317205b3f1526a61160388fab43bdf06055e5ce",
+    "artifacts_manifest_sha256": "807405b3cb5c69e78382145f5bef7f93df3ce534f9dd56d1900e9f4b1fccfad1",
+    "launch_configuration_sha256": "5093aa782fb9ae6fad07d5c8c266169b5466469c5b2d2216a440a9b0eddbe564",
+    "responses_source_sha256": "869bb3b514a2a61d8acc3555f3a6fb9d9ef3db5a41be0af4bdd6d94fbfad3a7d"
+  },
+  "settings": {
+    "thinking": "medium",
+    "summary_thinking": "none",
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "penalty_last_n": 64
+  }
+}
