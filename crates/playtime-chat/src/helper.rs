@@ -183,7 +183,16 @@ pub fn validate_report(
     for claim in model.claims {
         let mut resolved = Vec::with_capacity(claim.evidence_refs.len());
         for ev_ref in &claim.evidence_refs {
-            match worker::resolve_any(ev_ref, artifacts_dir, evidence) {
+            let resolved_ref =
+                worker::resolve_any(ev_ref, artifacts_dir, evidence).or_else(|err| {
+                    if !ev_ref.ends_with(".json") {
+                        let with_ext = format!("{ev_ref}.json");
+                        worker::resolve_any(&with_ext, artifacts_dir, evidence).map_err(|_| err)
+                    } else {
+                        Err(err)
+                    }
+                });
+            match resolved_ref {
                 Ok(entry) => resolved.push(entry),
                 Err(err) => errors.push(format!("claim {:?}: {err}", claim.id)),
             }
@@ -278,9 +287,10 @@ pub fn save_report(
 pub fn repair_request(rejection: &Rejection) -> String {
     format!(
         "Your helper report was rejected by plain-code verification ({}): {}. \
-Fix every listed issue (use exact evidence_log_path references captured in this invocation, \
-supply units/denominators where required, include all expected_claim_ids, and verify on-disk artifact SHA-256 digests) \
-and reply with exactly one valid claim-first JSON object without Markdown fences.",
+Fix every listed issue and reply with ONE valid JSON object (no Markdown fences or surrounding prose) containing all required keys: \
+status (\"done\"|\"blocked\"|\"needs_input\"), claims, summary, artifacts, not_checked, questions, blockers. \
+Copy exact evidence_log_path strings captured in this invocation including the .json suffix (e.g. \"tool-<id>-5.json\"), \
+supply units/denominators for scalar numeric/ratio claims, include all expected_claim_ids, and verify on-disk artifact SHA-256 digests.",
         rejection.reason, rejection.detail
     )
 }
@@ -518,6 +528,37 @@ mod tests {
         )
         .expect("scratch-prefixed artifact path should normalize");
         assert_eq!(abs_verified.artifacts[0].path, "canonical.json");
+
+        // Omitting `.json` on a committed evidence_ref still resolves that exact
+        // committed artifact, and structured object claims with mixed units
+        // (containing `/`) do not falsely trigger scalar ratio denominator errors.
+        let stem_ref = exec_ref.strip_suffix(".json").unwrap_or(&exec_ref);
+        let object_claim_json = json!({
+            "status": "done",
+            "claims": [{
+                "id": "cols",
+                "statement": "Structured census across lines and bytes",
+                "status": "verified",
+                "value": {"lines": 58, "bytes": 1024},
+                "unit": "mixed: lines / bytes",
+                "evidence_refs": [stem_ref]
+            }],
+            "summary": "Verified object claim and .json-stem reference.",
+            "artifacts": [],
+            "not_checked": [],
+            "questions": [],
+            "blockers": []
+        })
+        .to_string();
+        let obj_verified = validate_report(
+            object_claim_json.as_bytes(),
+            &artifacts_dir,
+            effects.evidence(),
+            &scratch,
+            &["cols".into()],
+        )
+        .expect("object claim with mixed unit and .json-stem ref should pass");
+        assert_eq!(obj_verified.claims[0].evidence[0].evidence_ref, exec_ref);
 
         // Absolute path outside scratch must still be rejected.
         let outside_json = abs_artifact_json.replace(

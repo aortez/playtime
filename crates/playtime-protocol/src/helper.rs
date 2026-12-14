@@ -338,7 +338,8 @@ pub fn validate_model_report_structure(
                     "claim {:?} unit must be 1..=128 non-whitespace bytes when present",
                     claim.id
                 ));
-            } else if unit_requires_denominator(unit)
+            } else if (claim.value.is_number() || claim.value.is_string())
+                && unit_requires_denominator(unit)
                 && claim
                     .denominator
                     .as_deref()
