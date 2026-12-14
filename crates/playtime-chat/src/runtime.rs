@@ -202,6 +202,10 @@ fn write_live_progress(
         })
     });
     let usage = turn.usage();
+    let stop_reason = turn.result().map(|r| r.reason);
+    let cleanup_complete = turn
+        .result()
+        .map(|r| r.cleanup == playtime_protocol::events::CleanupOutcome::Complete);
     let payload = json!({
         "schema_version": 1,
         "turn_id": turn.id().to_string(),
@@ -214,6 +218,8 @@ fn write_live_progress(
         "active_effect": metrics.active_effect,
         "context_input_bound": metrics.context_input_bound,
         "compactions": turn.compaction_count(),
+        "stop_reason": stop_reason,
+        "cleanup_complete": cleanup_complete,
         "usage": {
             "known_generated_tokens": usage.known_generated_tokens(),
             "unknown_reserved_tokens": usage.unknown_reserved_tokens(),

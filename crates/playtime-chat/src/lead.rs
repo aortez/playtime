@@ -421,6 +421,44 @@ impl<E> LeadEffects<E> {
         })
     }
 
+    /// Reserve a graceful wind-down buffer at the end of long Lead turns (>= 120 s)
+    /// so helpers complete early and the Lead can update the ledger and emit a
+    /// clean `checkpoint` JSON report instead of hitting a hard `wall_limit`.
+    fn wind_down_seconds(&self) -> u64 {
+        if self.turn_wall_seconds >= 120 {
+            (self.turn_wall_seconds / 12).clamp(60, 120)
+        } else {
+            15
+        }
+    }
+
+    fn remaining_turn_seconds(&self) -> u64 {
+        let turn_deadline = self.turn_start + Duration::from_secs(self.turn_wall_seconds);
+        turn_deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+    }
+
+    fn maybe_attach_wind_down(&self, mut value: Value) -> Value {
+        if self.turn_wall_seconds >= 120 {
+            let rem = self.remaining_turn_seconds();
+            let wind_down = self.wind_down_seconds();
+            if rem <= wind_down
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.insert("wind_down_active".into(), true.into());
+                obj.insert("remaining_turn_seconds".into(), rem.into());
+                obj.entry("wind_down_notice".to_owned()).or_insert_with(|| {
+                    format!(
+                        "Wall budget wind-down (~{rem}s remaining in this turn): stop dispatching new helpers or long commands. Call update_ledger to save progress and immediately emit your final checkpoint JSON report now."
+                    )
+                    .into()
+                });
+            }
+        }
+        value
+    }
+
     fn drain_ready_completions(&mut self) {
         while let Ok(msg) = self.completion_rx.try_recv() {
             let id = msg.finished.outcome.helper_id.clone();
@@ -496,13 +534,22 @@ impl<E> LeadEffects<E> {
             return json!({"error": format!("seat {seat_name:?} is busy ({:?}); call wait_events first or assign an idle seat", seat_busy)});
         }
 
-        let turn_deadline = self.turn_start + Duration::from_secs(self.turn_wall_seconds);
-        let remaining_turn_secs = turn_deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .saturating_sub(15);
-        if remaining_turn_secs < 10 {
-            return json!({"error": "insufficient wall time remaining in this turn to start a helper"});
+        let rem_total = self.remaining_turn_seconds();
+        let wind_down = self.wind_down_seconds();
+        let remaining_turn_secs = rem_total.saturating_sub(wind_down);
+        let min_helper_secs = if self.turn_wall_seconds >= 120 {
+            30
+        } else {
+            10
+        };
+        if remaining_turn_secs < min_helper_secs {
+            return json!({
+                "error": format!(
+                    "wall_budget_wind_down: only ~{rem_total}s remaining in this turn (wind-down reserves {wind_down}s); do not dispatch new helpers. Call update_ledger to save your progress and immediately emit your final checkpoint JSON report now."
+                ),
+                "wind_down_active": true,
+                "remaining_turn_seconds": rem_total,
+            });
         }
         let requested_wall = arguments
             .get("wall_seconds")
@@ -721,9 +768,17 @@ impl<E> LeadEffects<E> {
         let mut timed_out = false;
         let mut cancelled = false;
         if should_wait {
-            let max_stop = deadline
+            let mut max_stop = deadline
                 .checked_sub(Duration::from_secs(2))
                 .unwrap_or(deadline);
+            if self.turn_wall_seconds >= 120 {
+                let wind_down_stop = self.turn_start
+                    + Duration::from_secs(
+                        self.turn_wall_seconds
+                            .saturating_sub(self.wind_down_seconds()),
+                    );
+                max_stop = max_stop.min(wind_down_stop);
+            }
             let wait_stop =
                 if let Some(secs) = arguments.get("timeout_seconds").and_then(Value::as_u64) {
                     (Instant::now() + Duration::from_secs(secs)).min(max_stop)
@@ -1333,21 +1388,24 @@ impl<E: Effects> Effects for LeadEffects<E> {
         if let EffectKind::Tool(ToolRequest { name, arguments }) = &effect.kind {
             match name.as_str() {
                 "assign_helper" => {
-                    return Outcome::Tool(self.handle_assign_helper(arguments).await);
+                    let out = self.handle_assign_helper(arguments).await;
+                    return Outcome::Tool(self.maybe_attach_wind_down(out));
                 }
                 "wait_events" => {
-                    return Outcome::Tool(
-                        self.handle_wait_events(arguments, deadline, cancel).await,
-                    );
+                    let out = self.handle_wait_events(arguments, deadline, cancel).await;
+                    return Outcome::Tool(self.maybe_attach_wind_down(out));
                 }
                 "read_helper_report" => {
-                    return Outcome::Tool(self.handle_read_helper_report(arguments));
+                    let out = self.handle_read_helper_report(arguments);
+                    return Outcome::Tool(self.maybe_attach_wind_down(out));
                 }
                 "diff_helper_claims" => {
-                    return Outcome::Tool(self.handle_diff_helper_claims(arguments));
+                    let out = self.handle_diff_helper_claims(arguments);
+                    return Outcome::Tool(self.maybe_attach_wind_down(out));
                 }
                 "cancel_helper" => {
-                    return Outcome::Tool(self.handle_cancel_helper(arguments, deadline).await);
+                    let out = self.handle_cancel_helper(arguments, deadline).await;
+                    return Outcome::Tool(self.maybe_attach_wind_down(out));
                 }
                 _ => {}
             }
@@ -1355,7 +1413,10 @@ impl<E: Effects> Effects for LeadEffects<E> {
         if matches!(effect.kind, EffectKind::Cleanup) {
             return Outcome::Cleaned(self.cleanup(deadline).await);
         }
-        self.inner.execute(effect, deadline, cancel, chunks).await
+        match self.inner.execute(effect, deadline, cancel, chunks).await {
+            Outcome::Tool(value) => Outcome::Tool(self.maybe_attach_wind_down(value)),
+            other => other,
+        }
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
@@ -1399,4 +1460,89 @@ pub fn capability() -> Value {
         ],
         "tool_backends": {"in-place": inplace::CAPABILITY}
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_effects(turn_wall_seconds: u64, elapsed_seconds: u64) -> LeadEffects<()> {
+        let dir =
+            std::env::temp_dir().join(format!("playtime-lead-wind-down-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (completion_tx, completion_rx) = mpsc::unbounded_channel();
+        let mut seats = BTreeMap::new();
+        seats.insert(
+            "nash".to_owned(),
+            HelperSeatConfig {
+                endpoint: "http://127.0.0.1:9".to_owned(),
+                allow_private_endpoint: None,
+                model_lock: dir.join("lock.json"),
+                executable: None,
+                wall_seconds: 600,
+                generated_tokens: 4096,
+                tokens_per_call: 1024,
+                model_seconds: 60,
+                repair_turns: 1,
+                max_concurrent: 1,
+                description: None,
+            },
+        );
+        LeadEffects {
+            inner: (),
+            checkout: dir.clone(),
+            run_dir: dir.clone(),
+            helpers_root: dir.join("helpers"),
+            environment_identity: "test".to_owned(),
+            seats: HelperSeatsFile {
+                schema_version: SEATS_SCHEMA_VERSION,
+                max_helpers: 4,
+                max_concurrent: 2,
+                seats,
+            },
+            external_pids: Arc::new(Mutex::new(BTreeSet::new())),
+            turn_start: Instant::now()
+                .checked_sub(Duration::from_secs(elapsed_seconds))
+                .unwrap_or_else(Instant::now),
+            turn_wall_seconds,
+            next_ordinal: 1,
+            running: BTreeMap::new(),
+            finished: BTreeMap::new(),
+            undelivered: VecDeque::new(),
+            completion_tx,
+            completion_rx,
+            cleaned: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn wind_down_refuses_late_helpers_and_annotates_tool_outputs() {
+        let mut effects = dummy_effects(1800, 1700);
+        assert_eq!(effects.wind_down_seconds(), 120);
+        let err = effects
+            .handle_assign_helper(&json!({
+                "seat": "nash",
+                "brief": "Run a late probe",
+            }))
+            .await;
+        assert_eq!(err["wind_down_active"], true);
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("wall_budget_wind_down")
+        );
+        let annotated = effects.maybe_attach_wind_down(json!({"exit_code": 0}));
+        assert_eq!(annotated["wind_down_active"], true);
+        assert!(
+            annotated["wind_down_notice"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("update_ledger")
+        );
+
+        let early = dummy_effects(1800, 60);
+        let clean = early.maybe_attach_wind_down(json!({"exit_code": 0}));
+        assert!(clean.get("wind_down_active").is_none());
+    }
 }
