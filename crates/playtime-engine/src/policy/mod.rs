@@ -435,6 +435,11 @@ impl Policy {
             _ => 0,
         }
     }
+    pub fn push_user_notice(&mut self, text: impl Into<String>) {
+        if let Self::Compaction(policy) = self {
+            policy.push_user_notice(text);
+        }
+    }
     pub fn stopped(&mut self) {
         match self {
             Self::Memento(policy) => policy.stopped(),

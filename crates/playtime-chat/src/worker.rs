@@ -483,9 +483,16 @@ pub fn repair_request(rejection: &crate::contract::Rejection) -> String {
     format!(
         "Your final worker JSON report was rejected ({}): {}. \
 Fix the report without redoing already-completed work: return ONLY one raw JSON object \
-(no prose before or after, no Markdown code fences). When reporting \"status\": \"completed\", \
-include ONLY passing (exit_code 0) exec evidence_log_path references in verification and leave \
-remaining_work, questions, and blockers empty.",
+(no prose before or after, no Markdown code fences) with ALL 7 required top-level fields and no extra keys: \
+{{\"status\": \"completed\"|\"checkpoint\"|\"needs_input\"|\"blocked\", \
+\"summary\": \"non-empty string\", \
+\"changes\": [\"string describing each file changed\"], \
+\"verification\": [{{\"evidence_ref\": \"tool-...json\"}}], \
+\"remaining_work\": [], \"questions\": [], \"blockers\": []}}. \
+Every array entry must be a non-empty string (except verification items, which must be {{\"evidence_ref\": \"...\"}}). \
+When reporting \"status\": \"completed\", include ONLY passing (exit_code 0) exec \
+evidence_log_path references in \"verification\" and leave \"remaining_work\", \"questions\", \
+and \"blockers\" empty.",
         rejection.reason, rejection.detail
     )
 }

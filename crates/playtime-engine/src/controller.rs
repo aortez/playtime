@@ -113,6 +113,8 @@ pub struct Controller<I: IdSource> {
     commands: Vec<CommandObservation>,
     ended: bool,
     finished: bool,
+    active_helpers: BTreeSet<String>,
+    active_helper_nudges: u8,
     reason: Option<StopReason>,
     diagnostics: Vec<String>,
     result: Option<RunResult>,
@@ -343,6 +345,8 @@ impl<I: IdSource> Controller<I> {
             commands: Vec::new(),
             ended: false,
             finished: false,
+            active_helpers: BTreeSet::new(),
+            active_helper_nudges: 0,
             reason: None,
             diagnostics: Vec::new(),
             result: None,
@@ -1305,14 +1309,38 @@ impl<I: IdSource> Controller<I> {
                 response,
             );
             if chat_final {
-                self.after_response(true);
-                self.finished = true;
-                self.ended = true;
-                self.stop(if self.log_exhausted {
-                    StopReason::LogLimit
+                if self.is_lead_profile()
+                    && !self.active_helpers.is_empty()
+                    && !self.log_exhausted
+                    && self.active_helper_nudges < 3
+                {
+                    self.active_helper_nudges += 1;
+                    let running: Vec<String> = self.active_helpers.iter().cloned().collect();
+                    self.emit(
+                        "lead_active_helpers_nudge",
+                        json!({
+                            "active_helpers": running,
+                            "nudge": self.active_helper_nudges,
+                        }),
+                    );
+                    self.after_response(false);
+                    self.policy.push_user_notice(format!(
+                        "Harness notice: {} active helper(s) are still running ({}). \
+Do not reply with plain text to wait — a message without a tool call ends the turn and cancels running helpers. \
+Call wait_events now to sleep at zero inference tokens until your helper(s) finish, or cancel_helper to stop them.",
+                        running.len(),
+                        running.join(", "),
+                    ));
                 } else {
-                    StopReason::AgentFinished
-                });
+                    self.after_response(true);
+                    self.finished = true;
+                    self.ended = true;
+                    self.stop(if self.log_exhausted {
+                        StopReason::LogLimit
+                    } else {
+                        StopReason::AgentFinished
+                    });
+                }
             }
         }
     }
@@ -1588,12 +1616,55 @@ impl<I: IdSource> Controller<I> {
         self.effect(EffectKind::Tool(request), timeout_ms, true);
     }
 
+    fn is_lead_profile(&self) -> bool {
+        self.config
+            .compaction
+            .as_ref()
+            .is_some_and(|c| c.tool_profile == crate::execution::ToolProfile::InPlaceLeadV1)
+    }
+
+    fn track_lead_helpers(&mut self, tool_name: &str, result: &Value) {
+        match tool_name {
+            "assign_helper" => {
+                if result["status"].as_str() == Some("running")
+                    && let Some(id) = result["helper_id"].as_str()
+                {
+                    self.active_helpers.insert(id.to_owned());
+                }
+            }
+            "wait_events" => {
+                if let Some(arr) = result["still_running"].as_array() {
+                    self.active_helpers = arr
+                        .iter()
+                        .filter_map(|item| item["helper_id"].as_str().map(str::to_owned))
+                        .collect();
+                }
+            }
+            "cancel_helper" => {
+                if let Some(id) = result["helper_id"].as_str() {
+                    self.active_helpers.remove(id);
+                }
+            }
+            "read_helper_report" => {
+                if let Some(id) = result["helper_id"].as_str()
+                    && result["state"].as_str().is_some_and(|s| s != "running")
+                {
+                    self.active_helpers.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn tool_result(&mut self, original: Value) {
         let tool = self.tool.take().expect("one active tool");
         if !original.is_object() {
             self.diagnostic("workshop returned a non-object tool result");
             self.stop(StopReason::InfrastructureFailure);
             return;
+        }
+        if self.is_lead_profile() {
+            self.track_lead_helpers(&tool.request.name, &original);
         }
         if tool.request.name == "exec"
             && self.pending_started

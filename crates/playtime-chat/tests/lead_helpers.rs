@@ -694,3 +694,153 @@ fn cancel_helper_stops_running_helper_and_leaves_clean_fences() {
     let worker_result = read_json(&run_dir.join("worker-result.json"));
     assert_eq!(worker_result["cleanup"], json!({"status": "complete"}));
 }
+
+#[test]
+fn lead_plain_text_while_helpers_active_nudges_wait_events_without_cancelling() {
+    let fixture = Fixture::new();
+    let helper_server = scripted_server(|step, body| match step {
+        0 => tool_call_stream(step, "read_file", &json!({"path": "README.md"})),
+        1 => {
+            let ev_ref = references(&body.to_string())
+                .into_iter()
+                .next()
+                .expect("read_file evidence_ref");
+            answer_stream(
+                &json!({
+                    "status": "done",
+                    "summary": "Read README cleanly.",
+                    "claims": [{
+                        "id": "readme_checked",
+                        "statement": "README.md was read cleanly",
+                        "status": "verified",
+                        "value": "ok",
+                        "evidence_refs": [ev_ref]
+                    }],
+                    "artifacts": [],
+                    "not_checked": [],
+                    "questions": [],
+                    "blockers": []
+                })
+                .to_string(),
+            )
+        }
+        other => panic!("unexpected helper step {other}"),
+    });
+
+    // Lead dispatches helper-001, then accidentally emits plain text ("Sleeping at zero tokens...")
+    // instead of calling wait_events. Controller must nudge it to call wait_events without
+    // ending the turn or cancelling helper-001!
+    let lead_server = scripted_server(|step, body| match step {
+        0 => tool_call_stream(
+            step,
+            "assign_helper",
+            &json!({
+                "seat": "worker",
+                "label": "audit-readme",
+                "brief": "Read README.md and confirm.",
+                "expected_claim_ids": ["readme_checked"]
+            }),
+        ),
+        1 => answer_stream("Helper is running. Sleeping at zero tokens until it finishes."),
+        2 => {
+            let text = body.to_string();
+            assert!(
+                text.contains("active helper(s) are still running") && text.contains("helper-001"),
+                "expected active-helper harness nudge in request body: {text}"
+            );
+            tool_call_stream(
+                step,
+                "wait_events",
+                &json!({"wait_all": true, "timeout_seconds": 60}),
+            )
+        }
+        3 => tool_call_stream(step, "exec", &json!({"command": "cat README.md"})),
+        4 => {
+            let lead_ref = references(&body.to_string())
+                .into_iter()
+                .last()
+                .expect("lead exec ref");
+            answer_stream(
+                &json!({
+                    "status": "completed",
+                    "summary": "Recovered from plain-text wait via harness nudge and verified helper-001.",
+                    "changes": [],
+                    "verification": [{"evidence_ref": lead_ref}],
+                    "remaining_work": [],
+                    "questions": [],
+                    "blockers": []
+                })
+                .to_string(),
+            )
+        }
+        other => panic!("unexpected lead step {other}"),
+    });
+
+    let run_dir = fixture.0.join("nudge-run");
+    let records = PrivateDirectory::open(&run_dir, true).unwrap();
+    let lock_bytes = serde_json::to_vec(&strata::lock()).unwrap();
+    records.write_new("model.lock.json", &lock_bytes).unwrap();
+    records
+        .write_new("prompt.txt", b"Assign helper and wait for its result.")
+        .unwrap();
+    let model_lock_abs = run_dir.join("model.lock.json");
+
+    let seats_dir = fixture.0.join("seats-nudge");
+    let seats_priv = PrivateDirectory::open(&seats_dir, true).unwrap();
+    seats_priv
+        .write_new(
+            "helper-seats.json",
+            &serde_json::to_vec_pretty(&json!({
+                "schema_version": 1,
+                "seats": {
+                    "worker": {
+                        "endpoint": helper_server.endpoint,
+                        "model_lock": model_lock_abs,
+                        "wall_seconds": 60,
+                        "repair_turns": 0
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_playtime-task"))
+        .args([
+            "--role",
+            "lead",
+            "--tool-backend",
+            "in-place",
+            "--environment-identity",
+            "lead-nudge-test",
+            "--endpoint",
+            &lead_server.endpoint,
+            "--model-lock",
+            model_lock_abs.to_str().unwrap(),
+            "--workspace",
+            fixture.checkout().to_str().unwrap(),
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--state-dir",
+            fixture.state().to_str().unwrap(),
+            "--request",
+            run_dir.join("prompt.txt").to_str().unwrap(),
+            "--helper-seats",
+            seats_dir.join("helper-seats.json").to_str().unwrap(),
+            "--wall-seconds",
+            "60",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    succeeded(&output);
+
+    let outcome = read_json(&run_dir.join("helpers/helper-001/outcome.json"));
+    assert_eq!(outcome["state"], "completed");
+    assert_eq!(outcome["verified"], true);
+    assert_eq!(outcome["cleanup_complete"], true);
+
+    let summary = read_json(&run_dir.join("helpers-summary.json"));
+    assert_eq!(summary["still_running"], 0);
+    assert_eq!(summary["helpers"][0]["verified"], true);
+}

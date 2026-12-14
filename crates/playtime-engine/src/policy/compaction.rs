@@ -255,6 +255,10 @@ impl Compaction {
         self.ordinal
     }
 
+    pub fn push_user_notice(&mut self, text: impl Into<String>) {
+        self.notices.push(message("user", text));
+    }
+
     pub fn apply_ledger_update(&mut self, arguments: &Value) -> Value {
         let Some(long_work) = self.long_work.as_mut() else {
             return json!({"ok": false, "error": "long-work ledger is not configured for this run"});
