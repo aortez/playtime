@@ -350,7 +350,6 @@ pub struct LeadEffects<E> {
     undelivered: VecDeque<String>,
     completion_tx: mpsc::UnboundedSender<HelperCompletion>,
     completion_rx: mpsc::UnboundedReceiver<HelperCompletion>,
-    cleaned: bool,
 }
 
 impl<E> LeadEffects<E> {
@@ -382,7 +381,6 @@ impl<E> LeadEffects<E> {
             undelivered: VecDeque::new(),
             completion_tx,
             completion_rx,
-            cleaned: false,
         })
     }
 
@@ -1082,10 +1080,8 @@ impl<E> LeadEffects<E> {
     }
 
     async fn cleanup_helpers(&mut self, deadline: Instant) -> Vec<String> {
-        if self.cleaned {
-            return vec![];
-        }
-        self.cleaned = true;
+        // Idempotent across initial + repair turns so any helpers dispatched
+        // during a repair turn are always reaped and written to helpers-summary.json.
         self.drain_ready_completions();
 
         let running: Vec<(String, RunningHelper)> =
@@ -1511,7 +1507,6 @@ mod tests {
             undelivered: VecDeque::new(),
             completion_tx,
             completion_rx,
-            cleaned: false,
         }
     }
 
