@@ -1006,6 +1006,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             args.environment_identity
                 .clone()
                 .ok_or("missing environment identity")?,
+            args.endpoint.clone().ok_or("missing endpoint")?,
             run_dir.clone(),
             seats,
             external_pids,

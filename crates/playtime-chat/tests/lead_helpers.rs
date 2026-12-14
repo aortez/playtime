@@ -844,3 +844,227 @@ fn lead_plain_text_while_helpers_active_nudges_wait_events_without_cancelling() 
     assert_eq!(summary["still_running"], 0);
     assert_eq!(summary["helpers"][0]["verified"], true);
 }
+
+#[test]
+fn shared_endpoint_helpers_defer_until_wait_events_and_run_strictly_serially() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let fixture = Fixture::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let in_flight_ref = Arc::clone(&in_flight);
+    let max_conc_ref = Arc::clone(&max_concurrent);
+
+    // One shared server simulating Mario's --parallel 1 Strata endpoint:
+    // asserts zero overlapping requests across Lead + helper-001 + helper-002.
+    let lead_step = Arc::new(AtomicUsize::new(0));
+    let helper1_step = Arc::new(AtomicUsize::new(0));
+    let helper2_step = Arc::new(AtomicUsize::new(0));
+    let shared_server = scripted_server(move |_global_step, body| {
+        let active = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        max_conc_ref.fetch_max(active, Ordering::SeqCst);
+        assert_eq!(
+            active, 1,
+            "overlapping request detected on shared single-slot endpoint!"
+        );
+        // Hold briefly to catch any concurrent caller racing the server.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let text = body.to_string();
+        let reply = if text.contains("brief-seat-a") && !text.contains("assign_helper") {
+            let s = helper1_step.fetch_add(1, Ordering::SeqCst);
+            match s {
+                0 => tool_call_stream(s, "read_file", &json!({"path": "README.md"})),
+                1 => {
+                    let ev_ref = references(&text).into_iter().next().expect("h1 ref");
+                    answer_stream(
+                        &json!({
+                            "status": "done",
+                            "summary": "Seat A checked columns.",
+                            "claims": [{
+                                "id": "columns_count",
+                                "statement": "README records 58 columns",
+                                "status": "verified",
+                                "value": 58,
+                                "unit": "columns",
+                                "evidence_refs": [ev_ref]
+                            }],
+                            "artifacts": [],
+                            "not_checked": [],
+                            "questions": [],
+                            "blockers": []
+                        })
+                        .to_string(),
+                    )
+                }
+                other => panic!("unexpected helper-001 step {other}"),
+            }
+        } else if text.contains("brief-seat-b") && !text.contains("assign_helper") {
+            let s = helper2_step.fetch_add(1, Ordering::SeqCst);
+            match s {
+                0 => tool_call_stream(s, "read_file", &json!({"path": "README.md"})),
+                1 => {
+                    let ev_ref = references(&text).into_iter().next().expect("h2 ref");
+                    answer_stream(
+                        &json!({
+                            "status": "done",
+                            "summary": "Seat B checked columns independently.",
+                            "claims": [{
+                                "id": "columns_count",
+                                "statement": "README records 58 columns",
+                                "status": "verified",
+                                "value": 58,
+                                "unit": "columns",
+                                "evidence_refs": [ev_ref]
+                            }],
+                            "artifacts": [],
+                            "not_checked": [],
+                            "questions": [],
+                            "blockers": []
+                        })
+                        .to_string(),
+                    )
+                }
+                other => panic!("unexpected helper-002 step {other}"),
+            }
+        } else {
+            let s = lead_step.fetch_add(1, Ordering::SeqCst);
+            match s {
+                0 => tool_call_stream(
+                    s,
+                    "assign_helper",
+                    &json!({
+                        "seat": "nash",
+                        "label": "seat-a",
+                        "brief": "brief-seat-a: read README.md and report columns_count.",
+                        "expected_claim_ids": ["columns_count"]
+                    }),
+                ),
+                1 => {
+                    assert!(
+                        text.contains("queued") && text.contains("shared_endpoint"),
+                        "expected shared-endpoint helper to queue until wait_events: {text}"
+                    );
+                    tool_call_stream(
+                        s,
+                        "assign_helper",
+                        &json!({
+                            "seat": "carson",
+                            "label": "seat-b",
+                            "brief": "brief-seat-b: read README.md and report columns_count.",
+                            "expected_claim_ids": ["columns_count"]
+                        }),
+                    )
+                }
+                2 => tool_call_stream(
+                    s,
+                    "wait_events",
+                    &json!({"wait_all": true, "timeout_seconds": 60}),
+                ),
+                3 => tool_call_stream(
+                    s,
+                    "diff_helper_claims",
+                    &json!({"left_helper_id": "helper-001", "right_helper_id": "helper-002"}),
+                ),
+                4 => tool_call_stream(s, "exec", &json!({"command": "cat README.md"})),
+                5 => {
+                    let lead_ref = references(&text).into_iter().last().expect("lead ref");
+                    answer_stream(
+                        &json!({
+                            "status": "completed",
+                            "summary": "Both shared-endpoint helpers ran serially inside wait_events and agreed on columns=58.",
+                            "changes": [],
+                            "verification": [{"evidence_ref": lead_ref}],
+                            "remaining_work": [],
+                            "questions": [],
+                            "blockers": []
+                        })
+                        .to_string(),
+                    )
+                }
+                other => panic!("unexpected lead step {other}"),
+            }
+        };
+        in_flight_ref.fetch_sub(1, Ordering::SeqCst);
+        reply
+    });
+
+    let run_dir = fixture.0.join("shared-ep-run");
+    let records = PrivateDirectory::open(&run_dir, true).unwrap();
+    let lock_bytes = serde_json::to_vec(&strata::lock()).unwrap();
+    records.write_new("model.lock.json", &lock_bytes).unwrap();
+    records
+        .write_new("prompt.txt", b"Run both shared-endpoint seats cleanly.")
+        .unwrap();
+    let model_lock_abs = run_dir.join("model.lock.json");
+
+    let seats_dir = fixture.0.join("seats-shared");
+    let seats_priv = PrivateDirectory::open(&seats_dir, true).unwrap();
+    seats_priv
+        .write_new(
+            "helper-seats.json",
+            &serde_json::to_vec_pretty(&json!({
+                "schema_version": 1,
+                "max_concurrent": 2,
+                "seats": {
+                    "nash": {
+                        "endpoint": shared_server.endpoint,
+                        "model_lock": model_lock_abs,
+                        "wall_seconds": 60,
+                        "repair_turns": 0
+                    },
+                    "carson": {
+                        "endpoint": shared_server.endpoint,
+                        "model_lock": model_lock_abs,
+                        "wall_seconds": 60,
+                        "repair_turns": 0
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_playtime-task"))
+        .args([
+            "--role",
+            "lead",
+            "--tool-backend",
+            "in-place",
+            "--environment-identity",
+            "lead-shared-ep-test",
+            "--endpoint",
+            &shared_server.endpoint,
+            "--model-lock",
+            model_lock_abs.to_str().unwrap(),
+            "--workspace",
+            fixture.checkout().to_str().unwrap(),
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--state-dir",
+            fixture.state().to_str().unwrap(),
+            "--request",
+            run_dir.join("prompt.txt").to_str().unwrap(),
+            "--helper-seats",
+            seats_dir.join("helper-seats.json").to_str().unwrap(),
+            "--wall-seconds",
+            "60",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    succeeded(&output);
+
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    for hid in ["helper-001", "helper-002"] {
+        let outcome = read_json(&run_dir.join(format!("helpers/{hid}/outcome.json")));
+        assert_eq!(outcome["state"], "completed");
+        assert_eq!(outcome["verified"], true);
+        assert_eq!(outcome["cleanup_complete"], true);
+    }
+    let summary = read_json(&run_dir.join("helpers-summary.json"));
+    assert_eq!(summary["still_running"], 0);
+    assert_eq!(summary["dispatched"], 2);
+}

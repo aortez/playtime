@@ -325,8 +325,26 @@ struct FinishedHelper {
 struct RunningHelper {
     seat: String,
     label: Option<String>,
+    shared_endpoint: bool,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+}
+
+struct QueuedHelper {
+    helper_id: String,
+    seat_name: String,
+    seat: HelperSeatConfig,
+    label: Option<String>,
+    expected_claim_ids: Vec<String>,
+    wall_seconds: u64,
+    helper_dir: PathBuf,
+    run_dir: PathBuf,
+    state_dir: PathBuf,
+    scratch_dir: PathBuf,
+}
+
+fn endpoints_match(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
 }
 
 struct HelperCompletion {
@@ -338,6 +356,7 @@ pub struct LeadEffects<E> {
     pub inner: E,
     checkout: PathBuf,
     environment_identity: String,
+    lead_endpoint: String,
     helpers_root: PathBuf,
     run_dir: PathBuf,
     seats: HelperSeatsFile,
@@ -346,6 +365,7 @@ pub struct LeadEffects<E> {
     turn_wall_seconds: u64,
     next_ordinal: u32,
     running: BTreeMap<String, RunningHelper>,
+    queued: VecDeque<QueuedHelper>,
     finished: BTreeMap<String, FinishedHelper>,
     undelivered: VecDeque<String>,
     completion_tx: mpsc::UnboundedSender<HelperCompletion>,
@@ -353,10 +373,12 @@ pub struct LeadEffects<E> {
 }
 
 impl<E> LeadEffects<E> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: E,
         checkout: PathBuf,
         environment_identity: String,
+        lead_endpoint: String,
         run_dir: PathBuf,
         seats: HelperSeatsFile,
         external_pids: Arc<Mutex<BTreeSet<i32>>>,
@@ -369,6 +391,7 @@ impl<E> LeadEffects<E> {
             inner,
             checkout,
             environment_identity,
+            lead_endpoint,
             helpers_root,
             run_dir,
             seats,
@@ -377,6 +400,7 @@ impl<E> LeadEffects<E> {
             turn_wall_seconds,
             next_ordinal: 1,
             running: BTreeMap::new(),
+            queued: VecDeque::new(),
             finished: BTreeMap::new(),
             undelivered: VecDeque::new(),
             completion_tx,
@@ -414,7 +438,7 @@ impl<E> LeadEffects<E> {
         json!({
             "schema_version": 1,
             "dispatched": self.next_ordinal.saturating_sub(1),
-            "still_running": self.running.len(),
+            "still_running": self.running.len() + self.queued.len(),
             "helpers": entries,
         })
     }
@@ -519,14 +543,20 @@ impl<E> LeadEffects<E> {
         if dispatched_so_far >= self.seats.max_helpers {
             return json!({"error": format!("helper dispatch limit ({}) reached for this turn", self.seats.max_helpers)});
         }
-        if self.running.len() as u32 >= self.seats.max_concurrent {
-            return json!({"error": format!("maximum concurrent helpers ({}) already running; call wait_events first", self.seats.max_concurrent)});
+        if (self.running.len() + self.queued.len()) as u32 >= self.seats.max_concurrent {
+            return json!({"error": format!("maximum concurrent helpers ({}) already active; call wait_events first", self.seats.max_concurrent)});
         }
-        let seat_busy: Vec<&String> = self
+        let seat_busy: Vec<String> = self
             .running
             .iter()
             .filter(|(_, h)| h.seat == seat_name)
-            .map(|(id, _)| id)
+            .map(|(id, _)| id.clone())
+            .chain(
+                self.queued
+                    .iter()
+                    .filter(|h| h.seat_name == seat_name)
+                    .map(|h| h.helper_id.clone()),
+            )
             .collect();
         if seat_busy.len() as u32 >= seat.max_concurrent {
             return json!({"error": format!("seat {seat_name:?} is busy ({:?}); call wait_events first or assign an idle seat", seat_busy)});
@@ -588,17 +618,68 @@ impl<E> LeadEffects<E> {
             return json!({"error": format!("failed to prepare helper directory: {err}")});
         }
 
-        let executable = match seat.executable.clone() {
-            Some(path) => path,
-            None => match std::env::current_exe() {
-                Ok(path) => path,
-                Err(err) => {
-                    return json!({"error": format!("cannot resolve playtime-task binary: {err}")});
-                }
-            },
+        let shared_endpoint = endpoints_match(&seat.endpoint, &self.lead_endpoint);
+        let spec = QueuedHelper {
+            helper_id: helper_id.clone(),
+            seat_name: seat_name.to_owned(),
+            seat,
+            label: label.clone(),
+            expected_claim_ids: expected_claim_ids.clone(),
+            wall_seconds,
+            helper_dir,
+            run_dir,
+            state_dir,
+            scratch_dir: scratch_dir.clone(),
         };
 
-        let brief_path = helper_dir.join("brief.txt");
+        if shared_endpoint {
+            // Defer spawning until wait_events so the Lead is idle on the shared
+            // single-slot inference endpoint and never trips Busy checks.
+            self.queued.push_back(spec);
+            return json!({
+                "helper_id": helper_id,
+                "seat": seat_name,
+                "label": label,
+                "status": "queued",
+                "shared_endpoint": true,
+                "wall_seconds": wall_seconds,
+                "scratch_dir": scratch_dir,
+                "expected_claim_ids": expected_claim_ids,
+                "note": "helper shares the lead inference endpoint and will start as soon as you call wait_events",
+            });
+        }
+
+        if let Err(err) = self.spawn_helper_process(spec, false) {
+            return json!({"error": err});
+        }
+
+        json!({
+            "helper_id": helper_id,
+            "seat": seat_name,
+            "label": label,
+            "status": "running",
+            "wall_seconds": wall_seconds,
+            "scratch_dir": scratch_dir,
+            "expected_claim_ids": expected_claim_ids,
+        })
+    }
+
+    fn spawn_helper_process(
+        &mut self,
+        spec: QueuedHelper,
+        shared_endpoint: bool,
+    ) -> std::result::Result<(), String> {
+        let executable = match spec.seat.executable.clone() {
+            Some(path) => path,
+            None => std::env::current_exe()
+                .map_err(|err| format!("cannot resolve playtime-task binary: {err}"))?,
+        };
+        let remaining_available = self
+            .remaining_turn_seconds()
+            .saturating_sub(self.wind_down_seconds());
+        let wall_seconds = spec.wall_seconds.min(remaining_available).max(10);
+
+        let brief_path = spec.helper_dir.join("brief.txt");
         let mut cmd = Command::new(&executable);
         cmd.arg("--role")
             .arg("helper")
@@ -607,33 +688,33 @@ impl<E> LeadEffects<E> {
             .arg("--environment-identity")
             .arg(&self.environment_identity)
             .arg("--endpoint")
-            .arg(&seat.endpoint)
+            .arg(&spec.seat.endpoint)
             .arg("--model-lock")
-            .arg(&seat.model_lock)
+            .arg(&spec.seat.model_lock)
             .arg("--workspace")
             .arg(&self.checkout)
             .arg("--scratch-dir")
-            .arg(&scratch_dir)
+            .arg(&spec.scratch_dir)
             .arg("--run-dir")
-            .arg(&run_dir)
+            .arg(&spec.run_dir)
             .arg("--state-dir")
-            .arg(&state_dir)
+            .arg(&spec.state_dir)
             .arg("--request")
             .arg(&brief_path)
             .arg("--wall-seconds")
             .arg(wall_seconds.to_string())
             .arg("--generated-tokens")
-            .arg(seat.generated_tokens.to_string())
+            .arg(spec.seat.generated_tokens.to_string())
             .arg("--tokens-per-call")
-            .arg(seat.tokens_per_call.to_string())
+            .arg(spec.seat.tokens_per_call.to_string())
             .arg("--model-seconds")
-            .arg(seat.model_seconds.to_string())
+            .arg(spec.seat.model_seconds.to_string())
             .arg("--repair-turns")
-            .arg(seat.repair_turns.to_string());
-        if let Some(addr) = seat.allow_private_endpoint {
+            .arg(spec.seat.repair_turns.to_string());
+        if let Some(addr) = spec.seat.allow_private_endpoint {
             cmd.arg("--allow-private-endpoint").arg(addr.to_string());
         }
-        for claim_id in &expected_claim_ids {
+        for claim_id in &spec.expected_claim_ids {
             cmd.arg("--expected-claim-id").arg(claim_id);
         }
         cmd.stdin(Stdio::null())
@@ -642,12 +723,9 @@ impl<E> LeadEffects<E> {
             .process_group(0)
             .kill_on_drop(true);
 
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                return json!({"error": format!("failed to spawn helper {helper_id}: {err}")});
-            }
-        };
+        let child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn helper {}: {err}", spec.helper_id))?;
 
         let pid = child.id().and_then(|id| i32::try_from(id).ok());
         if let Some(pid) = pid
@@ -659,13 +737,9 @@ impl<E> LeadEffects<E> {
         let helper_cancel = CancellationToken::new();
         let tx = self.completion_tx.clone();
         let external_pids = self.external_pids.clone();
-        let seat_owned = seat_name.to_owned();
-        let label_owned = label.clone();
-        let id_owned = helper_id.clone();
-        let helper_dir_clone = helper_dir.clone();
-        let run_dir_clone = run_dir.clone();
-        let state_dir_clone = state_dir.clone();
-        let scratch_dir_clone = scratch_dir.clone();
+        let seat_owned = spec.seat_name.clone();
+        let label_owned = spec.label.clone();
+        let id_owned = spec.helper_id.clone();
         let cancel_watch = helper_cancel.clone();
 
         let handle = tokio::spawn(async move {
@@ -677,10 +751,10 @@ impl<E> LeadEffects<E> {
                 id_owned,
                 seat_owned,
                 label_owned,
-                helper_dir_clone,
-                run_dir_clone,
-                state_dir_clone,
-                scratch_dir_clone,
+                spec.helper_dir,
+                spec.run_dir,
+                spec.state_dir,
+                spec.scratch_dir,
                 started,
                 cancel_watch,
             )
@@ -689,24 +763,99 @@ impl<E> LeadEffects<E> {
         });
 
         self.running.insert(
-            helper_id.clone(),
+            spec.helper_id,
             RunningHelper {
-                seat: seat_name.to_owned(),
-                label: label.clone(),
+                seat: spec.seat_name,
+                label: spec.label,
+                shared_endpoint,
                 cancel: helper_cancel,
                 handle,
             },
         );
+        Ok(())
+    }
 
-        json!({
-            "helper_id": helper_id,
-            "seat": seat_name,
-            "label": label,
-            "status": "running",
-            "wall_seconds": wall_seconds,
-            "scratch_dir": scratch_dir,
-            "expected_claim_ids": expected_claim_ids,
-        })
+    fn record_unstarted_outcome(
+        &mut self,
+        spec: QueuedHelper,
+        state: HelperRunState,
+        diagnostics: Option<String>,
+    ) {
+        let outcome = HelperOutcomeRecord {
+            helper_id: spec.helper_id.clone(),
+            seat: spec.seat_name,
+            label: spec.label,
+            state,
+            verified: false,
+            cleanup_complete: true,
+            elapsed_ms: 0,
+            exit_code: None,
+            report_sha256: None,
+            diagnostics,
+            usage: None,
+            compact_report: None,
+            scratch_dir: spec.scratch_dir,
+            run_dir: spec.run_dir,
+        };
+        if let Ok(dir) = PrivateDirectory::open(&spec.helper_dir, false)
+            && let Ok(bytes) = serde_json::to_vec_pretty(&outcome)
+        {
+            let _ = dir.replace("outcome.json", &bytes);
+        }
+        let id = spec.helper_id;
+        self.finished.insert(
+            id.clone(),
+            FinishedHelper {
+                outcome,
+                verified_report: None,
+            },
+        );
+        self.undelivered.push_back(id);
+    }
+
+    fn start_next_queued_shared_helper(&mut self, filter: &Option<BTreeSet<String>>) {
+        while !self.running.values().any(|h| h.shared_endpoint) {
+            let pos = self.queued.iter().position(|h| {
+                filter
+                    .as_ref()
+                    .is_none_or(|set| set.contains(h.helper_id.as_str()))
+            });
+            let Some(idx) = pos else {
+                break;
+            };
+            let spec = self.queued.remove(idx).expect("index valid");
+            let helper_dir = spec.helper_dir.clone();
+            let run_dir = spec.run_dir.clone();
+            let state_dir = spec.state_dir.clone();
+            let scratch_dir = spec.scratch_dir.clone();
+            let helper_id = spec.helper_id.clone();
+            let seat_name = spec.seat_name.clone();
+            let label = spec.label.clone();
+            if let Err(err) = self.spawn_helper_process(spec, true) {
+                self.record_unstarted_outcome(
+                    QueuedHelper {
+                        helper_id,
+                        seat_name,
+                        seat: self
+                            .seats
+                            .seats
+                            .values()
+                            .next()
+                            .cloned()
+                            .expect("seat exists"),
+                        label,
+                        expected_claim_ids: Vec::new(),
+                        wall_seconds: 10,
+                        helper_dir,
+                        run_dir,
+                        state_dir,
+                        scratch_dir,
+                    },
+                    HelperRunState::Failed,
+                    Some(err),
+                );
+            }
+        }
     }
 
     async fn handle_wait_events(
@@ -726,7 +875,11 @@ impl<E> LeadEffects<E> {
                     let Some(id) = item.as_str() else {
                         return json!({"error": "helper_ids must contain strings"});
                     };
-                    if !self.running.contains_key(id) && !self.finished.contains_key(id) {
+                    let is_queued = self.queued.iter().any(|h| h.helper_id == id);
+                    if !self.running.contains_key(id)
+                        && !is_queued
+                        && !self.finished.contains_key(id)
+                    {
                         return json!({"error": format!("unknown helper_id {id:?}")});
                     }
                     set.insert(id.to_owned());
@@ -740,6 +893,10 @@ impl<E> LeadEffects<E> {
         let matches_filter =
             |id: &str| -> bool { filter.as_ref().is_none_or(|set| set.contains(id)) };
 
+        // Launch the next queued shared-endpoint helper now that the Lead is
+        // blocked inside wait_events (zero Lead inference requests in flight).
+        self.start_next_queued_shared_helper(&filter);
+
         let mut delivered_ids: Vec<String> = Vec::new();
         let mut remaining_undelivered = VecDeque::new();
         while let Some(id) = self.undelivered.pop_front() {
@@ -751,13 +908,18 @@ impl<E> LeadEffects<E> {
         }
         self.undelivered = remaining_undelivered;
 
-        let matching_running_count = |running: &BTreeMap<String, RunningHelper>| -> usize {
-            running.keys().filter(|id| matches_filter(id)).count()
-        };
+        let matching_pending_count =
+            |running: &BTreeMap<String, RunningHelper>, queued: &VecDeque<QueuedHelper>| -> usize {
+                running.keys().filter(|id| matches_filter(id)).count()
+                    + queued
+                        .iter()
+                        .filter(|h| matches_filter(&h.helper_id))
+                        .count()
+            };
 
-        let should_wait = if matching_running_count(&self.running) == 0 {
+        let should_wait = if matching_pending_count(&self.running, &self.queued) == 0 {
             false
-        } else if wait_all {
+        } else if wait_all || self.running.values().any(|h| h.shared_endpoint) {
             true
         } else {
             delivered_ids.is_empty()
@@ -777,7 +939,7 @@ impl<E> LeadEffects<E> {
                     );
                 max_stop = max_stop.min(wind_down_stop);
             }
-            let wait_stop =
+            let caller_stop =
                 if let Some(secs) = arguments.get("timeout_seconds").and_then(Value::as_u64) {
                     (Instant::now() + Duration::from_secs(secs)).min(max_stop)
                 } else {
@@ -785,6 +947,11 @@ impl<E> LeadEffects<E> {
                 };
 
             loop {
+                // Never return to the Lead while a shared-endpoint helper is
+                // still running on the same server, or the Lead's next model
+                // call would collide with it. Wait up to max_stop instead.
+                let shared_active = self.running.values().any(|h| h.shared_endpoint);
+                let wait_stop = if shared_active { max_stop } else { caller_stop };
                 tokio::select! {
                     msg = self.completion_rx.recv() => {
                         let Some(msg) = msg else {
@@ -795,11 +962,28 @@ impl<E> LeadEffects<E> {
                         self.finished.insert(id.clone(), msg.finished);
                         if matches_filter(&id) {
                             delivered_ids.push(id);
-                            if !wait_all || matching_running_count(&self.running) == 0 {
-                                break;
-                            }
                         } else {
                             self.undelivered.push_back(id);
+                        }
+                        if wait_all {
+                            self.start_next_queued_shared_helper(&filter);
+                            let mut rest = VecDeque::new();
+                            while let Some(uid) = self.undelivered.pop_front() {
+                                if matches_filter(&uid) {
+                                    delivered_ids.push(uid);
+                                } else {
+                                    rest.push_back(uid);
+                                }
+                            }
+                            self.undelivered = rest;
+                            if matching_pending_count(&self.running, &self.queued) == 0 {
+                                break;
+                            }
+                        } else if (!delivered_ids.is_empty()
+                            && !self.running.values().any(|h| h.shared_endpoint))
+                            || matching_pending_count(&self.running, &self.queued) == 0
+                        {
+                            break;
                         }
                     }
                     _ = tokio::time::sleep_until(wait_stop) => {
@@ -811,6 +995,35 @@ impl<E> LeadEffects<E> {
                         break;
                     }
                 }
+            }
+
+            // If max_stop expired while a shared-endpoint helper is still alive,
+            // cancel and reap it before returning so the shared inference server
+            // is idle before the Lead issues its next request.
+            if timed_out && !cancelled {
+                let shared_ids: Vec<String> = self
+                    .running
+                    .iter()
+                    .filter(|(_, h)| h.shared_endpoint)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in shared_ids {
+                    if let Some(running) = self.running.remove(&id) {
+                        running.cancel.cancel();
+                        let reap_stop = deadline.min(Instant::now() + Duration::from_secs(12));
+                        let _ = tokio::time::timeout_at(reap_stop, running.handle).await;
+                    }
+                }
+                self.drain_ready_completions();
+                let mut rest = VecDeque::new();
+                while let Some(id) = self.undelivered.pop_front() {
+                    if matches_filter(&id) {
+                        delivered_ids.push(id);
+                    } else {
+                        rest.push_back(id);
+                    }
+                }
+                self.undelivered = rest;
             }
         }
 
@@ -842,6 +1055,9 @@ impl<E> LeadEffects<E> {
             .running
             .iter()
             .map(|(id, h)| json!({"helper_id": id, "seat": h.seat, "label": h.label}))
+            .chain(self.queued.iter().map(|h| {
+                json!({"helper_id": h.helper_id, "seat": h.seat_name, "label": h.label, "state": "queued"})
+            }))
             .collect();
 
         json!({
@@ -866,6 +1082,16 @@ impl<E> LeadEffects<E> {
                 "state": "running",
                 "verified": false,
                 "note": "helper is still running; call wait_events before reading its report"
+            });
+        }
+        if let Some(queued) = self.queued.iter().find(|h| h.helper_id == helper_id) {
+            return json!({
+                "helper_id": helper_id,
+                "seat": queued.seat_name,
+                "label": queued.label,
+                "state": "queued",
+                "verified": false,
+                "note": "helper is queued on the shared inference endpoint; call wait_events to run it"
             });
         }
         let Some(item) = self.finished.get(helper_id) else {
@@ -1006,6 +1232,9 @@ impl<E> LeadEffects<E> {
             if self.running.contains_key(id) {
                 return Err(format!("{id:?} is still running; call wait_events first"));
             }
+            if self.queued.iter().any(|h| h.helper_id == id) {
+                return Err(format!("{id:?} is queued; call wait_events first"));
+            }
             let item = self
                 .finished
                 .get(id)
@@ -1038,6 +1267,28 @@ impl<E> LeadEffects<E> {
         let Some(reason) = arguments["reason"].as_str() else {
             return json!({"error": "reason must be a string"});
         };
+        if let Some(pos) = self.queued.iter().position(|h| h.helper_id == helper_id) {
+            let spec = self.queued.remove(pos).expect("index valid");
+            let _ = PrivateDirectory::open(&spec.helper_dir, false).and_then(|dir| {
+                dir.write_new(
+                    "cancelled.json",
+                    &serde_json::to_vec(&json!({"helper_id": helper_id, "reason": reason}))
+                        .unwrap_or_default(),
+                )
+            });
+            self.record_unstarted_outcome(
+                spec,
+                HelperRunState::Cancelled,
+                Some(format!("cancelled before start: {reason}")),
+            );
+            self.undelivered.retain(|id| id != helper_id);
+            return json!({
+                "helper_id": helper_id,
+                "state": "cancelled",
+                "cleanup_complete": true,
+                "reason": reason,
+            });
+        }
         let Some(running) = self.running.remove(helper_id) else {
             if let Some(done) = self.finished.get(helper_id) {
                 return json!({
@@ -1083,6 +1334,16 @@ impl<E> LeadEffects<E> {
         // Idempotent across initial + repair turns so any helpers dispatched
         // during a repair turn are always reaped and written to helpers-summary.json.
         self.drain_ready_completions();
+
+        let queued: Vec<QueuedHelper> = self.queued.drain(..).collect();
+        for spec in queued {
+            self.record_unstarted_outcome(
+                spec,
+                HelperRunState::Cancelled,
+                Some("turn ended before queued helper started".to_owned()),
+            );
+        }
+        self.undelivered.clear();
 
         let running: Vec<(String, RunningHelper)> =
             std::mem::take(&mut self.running).into_iter().collect();
@@ -1463,9 +1724,11 @@ mod tests {
     use super::*;
 
     fn dummy_effects(turn_wall_seconds: u64, elapsed_seconds: u64) -> LeadEffects<()> {
-        let dir =
-            std::env::temp_dir().join(format!("playtime-lead-wind-down-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let token = playtime_local::Token::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!("playtime-lead-test-{}", token.expose()));
+        PrivateDirectory::open(&dir, true).unwrap();
+        let helpers_root = dir.join("helpers");
+        PrivateDirectory::open(&helpers_root, true).unwrap();
         let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let mut seats = BTreeMap::new();
         seats.insert(
@@ -1488,8 +1751,9 @@ mod tests {
             inner: (),
             checkout: dir.clone(),
             run_dir: dir.clone(),
-            helpers_root: dir.join("helpers"),
+            helpers_root,
             environment_identity: "test".to_owned(),
+            lead_endpoint: "http://127.0.0.1:8".to_owned(),
             seats: HelperSeatsFile {
                 schema_version: SEATS_SCHEMA_VERSION,
                 max_helpers: 4,
@@ -1503,6 +1767,7 @@ mod tests {
             turn_wall_seconds,
             next_ordinal: 1,
             running: BTreeMap::new(),
+            queued: VecDeque::new(),
             finished: BTreeMap::new(),
             undelivered: VecDeque::new(),
             completion_tx,
@@ -1539,5 +1804,34 @@ mod tests {
         let early = dummy_effects(1800, 60);
         let clean = early.maybe_attach_wind_down(json!({"exit_code": 0}));
         assert!(clean.get("wind_down_active").is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_endpoint_queues_on_assign_and_cancels_cleanly_before_spawn() {
+        let mut effects = dummy_effects(1800, 10);
+        effects.lead_endpoint = "http://127.0.0.1:9/".to_owned();
+        let assigned = effects
+            .handle_assign_helper(&json!({
+                "seat": "nash",
+                "brief": "Run shared-endpoint check",
+            }))
+            .await;
+        assert_eq!(assigned["status"], "queued");
+        assert_eq!(assigned["shared_endpoint"], true);
+        assert_eq!(effects.running.len(), 0);
+        assert_eq!(effects.queued.len(), 1);
+
+        let read = effects.handle_read_helper_report(&json!({"helper_id": "helper-001"}));
+        assert_eq!(read["state"], "queued");
+
+        let cancelled = effects
+            .handle_cancel_helper(
+                &json!({"helper_id": "helper-001", "reason": "test cancel"}),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(cancelled["cleanup_complete"], true);
+        assert_eq!(effects.queued.len(), 0);
     }
 }

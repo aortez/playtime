@@ -1626,7 +1626,7 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
     fn track_lead_helpers(&mut self, tool_name: &str, result: &Value) {
         match tool_name {
             "assign_helper" => {
-                if result["status"].as_str() == Some("running")
+                if matches!(result["status"].as_str(), Some("running" | "queued"))
                     && let Some(id) = result["helper_id"].as_str()
                 {
                     self.active_helpers.insert(id.to_owned());
@@ -1647,7 +1647,9 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
             }
             "read_helper_report" => {
                 if let Some(id) = result["helper_id"].as_str()
-                    && result["state"].as_str().is_some_and(|s| s != "running")
+                    && result["state"]
+                        .as_str()
+                        .is_some_and(|s| !matches!(s, "running" | "queued"))
                 {
                     self.active_helpers.remove(id);
                 }
