@@ -543,3 +543,77 @@ fn lead_wait_events_uses_remaining_turn_wall_deadline_not_command_cap() {
             .is_none()
     );
 }
+
+#[test]
+fn low_wall_budget_notice_warns_once_and_skips_short_turns() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Run bounded investigation.", 0);
+    // Advance in normal exchanges so no individual model call exceeds model_seconds.
+    for (idx, at_ms) in [(1, 200_000), (2, 400_000)] {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("p{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        assert_eq!(chat.request().messages.last().unwrap()["role"], "tool");
+    }
+    // Enter the 60s wind-down window (50s left out of 600s).
+    chat.now = 550_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let second = chat.request();
+    let notice = second.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("of 600s remain"),
+        "{text}"
+    );
+    // One more tool call still inside the wind-down window does not repeat the notice.
+    chat.now = 560_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"c2","function":{"name":"read_file","arguments":{"path":"b.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"done"})));
+    let third = chat.request();
+    assert_eq!(third.messages.last().unwrap()["role"], "tool");
+    let warnings = third
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn wall-time notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("Final verified report.");
+    cfg.validate_checkpoint(&saved).unwrap();
+
+    // Short turns (< 120s) do not emit wall-time wind-down notices.
+    let mut short_cfg = config();
+    short_cfg.execution.limits.wall_seconds = 60.try_into().unwrap();
+    short_cfg.execution.limits.model_seconds = 60.try_into().unwrap();
+    let mut short_chat = Chat::new(short_cfg, None, "Quick check.", 0);
+    short_chat.now = 45_000;
+    short_chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"s1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    short_chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    assert_eq!(
+        short_chat.request().messages.last().unwrap()["role"],
+        "tool"
+    );
+}

@@ -37,6 +37,23 @@ fn low_token_budget_notice(remaining: u64, limit: u64) -> String {
     )
 }
 
+/// Wind-down threshold in milliseconds for long conversation turns (`>= 120s`),
+/// giving helpers, reviewers, and workers time to emit a clean final report
+/// before hitting `wall_limit`.
+fn wall_wind_down_ms(wall_seconds: u64) -> Option<u64> {
+    if wall_seconds < 120 {
+        return None;
+    }
+    let warn_seconds = (wall_seconds / 10).clamp(60, 90);
+    Some(warn_seconds.saturating_mul(1000))
+}
+
+fn low_wall_budget_notice(remaining_seconds: u64, wall_seconds: u64) -> String {
+    format!(
+        "Turn wall-time notice: about {remaining_seconds}s of {wall_seconds}s remain in this turn. Stop starting new exploratory checks or long commands, save any required progress, and return your final response now with the evidence already verified."
+    )
+}
+
 /// Controller notices, then a response and its tool results.
 #[derive(Clone)]
 struct Exchange {
@@ -97,6 +114,7 @@ pub(crate) struct Compaction {
     ordinal: u64,
     observations: VecDeque<(&'static str, Value)>,
     budget_warned: bool,
+    wall_warned: bool,
     long_work: Option<LongWorkState>,
 }
 
@@ -243,6 +261,7 @@ impl Compaction {
             ordinal: 0,
             observations: VecDeque::new(),
             budget_warned: false,
+            wall_warned: false,
             long_work,
         })
     }
@@ -806,18 +825,30 @@ impl Compaction {
                         CONTINUE_TO_LIMIT_NOTICE
                     },
                 ));
-            } else if last_role == Some("tool")
-                && view.config.conversation.is_some()
-                && !self.budget_warned
-            {
+            } else if last_role == Some("tool") && view.config.conversation.is_some() {
                 let limits = &view.config.parameters.limits;
                 let remaining = view.facts.remaining_tokens;
-                if remaining > 0 && remaining < limits.tokens_per_call.get() {
+                if !self.budget_warned && remaining > 0 && remaining < limits.tokens_per_call.get()
+                {
                     self.notices.push(message(
                         "user",
                         low_token_budget_notice(remaining, limits.generated_tokens.get()),
                     ));
                     self.budget_warned = true;
+                }
+                if !self.wall_warned
+                    && let Some(threshold_ms) = wall_wind_down_ms(limits.wall_seconds.get())
+                    && view.facts.remaining_ms > 0
+                    && view.facts.remaining_ms <= threshold_ms
+                {
+                    self.notices.push(message(
+                        "user",
+                        low_wall_budget_notice(
+                            view.facts.remaining_ms.div_ceil(1000),
+                            limits.wall_seconds.get(),
+                        ),
+                    ));
+                    self.wall_warned = true;
                 }
             }
             self.exchanges.push(exchange);

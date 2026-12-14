@@ -11,6 +11,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const CAPABILITY: &str = "playtime-readonly-v1";
+/// Default turn generation budget for fresh read-only roles (setup, supervisor,
+/// reviewer) when `--generated-tokens` is omitted.
+pub const DEFAULT_GENERATED_TOKENS: u64 = 65_536;
 pub use playtime_protocol::structured_output::{
     Contract, MAX_CONTRACT, MAX_RESPONSE, check_digest, digest,
 };
@@ -122,6 +125,8 @@ pub fn configure(
         contract.sha256(),
         contract.schema()
     );
+    config.execution.limits.generated_tokens = DEFAULT_GENERATED_TOKENS.try_into()?;
+    config.execution.limits.log_bytes = (64 * 1024 * 1024).try_into()?;
     config.validate()?;
     Ok(config)
 }

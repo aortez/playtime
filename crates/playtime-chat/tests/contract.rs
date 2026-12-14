@@ -848,7 +848,10 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
             "evidence without a contract",
             check(&["--evidence-property", "verification"]),
         ),
-        ("repair without a contract", check(&["--repair-turns", "1"])),
+        (
+            "too many repair turns without a contract",
+            check(&["--repair-turns", "2"]),
+        ),
         (
             "passed caller deadline",
             with(&["--caller-deadline-unix-ms", "1"]),

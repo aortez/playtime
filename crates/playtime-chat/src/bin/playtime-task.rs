@@ -89,8 +89,8 @@ struct Args {
     worker_session: Option<String>,
     #[arg(long, default_value_t = worker::DEFAULT_WALL_SECONDS)]
     wall_seconds: u64,
-    #[arg(long, default_value_t = worker::DEFAULT_GENERATED_TOKENS)]
-    generated_tokens: u64,
+    #[arg(long)]
+    generated_tokens: Option<u64>,
     #[arg(long, default_value_t = worker::DEFAULT_TOKENS_PER_CALL)]
     tokens_per_call: u64,
     #[arg(long, default_value_t = worker::DEFAULT_MODEL_SECONDS)]
@@ -784,9 +784,14 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             None => config,
         }
     };
+    let generated_tokens = args.generated_tokens.unwrap_or(if read_only {
+        readonly::DEFAULT_GENERATED_TOKENS
+    } else {
+        worker::DEFAULT_GENERATED_TOKENS
+    });
     let config = worker::with_turn_limits(
         config,
-        args.generated_tokens,
+        generated_tokens,
         args.tokens_per_call,
         args.model_seconds,
     )?;
@@ -808,12 +813,17 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         config
     };
     // A saved session resumes under the binding it was saved with, and only with
-    // the limits this invocation sets.
+    // the limits this invocation sets (preserving saved `summary_tokens` so
+    // upgrading default summary caps never invalidates existing sessions).
     let config = if resume {
+        let overrides = playtime_chat::sessions::Overrides {
+            summary_tokens: None,
+            ..playtime_chat::sessions::Overrides::all(&config)
+        };
         playtime_chat::sessions::resume_config(
             &config,
             lock.earlier_fingerprint()?.as_ref(),
-            &playtime_chat::sessions::Overrides::all(&config),
+            &overrides,
             &session_path,
         )
     } else {
