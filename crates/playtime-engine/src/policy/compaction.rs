@@ -671,17 +671,20 @@ impl Compaction {
                 failures.extend(&exchange.failures);
             }
             let after = self.work_messages(&self.exchanges[older..], Some(&candidate), &failures);
-            let replacement =
-                match self
-                    .context_policy
-                    .replacement(before_bytes, &after, view.facts.calibration)
-                {
-                    Ok(replacement) => replacement,
-                    Err(error) => {
-                        self.reject(StopReason::CompactionNoProgress, error.0);
-                        return;
-                    }
-                };
+            let has_more_older = self.exchanges.len().saturating_sub(older)
+                > usize::from(self.context_policy.recent_exchanges());
+            let replacement = match self.context_policy.replacement_with_remaining(
+                before_bytes,
+                &after,
+                view.facts.calibration,
+                has_more_older,
+            ) {
+                Ok(replacement) => replacement,
+                Err(error) => {
+                    self.reject(StopReason::CompactionNoProgress, error.0);
+                    return;
+                }
+            };
             let mut applied = json!({
                 "ordinal":self.ordinal, "summary_request_id":request_id,
                 "summary":summary, "messages":after, "input_bound":replacement.input_tokens,

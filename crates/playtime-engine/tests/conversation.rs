@@ -173,3 +173,56 @@ fn a_caller_cannot_plan_a_summary_without_budget_for_continued_work() {
     ));
     assert_eq!(chat.work_messages(), before);
 }
+
+#[test]
+fn prefix_compaction_summarizes_largest_fitting_prefix_when_full_older_exceeds_window() {
+    let policy = policy();
+    let long_chat = Chat {
+        root: vec![
+            json!({"role":"system", "content":"Use only the selected workspace."}),
+            json!({"role":"user", "content":"Fix the parser without changing its public API."}),
+        ],
+        exchanges: (0..8)
+            .map(|index| {
+                vec![
+                    json!({"role":"assistant", "tool_calls":[{
+                        "function":{"name":"read_file", "arguments":{"path":format!("part-{index}")}}
+                    }]}),
+                    json!({"role":"tool", "tool_name":"read_file", "content":"x".repeat(2600)}),
+                ]
+            })
+            .collect(),
+        summary: None,
+        follow_up: "Finish cleanly.".into(),
+    };
+    let context = ContextWindow::default();
+    let Plan::Summarize(plan) = policy.plan(&long_chat, &context, budget()) else {
+        panic!("expected a prefix summary plan instead of immediate ContextLimit");
+    };
+    assert!(
+        (1..7).contains(&plan.older_exchanges),
+        "expected strict prefix 1..7, got {}",
+        plan.older_exchanges
+    );
+    let transcript = plan.messages[1]["content"].as_str().unwrap();
+    assert!(transcript.contains("part-0"));
+    assert!(!transcript.contains("part-6"));
+
+    // A single exchange that exceeds the entire summary window still stops cleanly.
+    let single_huge = Chat {
+        root: long_chat.root.clone(),
+        exchanges: vec![
+            vec![json!({"role":"assistant", "content":"a".repeat(20_000)})],
+            vec![json!({"role":"assistant", "content":"recent"})],
+        ],
+        summary: None,
+        follow_up: "Finish cleanly.".into(),
+    };
+    assert!(matches!(
+        policy.plan(&single_huge, &context, budget()),
+        Plan::Stop {
+            reason: StopReason::ContextLimit,
+            detail: Some(_)
+        }
+    ));
+}

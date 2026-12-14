@@ -617,3 +617,67 @@ fn low_wall_budget_notice_warns_once_and_skips_short_turns() {
         "tool"
     );
 }
+
+#[test]
+fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 16_384.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 75,
+        recent_exchanges: 1,
+        summary_tokens: 512.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    // Turn 1 builds 8 calibrated exchanges (~22 KiB raw JSON, ~5.5K real tokens),
+    // staying below the 75% threshold (12,288) so Turn 1 finishes without compacting.
+    let mut turn1 = Chat::new(cfg.clone(), None, "Inspect the candidate.", 0);
+    for idx in 0..8 {
+        turn1.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                done: true,
+                generated_tokens: Some(40),
+                prompt_tokens: Some(700 + idx * 650),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        turn1.complete(Outcome::Tool(json!({"content":"y".repeat(2500)})));
+        assert_eq!(turn1.request().purpose, RequestPurpose::Work);
+    }
+    let checkpoint = turn1.final_reply("Prose answer needing JSON repair.");
+    cfg.validate_checkpoint(&checkpoint).unwrap();
+
+    // Turn 2 (e.g. a contract repair turn) starts uncalibrated (1 byte = 1 token):
+    // full summary_messages(7) exceeds summary_fits (~14,234), so Turn 2 must
+    // compact a fitting prefix, acquire server calibration, and complete cleanly.
+    let mut turn2 = Chat::new(
+        cfg.clone(),
+        Some(checkpoint),
+        "Reformat your answer as JSON matching the schema.",
+        10,
+    );
+    let first = turn2.request();
+    assert_eq!(first.purpose, RequestPurpose::Compaction);
+    // Return a concise summary with realistic prompt_tokens (~4 bytes/token).
+    turn2.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"Inspected f0..f4; verified files."}),
+            done: true,
+            generated_tokens: Some(30),
+            prompt_tokens: Some(3_000),
+        },
+        finish_reason: "stop".into(),
+    });
+    // With calibration acquired and prefix compacted, the remaining history now fits Work.
+    assert_eq!(turn2.request().purpose, RequestPurpose::Work);
+    let saved = turn2.final_reply("{\"decision\":\"verify\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        turn2.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}

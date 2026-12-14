@@ -114,6 +114,10 @@ impl ContextPolicy {
         self.settings.summary_tokens.get()
     }
 
+    pub(crate) fn recent_exchanges(&self) -> u8 {
+        self.settings.recent_exchanges
+    }
+
     pub(crate) fn summary_messages_fit(
         &self,
         messages: &[Value],
@@ -212,16 +216,16 @@ impl ContextPolicy {
                 "insufficient budget for summary and continued work",
             );
         }
-        let summary_messages = history.summary_messages(older);
-        let summary = estimate(context, &summary_messages, &[]);
-        if !self.summary_fits(summary.input_tokens) {
+        let Some((chosen_older, summary_messages, summary)) =
+            self.fitting_summary_prefix(history, context, older)
+        else {
             return rejected(
                 StopReason::ContextLimit,
                 "summary request cannot fit with its allowance and safety margin",
             );
-        }
+        };
         Plan::Summarize(SummaryPlan {
-            older_exchanges: older,
+            older_exchanges: chosen_older,
             before_bytes: encoded_size(&json!({"messages":messages,"tools":self.tools})),
             before_messages: messages,
             messages: summary_messages,
@@ -240,12 +244,23 @@ impl ContextPolicy {
         messages: &[Value],
         calibration: Option<Calibration>,
     ) -> Result<Replacement, InvalidValue> {
+        self.replacement_with_remaining(before_bytes, messages, calibration, false)
+    }
+
+    pub(crate) fn replacement_with_remaining(
+        &self,
+        before_bytes: u64,
+        messages: &[Value],
+        calibration: Option<Calibration>,
+        has_more_older: bool,
+    ) -> Result<Replacement, InvalidValue> {
         let input_bytes = encoded_size(&json!({"messages":messages,"tools":self.tools}));
         let (input_tokens, basis) = calibrated_tokens(input_bytes, calibration);
         let projected_tokens = input_tokens.saturating_add(self.limits.tokens_per_call.get());
         if input_bytes >= before_bytes
-            || projected_tokens >= self.settings.threshold(self.limits.context_tokens.get())
-            || !self.fits_reserve(projected_tokens)
+            || (!has_more_older
+                && (projected_tokens >= self.settings.threshold(self.limits.context_tokens.get())
+                    || !self.fits_reserve(projected_tokens)))
         {
             return Err(InvalidValue(
                 "replacement does not shrink below the trigger with room for continued work",
@@ -257,6 +272,40 @@ impl ContextPolicy {
             basis,
             projected_tokens,
         })
+    }
+
+    fn fitting_summary_prefix(
+        &self,
+        history: &impl History,
+        context: &ContextWindow,
+        older: usize,
+    ) -> Option<(usize, Vec<Value>, Estimate)> {
+        let full_messages = history.summary_messages(older);
+        let full = estimate(context, &full_messages, &[]);
+        if self.summary_fits(full.input_tokens) {
+            return Some((older, full_messages, full));
+        }
+        if older <= 1 {
+            return None;
+        }
+        // When an uncalibrated resume or long transcript exceeds one summary window,
+        // summarize the largest fitting older prefix so compaction makes progress
+        // and acquires server token calibration instead of failing immediately.
+        let mut lo = 1usize;
+        let mut hi = older - 1;
+        let mut best: Option<(usize, Vec<Value>, Estimate)> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let messages = history.summary_messages(mid);
+            let est = estimate(context, &messages, &[]);
+            if self.summary_fits(est.input_tokens) {
+                best = Some((mid, messages, est));
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best
     }
 
     fn fits_reserve(&self, projected: u64) -> bool {
