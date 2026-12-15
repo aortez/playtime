@@ -57,6 +57,9 @@ pub(crate) struct Facts {
     pub remaining_tokens: u64,
     /// Wall time left before the run's deadline.
     pub remaining_ms: u64,
+    /// Total runtime wall budget for this turn (may be tighter than `limits.wall_seconds`
+    /// when clamped to a caller deadline without altering the session fingerprint).
+    pub wall_budget_ms: u64,
     /// Time spent inside dispatched model requests, settled known or unknown.
     pub model_ms: u64,
     pub known_generated_tokens: u64,

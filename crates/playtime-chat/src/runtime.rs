@@ -180,6 +180,30 @@ pub async fn run_turn_with_live_progress<E: Effects>(
     cancel: CancellationToken,
     live_progress: Option<PathBuf>,
 ) -> Result<Completed> {
+    run_turn_with_options(
+        session,
+        input,
+        summary_override,
+        None,
+        effects,
+        events,
+        cancel,
+        live_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with_options<E: Effects>(
+    session: Session,
+    input: String,
+    summary_override: Option<String>,
+    wall_cap_seconds: Option<u64>,
+    effects: Arc<Mutex<E>>,
+    events: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+    live_progress: Option<PathBuf>,
+) -> Result<Completed> {
     let start = Instant::now();
     let owned = cancel.child_token();
     let _on_drop = owned.clone().drop_guard();
@@ -187,6 +211,7 @@ pub async fn run_turn_with_live_progress<E: Effects>(
         session,
         input,
         summary_override,
+        wall_cap_seconds,
         effects.clone(),
         &events,
         owned,
@@ -405,6 +430,7 @@ async fn drive<E: Effects>(
     session: Session,
     input: String,
     summary_override: Option<String>,
+    wall_cap_seconds: Option<u64>,
     effects: Arc<Mutex<E>>,
     events: &mpsc::Sender<Event>,
     cancel: CancellationToken,
@@ -412,7 +438,7 @@ async fn drive<E: Effects>(
     live_progress: Option<PathBuf>,
 ) -> Result<Completed> {
     let mut turn = tokio::task::spawn_blocking(move || {
-        session.begin_with_summary_override(input, summary_override, SequentialIds, 0)
+        session.begin_with_wall_cap(input, summary_override, wall_cap_seconds, SequentialIds, 0)
     })
     .await??;
     let mut metrics = LiveMetrics::default();

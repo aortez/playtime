@@ -619,6 +619,42 @@ fn low_wall_budget_notice_warns_once_and_skips_short_turns() {
 }
 
 #[test]
+fn runtime_wall_cap_triggers_wind_down_and_preserves_checkpoint_fingerprint() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 2400.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Continue from checkpoint.", 0);
+    // Clamp runtime wall budget to 600s without changing config.execution.limits.wall_seconds.
+    chat.controller.cap_wall_seconds(600);
+    for (idx, at_ms) in [(1, 200_000), (2, 400_000)] {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    }
+    chat.now = 550_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"r3","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let notice = chat.request().messages.last().unwrap().clone();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("of 600s remain"),
+        "expected capped 600s wind-down notice, got: {text}"
+    );
+    let saved = chat.final_reply("Clean checkpoint before window expiry.");
+    // Saved checkpoint must remain 100% compatible with the original 2400s session config.
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
 fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
     let mut cfg = config();
     cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();

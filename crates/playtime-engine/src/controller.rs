@@ -245,6 +245,20 @@ impl<I: IdSource> Controller<I> {
         )
     }
 
+    /// Clamp this turn's runtime wall deadline without modifying the frozen
+    /// session configuration fingerprint, so resumed turns stay compatible.
+    pub fn cap_wall_seconds(&mut self, max_wall_seconds: u64) {
+        if max_wall_seconds == 0 {
+            return;
+        }
+        let capped = self
+            .started_ms
+            .saturating_add(max_wall_seconds.saturating_mul(1000));
+        if capped < self.deadline_ms {
+            self.deadline_ms = capped;
+        }
+    }
+
     /// In-flight, interrupted and cleanup-uncertain turns have no resumable
     /// checkpoint. Callers must also durably commit the accompanying records.
     pub fn conversation_checkpoint(&self) -> Option<crate::chat::ConversationCheckpoint> {

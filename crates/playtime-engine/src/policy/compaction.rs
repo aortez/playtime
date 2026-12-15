@@ -839,8 +839,9 @@ impl Compaction {
                     ));
                     self.budget_warned = true;
                 }
+                let wall_budget_seconds = view.facts.wall_budget_ms / 1000;
                 if !self.wall_warned
-                    && let Some(threshold_ms) = wall_wind_down_ms(limits.wall_seconds.get())
+                    && let Some(threshold_ms) = wall_wind_down_ms(wall_budget_seconds)
                     && view.facts.remaining_ms > 0
                     && view.facts.remaining_ms <= threshold_ms
                 {
@@ -848,7 +849,7 @@ impl Compaction {
                         "user",
                         low_wall_budget_notice(
                             view.facts.remaining_ms.div_ceil(1000),
-                            limits.wall_seconds.get(),
+                            wall_budget_seconds,
                         ),
                     ));
                     self.wall_warned = true;

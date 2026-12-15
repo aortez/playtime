@@ -12,6 +12,7 @@ impl<I: IdSource> Controller<I> {
         Facts {
             remaining_tokens: self.remaining_tokens(),
             remaining_ms: self.deadline_ms.saturating_sub(self.now_ms),
+            wall_budget_ms: self.deadline_ms.saturating_sub(self.started_ms),
             model_ms: self.model_ms,
             known_generated_tokens: self.totals.known_generated_tokens(),
             calibration: self.context.calibration(),

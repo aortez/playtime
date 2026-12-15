@@ -308,20 +308,23 @@ type TaskEffects = Arc<Mutex<TaskEffectsBackend>>;
 
 /// Run one turn and forward its events. A failed event write cancels the turn
 /// and is reported only after the driver's owned cleanup.
+#[allow(clippy::too_many_arguments)]
 async fn turn(
     session: Session,
     prompt: String,
     summary_override: Option<String>,
+    wall_cap_seconds: Option<u64>,
     effects: TaskEffects,
     log: &Arc<std::sync::Mutex<Events>>,
     cancel: &CancellationToken,
     live_progress: Option<PathBuf>,
 ) -> Result<runtime::Completed> {
     let (tx, mut rx) = runtime::events();
-    let mut task = tokio::spawn(runtime::run_turn_with_live_progress(
+    let mut task = tokio::spawn(runtime::run_turn_with_options(
         session,
         prompt,
         summary_override,
+        wall_cap_seconds,
         effects,
         tx,
         cancel.clone(),
@@ -499,11 +502,6 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     }
     if kind != Kind::Contract && args.evidence_property.is_some() {
         return Err("evidence resolution belongs to worker contract invocations".into());
-    }
-    if matches!(kind, Kind::Worker | Kind::Lead) && args.caller_deadline_unix_ms.is_some() {
-        return Err(
-            "caller deadlines belong to contract, helper, and read-only invocations".into(),
-        );
     }
     if matches!(kind, Kind::Readonly | Kind::Helper)
         && (args.mission.is_some()
@@ -890,14 +888,27 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         .as_ref()
         .or(spec.as_ref().map(contract::Spec::contract))
         .map(|contract| (contract.bytes(), prompt.as_bytes()));
+    let effective_wall_seconds = if matches!(kind, Kind::Worker | Kind::Lead) {
+        caller_deadline.as_ref().map_or(args.wall_seconds, |d| {
+            d.effective_wall_seconds(args.wall_seconds)
+        })
+    } else {
+        args.wall_seconds
+    };
+    let wall_cap_seconds =
+        (effective_wall_seconds < args.wall_seconds).then_some(effective_wall_seconds);
+    let mut invoked_record = bound(
+        json!({"schema_version":1,"session_id":session_id,"resume":resume,"configuration":config.fingerprint()?,"execution":execution}),
+    );
+    if let Some(capped) = wall_cap_seconds {
+        invoked_record["effective_wall_seconds"] = capped.into();
+    }
     let recorded = record_invocation(
         &records,
         &run_dir,
         kind,
         inputs,
-        &bound(
-            json!({"schema_version":1,"session_id":session_id,"resume":resume,"configuration":config.fingerprint()?,"execution":execution}),
-        ),
+        &invoked_record,
         bound(
             json!({"schema_version":1,"type":format!("{prefix}_started"),"session_id":session_id,"execution":execution}),
         ),
@@ -1010,7 +1021,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             run_dir.clone(),
             seats,
             external_pids,
-            args.wall_seconds,
+            effective_wall_seconds,
         )?))
     } else {
         TaskEffectsBackend::Standard(evidence_effects)
@@ -1021,6 +1032,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         session,
         prompt,
         summary_override,
+        wall_cap_seconds,
         effects.clone(),
         &log,
         &cancel,
@@ -1197,10 +1209,15 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         let mut repair = (rejected.len() as u32) < args.repair_turns && !cancel.is_cancelled();
         // The caller stops the worker at its deadline, so a repair turn that
         // couldn't use its whole wall budget and clean up first never starts.
+        let repair_needed = if matches!(kind, Kind::Worker | Kind::Lead) {
+            Duration::from_secs(args.wall_seconds.min(60))
+        } else {
+            Duration::from_secs(args.wall_seconds)
+        };
         let late = repair
             && caller_deadline
                 .as_ref()
-                .is_some_and(|deadline| !deadline.allows(Duration::from_secs(args.wall_seconds)));
+                .is_some_and(|deadline| !deadline.allows(repair_needed));
         if late {
             eprintln!(
                 "playtime-task: repair turn skipped: it could not finish and clean up before the caller deadline"
@@ -1257,10 +1274,19 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             Kind::Worker | Kind::Lead => worker::repair_request(&rejection),
             Kind::Contract => contract::repair_request(&rejection),
         };
+        let repair_wall_cap = if matches!(kind, Kind::Worker | Kind::Lead) {
+            caller_deadline.as_ref().and_then(|d| {
+                let eff = d.effective_wall_seconds(args.wall_seconds);
+                (eff < args.wall_seconds).then_some(eff)
+            })
+        } else {
+            None
+        };
         completed = turn(
             session,
             correction,
             None,
+            repair_wall_cap,
             effects.clone(),
             &log,
             &cancel,

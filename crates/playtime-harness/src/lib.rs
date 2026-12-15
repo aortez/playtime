@@ -152,9 +152,20 @@ impl Session {
     }
 
     pub fn begin_with_summary_override<I: IdSource>(
+        self,
+        input: String,
+        summary_override: Option<String>,
+        ids: I,
+        now_ms: u64,
+    ) -> io::Result<Turn<I>> {
+        self.begin_with_wall_cap(input, summary_override, None, ids, now_ms)
+    }
+
+    pub fn begin_with_wall_cap<I: IdSource>(
         mut self,
         input: String,
         summary_override: Option<String>,
+        wall_cap_seconds: Option<u64>,
         ids: I,
         now_ms: u64,
     ) -> io::Result<Turn<I>> {
@@ -178,7 +189,7 @@ impl Session {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         });
-        let controller = Controller::chat(
+        let mut controller = Controller::chat(
             self.config.clone(),
             ConversationTurn {
                 input: input.clone(),
@@ -190,6 +201,9 @@ impl Session {
             now_ms,
         )
         .map_err(invalid)?;
+        if let Some(cap) = wall_cap_seconds {
+            controller.cap_wall_seconds(cap);
+        }
         let mut input_record = serde_json::json!({
             "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
             "raw_user_input":raw_input, "recovery_context":recovery_context,
