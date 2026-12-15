@@ -1274,13 +1274,21 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             Kind::Worker | Kind::Lead => worker::repair_request(&rejection),
             Kind::Contract => contract::repair_request(&rejection),
         };
-        let repair_wall_cap = if matches!(kind, Kind::Worker | Kind::Lead) {
-            caller_deadline.as_ref().and_then(|d| {
+        let repair_wall_cap = match kind {
+            Kind::Worker | Kind::Lead => caller_deadline.as_ref().and_then(|d| {
                 let eff = d.effective_wall_seconds(args.wall_seconds);
                 (eff < args.wall_seconds).then_some(eff)
-            })
-        } else {
-            None
+            }),
+            Kind::Readonly => {
+                // Read-only repair turns only re-emit or fix the rejected JSON;
+                // cap them at 3 minutes so a formatting slip cannot burn another full exploration pass.
+                let cap = args.wall_seconds.min(180);
+                let cap = caller_deadline
+                    .as_ref()
+                    .map_or(cap, |d| d.effective_wall_seconds(cap));
+                (cap < args.wall_seconds).then_some(cap)
+            }
+            Kind::Contract | Kind::Helper => None,
         };
         completed = turn(
             session,

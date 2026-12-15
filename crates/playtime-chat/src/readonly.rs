@@ -159,7 +159,7 @@ pub fn save_response(
 /// own diagnosis; the rejected response stays in the conversation and on disk.
 pub fn repair_request(rejection: &Rejection) -> String {
     format!(
-        "Your final response was not accepted ({}): {}. Reply with exactly one complete JSON object matching the trusted output contract, without prose or Markdown.",
+        "Your final response was not accepted ({}): {}. Do not call tools or re-inspect the workspace unless required to supply missing facts; reply directly with exactly one complete raw JSON object starting with '{{' matching the trusted output contract, without prose or Markdown.",
         rejection.reason, rejection.detail
     )
 }

@@ -666,7 +666,8 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
             "tools":"project-native-v1",
             "tool_backends":{"docker":"project-docker-v1","in-place":"project-inplace-v1","native":"project-native-v1"},
             "native_policy_schema":1,"native_helper_sha256":helper,
-            "report":"worker-report-v1","continuation":"completed-session-only"})
+            "report":"worker-report-v1","continuation":"completed-session-only",
+            "caller_deadline":"unix-ms-v1"})
     );
     assert_eq!(
         readonly["roles"],
@@ -857,8 +858,8 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
             with(&["--caller-deadline-unix-ms", "1"]),
         ),
         (
-            "caller deadline without a contract",
-            check(&["--caller-deadline-unix-ms", deadline.as_str()]),
+            "passed caller deadline without a contract",
+            check(&["--caller-deadline-unix-ms", "1"]),
         ),
         (
             "hash without a contract",
@@ -867,6 +868,12 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
     ] {
         assert!(!rejected.status.success(), "{name}");
     }
+    // Plain worker accepts a valid future caller deadline to wind down before caller timeout.
+    assert!(
+        check(&["--caller-deadline-unix-ms", deadline.as_str()])
+            .status
+            .success()
+    );
     // The version-one worker still checks the same inputs without any of this.
     let plain = check(&[]);
     assert!(plain.status.success());
