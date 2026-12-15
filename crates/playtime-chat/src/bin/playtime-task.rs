@@ -1026,8 +1026,11 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     } else {
         TaskEffectsBackend::Standard(evidence_effects)
     }));
-    let live_progress = matches!(kind, Kind::Worker | Kind::Lead | Kind::Helper)
-        .then(|| run_dir.join("live-progress.json"));
+    let live_progress = matches!(
+        kind,
+        Kind::Worker | Kind::Lead | Kind::Helper | Kind::Readonly
+    )
+    .then(|| run_dir.join("live-progress.json"));
     let mut completed = turn(
         session,
         prompt,
