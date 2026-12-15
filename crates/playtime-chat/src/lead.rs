@@ -975,6 +975,7 @@ impl<E> LeadEffects<E> {
 
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut used_shared_endpoint = self.running.values().any(|h| h.shared_endpoint);
         if should_wait {
             let mut max_stop = deadline
                 .checked_sub(Duration::from_secs(2))
@@ -999,6 +1000,7 @@ impl<E> LeadEffects<E> {
                 // still running on the same server, or the Lead's next model
                 // call would collide with it. Wait up to max_stop instead.
                 let shared_active = self.running.values().any(|h| h.shared_endpoint);
+                used_shared_endpoint |= shared_active;
                 let wait_stop = if shared_active { max_stop } else { caller_stop };
                 tokio::select! {
                     msg = self.completion_rx.recv() => {
@@ -1006,7 +1008,11 @@ impl<E> LeadEffects<E> {
                             break;
                         };
                         let id = msg.finished.outcome.helper_id.clone();
-                        self.running.remove(&id);
+                        let was_shared = self
+                            .running
+                            .remove(&id)
+                            .is_some_and(|h| h.shared_endpoint);
+                        used_shared_endpoint |= was_shared;
                         self.finished.insert(id.clone(), msg.finished);
                         if matches_filter(&id) {
                             delivered_ids.push(id);
@@ -1014,7 +1020,17 @@ impl<E> LeadEffects<E> {
                             self.undelivered.push_back(id);
                         }
                         if wait_all {
+                            if was_shared && !self.queued.is_empty() {
+                                wait_for_shared_endpoint_idle(
+                                    &self.lead_endpoint,
+                                    deadline,
+                                    &cancel,
+                                )
+                                .await;
+                            }
                             self.start_next_queued_shared_helper(&filter);
+                            used_shared_endpoint |=
+                                self.running.values().any(|h| h.shared_endpoint);
                             let mut rest = VecDeque::new();
                             while let Some(uid) = self.undelivered.pop_front() {
                                 if matches_filter(&uid) {
@@ -1057,6 +1073,7 @@ impl<E> LeadEffects<E> {
                     .collect();
                 for id in shared_ids {
                     if let Some(running) = self.running.remove(&id) {
+                        used_shared_endpoint = true;
                         running.cancel.cancel();
                         let reap_stop = deadline.min(Instant::now() + Duration::from_secs(12));
                         let _ = tokio::time::timeout_at(reap_stop, running.handle).await;
@@ -1072,6 +1089,9 @@ impl<E> LeadEffects<E> {
                     }
                 }
                 self.undelivered = rest;
+            }
+            if used_shared_endpoint && !cancelled {
+                wait_for_shared_endpoint_idle(&self.lead_endpoint, deadline, &cancel).await;
             }
         }
 
@@ -1356,9 +1376,14 @@ impl<E> LeadEffects<E> {
                     .unwrap_or_default(),
             )
         });
+        let was_shared = running.shared_endpoint;
         running.cancel.cancel();
         let stop = deadline.min(Instant::now() + Duration::from_secs(12));
         let _ = tokio::time::timeout_at(stop, running.handle).await;
+        if was_shared {
+            let cancel = CancellationToken::new();
+            wait_for_shared_endpoint_idle(&self.lead_endpoint, deadline, &cancel).await;
+        }
         self.drain_ready_completions();
         // Remove cancelled helper from undelivered so future wait_events won't re-emit it.
         self.undelivered.retain(|id| id != helper_id);
@@ -1788,6 +1813,42 @@ pub fn capability() -> Value {
     })
 }
 
+/// Wait briefly for a shared inference server (such as single-slot Strata)
+/// to finish unwinding an aborted or just-finished helper request before the
+/// Lead (or the next shared helper) calls `verify()`.
+async fn wait_for_shared_endpoint_idle(
+    lead_endpoint: &str,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) {
+    let Ok(endpoint) = playtime_strata::Endpoint::parse(lead_endpoint) else {
+        return;
+    };
+    let limits = playtime_strata::Limits::default();
+    let stop = deadline.min(Instant::now() + Duration::from_secs(10));
+    loop {
+        if cancel.is_cancelled() || Instant::now() >= stop {
+            return;
+        }
+        let probe_deadline = stop.min(Instant::now() + Duration::from_secs(2));
+        match playtime_strata::inspect_endpoint(&endpoint, &limits, probe_deadline, cancel).await {
+            Ok(seen) => {
+                if seen.in_flight == 0
+                    || (seen.identity.service == playtime_strata::Service::Basalt
+                        && seen.in_flight < seen.identity.parallel)
+                {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = cancel.cancelled() => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,5 +1963,77 @@ mod tests {
         assert_eq!(cancelled["state"], "cancelled");
         assert_eq!(cancelled["cleanup_complete"], true);
         assert_eq!(effects.queued.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_shared_endpoint_idle_polls_until_strata_in_flight_drains() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_polls = Arc::new(AtomicUsize::new(0));
+        let polls_bg = status_polls.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/props" => json!({
+                        "default_generation_settings":{"n_ctx":163840,"params":{"temperature":1.0}},
+                        "total_slots":1,"model_alias":"fixture-gyro-m","chat_template":"t",
+                        "chat_template_caps":{"supports_tools":true},"is_sleeping":false,
+                        "model_path":"/fixture/gyro.gguf","build_info":"Strata 0.1.79"
+                    }),
+                    "/v1/status" => {
+                        let count = polls_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                        let in_flight = if count < 3 { 1 } else { 0 };
+                        json!({
+                            "service":"strata","model":"fixture-gyro-m","engine":"0.1.79",
+                            "loaded":true,"context":{"native":163840,"max_positions":163840},
+                            "concurrency":{"serving":1},"dialects":["/v1/responses"],
+                            "started":100,"activity":{"in_flight":in_flight}
+                        })
+                    }
+                    "/settings" => json!({"shared":false,"defaults":{}}),
+                    _ => json!({}),
+                };
+                let payload = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        wait_for_shared_endpoint_idle(
+            &format!("http://{addr}/v1"),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(status_polls.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 }
