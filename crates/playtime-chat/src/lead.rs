@@ -1775,6 +1775,7 @@ pub fn capability() -> Value {
         "roles": ["lead"],
         "report": "worker-report-v1",
         "continuation": "completed-session-only",
+        "caller_deadline": "unix-ms-v1",
         "tools": inplace::CAPABILITY,
         "lead_tools": [
             "assign_helper",

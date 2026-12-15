@@ -389,7 +389,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         } else if read_only {
             readonly::capability()
         } else {
-            json!({"protocol":"playtime-worker","version":worker::PROTOCOL,"roles":["worker"],"report":"worker-report-v1","continuation":"completed-session-only", "readonly_invocation":readonly::capability(), "contract_invocation":contract::capability()})
+            json!({"protocol":"playtime-worker","version":worker::PROTOCOL,"roles":["worker"],"report":"worker-report-v1","continuation":"completed-session-only","caller_deadline":"unix-ms-v1", "readonly_invocation":readonly::capability(), "contract_invocation":contract::capability()})
         };
         if !is_helper && !is_lead {
             description["tools"] = match args.tool_backend {
