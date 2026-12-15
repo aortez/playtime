@@ -531,9 +531,12 @@ fn lead_wait_events_uses_remaining_turn_wall_deadline_not_command_cap() {
     });
     let pending = chat.controller.pending().expect("wait_events effect");
     assert!(matches!(pending.kind, EffectKind::Tool(ref r) if r.name == "wait_events"));
-    // Deadline must exceed the 90s command_seconds cap (now_ms + 300s + 5s margin).
+    // wait_events gets the full remaining turn wall deadline (600s) rather than
+    // the 90s command cap or a shorter timeout_seconds hint, so lead.rs can
+    // still honor timeout_seconds for dedicated helpers without prematurely
+    // cancelling a shared-endpoint helper that must finish before Lead resumes.
     assert!(
-        (305_000..=306_000).contains(&pending.deadline_ms),
+        (599_000..=600_500).contains(&pending.deadline_ms),
         "unexpected wait_events deadline_ms: {}",
         pending.deadline_ms
     );

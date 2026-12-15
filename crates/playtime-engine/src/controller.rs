@@ -1597,20 +1597,11 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
                 });
         if is_lead_wait {
             // Event-driven helper waits sleep at zero inference tokens and may
-            // span multiple minutes, capped by the remaining turn wall deadline
-            // rather than the short per-command cap.
-            let remaining_ms = self.deadline_ms.saturating_sub(self.now_ms).max(1);
-            timeout_ms = if let Some(seconds) = arguments["timeout_seconds"]
-                .as_f64()
-                .filter(|value| *value > 0.0)
-            {
-                ((seconds * 1000.0).ceil() as u64)
-                    .saturating_add(5_000)
-                    .min(remaining_ms)
-                    .max(1)
-            } else {
-                remaining_ms
-            };
+            // span multiple minutes. Pass the full remaining turn wall budget
+            // so lead.rs can honor timeout_seconds for dedicated-seat helpers
+            // without prematurely cancelling a shared-endpoint helper that must
+            // finish before the Lead resumes.
+            timeout_ms = self.deadline_ms.saturating_sub(self.now_ms).max(1);
         } else {
             if let Some(seconds) = arguments["timeout_seconds"]
                 .as_f64()
