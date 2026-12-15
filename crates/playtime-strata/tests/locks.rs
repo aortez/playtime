@@ -118,6 +118,10 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             include_str!("../../../models/bird-basalt-nvfp4-v2.lock.json"),
             "44bde7030be2ea72df9ca7ada512fb4a94ed2ad7818a0b4b0be2cf7445a6542f",
         ),
+        (
+            include_str!("../../../models/bird-basalt-q5-256k-v1.lock.json"),
+            "78b92a1eae4c8884a837cf654e366e9fe8261ace5b7e5d6332d2d0537c4f30cd",
+        ),
     ] {
         let basalt = lock(text);
         assert_eq!(basalt.fingerprint().unwrap(), sha(fingerprint));
