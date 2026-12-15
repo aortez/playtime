@@ -1063,8 +1063,40 @@ fn shared_endpoint_helpers_defer_until_wait_events_and_run_strictly_serially() {
         assert_eq!(outcome["state"], "completed");
         assert_eq!(outcome["verified"], true);
         assert_eq!(outcome["cleanup_complete"], true);
+        assert_eq!(outcome["shared_endpoint"], true);
+        assert!(outcome["queued_ms"].as_u64().is_some());
+        let ht = &outcome["timing"];
+        assert!(ht["model_calls"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(
+            ht["model_work_ms"].as_u64().unwrap()
+                + ht["model_compaction_ms"].as_u64().unwrap()
+                + ht["model_handoff_ms"].as_u64().unwrap()
+                + ht["tool_ms"].as_u64().unwrap()
+                + ht["wait_events_ms"].as_u64().unwrap()
+                + ht["cleanup_ms"].as_u64().unwrap()
+                + ht["harness_ms"].as_u64().unwrap(),
+            ht["wall_ms"].as_u64().unwrap()
+        );
     }
     let summary = read_json(&run_dir.join("helpers-summary.json"));
     assert_eq!(summary["still_running"], 0);
     assert_eq!(summary["dispatched"], 2);
+    let helpers = summary["helpers"].as_array().unwrap();
+    assert_eq!(helpers.len(), 2);
+    assert!(helpers[1]["queued_ms"].as_u64().unwrap_or(0) > 0);
+    assert!(helpers[0]["timing"]["wall_ms"].as_u64().is_some());
+    let lead_result = read_json(&run_dir.join("worker-result.json"));
+    let lt = &lead_result["timing"];
+    assert!(lt["wait_events_calls"].as_u64().unwrap_or(0) >= 1);
+    assert!(lt["wait_events_ms"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        lt["model_work_ms"].as_u64().unwrap()
+            + lt["model_compaction_ms"].as_u64().unwrap()
+            + lt["model_handoff_ms"].as_u64().unwrap()
+            + lt["tool_ms"].as_u64().unwrap()
+            + lt["wait_events_ms"].as_u64().unwrap()
+            + lt["cleanup_ms"].as_u64().unwrap()
+            + lt["harness_ms"].as_u64().unwrap(),
+        lt["wall_ms"].as_u64().unwrap()
+    );
 }

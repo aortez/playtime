@@ -1015,8 +1015,8 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
     } else {
         TaskEffectsBackend::Standard(evidence_effects)
     }));
-    let live_progress =
-        matches!(kind, Kind::Worker | Kind::Lead).then(|| run_dir.join("live-progress.json"));
+    let live_progress = matches!(kind, Kind::Worker | Kind::Lead | Kind::Helper)
+        .then(|| run_dir.join("live-progress.json"));
     let mut completed = turn(
         session,
         prompt,
@@ -1027,6 +1027,8 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         live_progress.clone(),
     )
     .await?;
+    let mut total_timing = completed.timing.clone();
+    let mut total_known_tokens = completed.result.usage.known_generated_tokens;
     let mut rejected: Vec<Value> = Vec::new();
     // Contract and helper receipts always report repair turns. Read-only, worker,
     // and lead receipts report them only when the caller offered one, so other
@@ -1055,7 +1057,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                 reported,
                 &rejected,
                 bound(
-                    json!({"schema_version":1,"type":format!("{prefix}_failed"),"session_id":session_id,"reason":completed.result.reason,"cleanup":cleanup,"usage":completed.result.usage}),
+                    json!({"schema_version":1,"type":format!("{prefix}_failed"),"session_id":session_id,"reason":completed.result.reason,"cleanup":cleanup,"usage":completed.result.usage,"timing":total_timing}),
                 ),
             );
             if kind == Kind::Helper {
@@ -1094,7 +1096,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                         reported,
                         &rejected,
                         bound(
-                            json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"report_sha256":report_sha256}),
+                            json!({"schema_version":1,"type":"worker_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"status":report.status,"usage":completed.result.usage,"timing":total_timing,"report_sha256":report_sha256}),
                         ),
                     );
                     if kind == Kind::Lead
@@ -1150,6 +1152,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                                     "status": report.status,
                                     "claims_count": report.claims.len(),
                                     "usage": completed.result.usage,
+                                    "timing": total_timing,
                                     "report_sha256": report_sha256
                                 })),
                             ),
@@ -1181,7 +1184,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                         reported,
                         &rejected,
                         bound(
-                            json!({"schema_version":1,"type":"invocation_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"usage":completed.result.usage,"response_sha256":response_sha256}),
+                            json!({"schema_version":1,"type":"invocation_finished","session_id":session_id,"turn_id":turn_id,"cleanup":cleanup,"usage":completed.result.usage,"timing":total_timing,"response_sha256":response_sha256}),
                         ),
                     ),
                     session,
@@ -1230,7 +1233,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                 Kind::Worker | Kind::Lead => "worker_failed",
                 Kind::Readonly | Kind::Contract => "invocation_failed",
             };
-            let mut failure = json!({"schema_version":1,"type":fail_type,"session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage});
+            let mut failure = json!({"schema_version":1,"type":fail_type,"session_id":session_id,"turn_id":turn_id,"reason":rejection.reason,"cleanup":cleanup,"usage":completed.result.usage,"timing":total_timing});
             // A read-only invocation offered no repair turn keeps its original receipt.
             if reported {
                 failure["detail"] = rejection.detail.as_str().into();
@@ -1247,7 +1250,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             emit(&log, failure).await?;
             return Err(rejection.into());
         }
-        rejected.push(json!({"turn_id":turn_id,"reason":rejection.reason,"detail":rejection.detail,"cleanup":cleanup,"usage":completed.result.usage}));
+        rejected.push(json!({"turn_id":turn_id,"reason":rejection.reason,"detail":rejection.detail,"cleanup":cleanup,"usage":completed.result.usage,"timing":completed.timing}));
         let correction = match kind {
             Kind::Readonly => readonly::repair_request(&rejection),
             Kind::Helper => helper::repair_request(&rejection),
@@ -1264,6 +1267,9 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
             live_progress.clone(),
         )
         .await?;
+        total_known_tokens =
+            total_known_tokens.saturating_add(completed.result.usage.known_generated_tokens);
+        total_timing.merge(&completed.timing, total_known_tokens);
     };
     if let Some(turn_id) = result.get("turn_id").and_then(Value::as_str) {
         worker::save_long_work_artifacts(

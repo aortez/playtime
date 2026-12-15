@@ -877,6 +877,17 @@ fn non_finished_worker_turn_still_saves_verified_ledger_and_observed_counts() {
     assert_eq!(live["schema_version"], 1);
     assert!(live["model_calls"].as_u64().unwrap_or(0) >= 1);
     assert!(live["tool_calls"].as_u64().unwrap_or(0) >= 1);
+    assert!(live["timing"]["tool_ms"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        live["timing"]["model_work_ms"].as_u64().unwrap()
+            + live["timing"]["model_compaction_ms"].as_u64().unwrap()
+            + live["timing"]["model_handoff_ms"].as_u64().unwrap()
+            + live["timing"]["tool_ms"].as_u64().unwrap()
+            + live["timing"]["wait_events_ms"].as_u64().unwrap()
+            + live["timing"]["cleanup_ms"].as_u64().unwrap()
+            + live["timing"]["harness_ms"].as_u64().unwrap(),
+        live["timing"]["wall_ms"].as_u64().unwrap()
+    );
     assert_eq!(live["ledger"]["done"], 1);
     assert_eq!(live["ledger"]["open"], 1);
     assert_eq!(live["ledger"]["total"], 2);

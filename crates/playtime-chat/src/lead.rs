@@ -2,7 +2,11 @@
 //! plain-code-verified report inspection, deterministic claim diffing, and
 //! guaranteed process-tree cleanup.
 
-use crate::{Result, inplace, runtime::Effects, worker};
+use crate::{
+    Result, inplace,
+    runtime::{Effects, TurnTiming},
+    worker,
+};
 use async_trait::async_trait;
 use playtime_engine::{
     Effect, EffectKind, Outcome, ToolRequest, chat::ConversationConfig, execution::ToolProfile,
@@ -304,6 +308,14 @@ pub struct HelperOutcomeRecord {
     pub cleanup_complete: bool,
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_endpoint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_offset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_offset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_sha256: Option<String>,
@@ -311,6 +323,8 @@ pub struct HelperOutcomeRecord {
     pub diagnostics: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TurnTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_report: Option<Value>,
     pub scratch_dir: PathBuf,
@@ -337,6 +351,7 @@ struct QueuedHelper {
     label: Option<String>,
     expected_claim_ids: Vec<String>,
     wall_seconds: u64,
+    enqueued_offset_ms: u64,
     helper_dir: PathBuf,
     run_dir: PathBuf,
     state_dir: PathBuf,
@@ -420,7 +435,7 @@ impl<E> LeadEffects<E> {
                         .filter(|c| c.status == playtime_protocol::helper::ClaimStatus::Verified)
                         .count()
                 });
-                json!({
+                let mut entry = json!({
                     "helper_id": item.outcome.helper_id,
                     "seat": item.outcome.seat,
                     "label": item.outcome.label,
@@ -432,7 +447,20 @@ impl<E> LeadEffects<E> {
                     "claims_total": claims_total,
                     "claims_verified": claims_verified,
                     "diagnostics": item.outcome.diagnostics,
-                })
+                });
+                if let Some(shared) = item.outcome.shared_endpoint {
+                    entry["shared_endpoint"] = shared.into();
+                }
+                if let Some(queued_ms) = item.outcome.queued_ms {
+                    entry["queued_ms"] = queued_ms.into();
+                }
+                if let Some(usage) = &item.outcome.usage {
+                    entry["usage"] = usage.clone();
+                }
+                if let Some(timing) = &item.outcome.timing {
+                    entry["timing"] = json!(timing);
+                }
+                entry
             })
             .collect();
         json!({
@@ -595,6 +623,8 @@ impl<E> LeadEffects<E> {
         let run_dir = helper_dir.join("run");
         let state_dir = helper_dir.join("state");
         let scratch_dir = helper_dir.join("scratch");
+        let shared_endpoint = endpoints_match(&seat.endpoint, &self.lead_endpoint);
+        let enqueued_offset_ms = self.turn_start.elapsed().as_millis() as u64;
         if let Err(err) = (|| -> Result<()> {
             let dir = PrivateDirectory::open(&helper_dir, true)?;
             PrivateDirectory::open(&run_dir, true)?;
@@ -610,7 +640,9 @@ impl<E> LeadEffects<E> {
                 "expected_claim_ids": expected_claim_ids,
                 "wall_seconds": wall_seconds,
                 "scratch_dir": scratch_dir,
-                "started_offset_ms": self.turn_start.elapsed().as_millis() as u64,
+                "shared_endpoint": shared_endpoint,
+                "enqueued_offset_ms": enqueued_offset_ms,
+                "started_offset_ms": enqueued_offset_ms,
             });
             dir.write_new("dispatch.json", &serde_json::to_vec_pretty(&dispatch)?)?;
             Ok(())
@@ -618,7 +650,6 @@ impl<E> LeadEffects<E> {
             return json!({"error": format!("failed to prepare helper directory: {err}")});
         }
 
-        let shared_endpoint = endpoints_match(&seat.endpoint, &self.lead_endpoint);
         let spec = QueuedHelper {
             helper_id: helper_id.clone(),
             seat_name: seat_name.to_owned(),
@@ -626,6 +657,7 @@ impl<E> LeadEffects<E> {
             label: label.clone(),
             expected_claim_ids: expected_claim_ids.clone(),
             wall_seconds,
+            enqueued_offset_ms,
             helper_dir,
             run_dir,
             state_dir,
@@ -742,6 +774,10 @@ impl<E> LeadEffects<E> {
         let id_owned = spec.helper_id.clone();
         let cancel_watch = helper_cancel.clone();
 
+        let spawned_offset_ms = self.turn_start.elapsed().as_millis() as u64;
+        let queued_ms = spawned_offset_ms.saturating_sub(spec.enqueued_offset_ms);
+        let enqueued_offset_ms = spec.enqueued_offset_ms;
+
         let handle = tokio::spawn(async move {
             let started = Instant::now();
             let finished = watch_helper_process(
@@ -756,6 +792,10 @@ impl<E> LeadEffects<E> {
                 spec.state_dir,
                 spec.scratch_dir,
                 started,
+                shared_endpoint,
+                enqueued_offset_ms,
+                spawned_offset_ms,
+                queued_ms,
                 cancel_watch,
             )
             .await;
@@ -781,6 +821,7 @@ impl<E> LeadEffects<E> {
         state: HelperRunState,
         diagnostics: Option<String>,
     ) {
+        let now_offset_ms = self.turn_start.elapsed().as_millis() as u64;
         let outcome = HelperOutcomeRecord {
             helper_id: spec.helper_id.clone(),
             seat: spec.seat_name,
@@ -789,10 +830,15 @@ impl<E> LeadEffects<E> {
             verified: false,
             cleanup_complete: true,
             elapsed_ms: 0,
+            shared_endpoint: Some(true),
+            enqueued_offset_ms: Some(spec.enqueued_offset_ms),
+            spawned_offset_ms: None,
+            queued_ms: Some(now_offset_ms.saturating_sub(spec.enqueued_offset_ms)),
             exit_code: None,
             report_sha256: None,
             diagnostics,
             usage: None,
+            timing: None,
             compact_report: None,
             scratch_dir: spec.scratch_dir,
             run_dir: spec.run_dir,
@@ -831,6 +877,7 @@ impl<E> LeadEffects<E> {
             let helper_id = spec.helper_id.clone();
             let seat_name = spec.seat_name.clone();
             let label = spec.label.clone();
+            let enqueued_offset_ms = spec.enqueued_offset_ms;
             if let Err(err) = self.spawn_helper_process(spec, true) {
                 self.record_unstarted_outcome(
                     QueuedHelper {
@@ -846,6 +893,7 @@ impl<E> LeadEffects<E> {
                         label,
                         expected_claim_ids: Vec::new(),
                         wall_seconds: 10,
+                        enqueued_offset_ms,
                         helper_dir,
                         run_dir,
                         state_dir,
@@ -1409,6 +1457,10 @@ async fn watch_helper_process(
     state_dir: PathBuf,
     scratch_dir: PathBuf,
     started: Instant,
+    shared_endpoint: bool,
+    enqueued_offset_ms: u64,
+    spawned_offset_ms: u64,
+    queued_ms: u64,
     cancel: CancellationToken,
 ) -> FinishedHelper {
     let stdout = child.stdout.take();
@@ -1496,6 +1548,17 @@ async fn watch_helper_process(
         status.is_some() && !has_stale_fence && (result_json.is_none() || receipt_cleanup_complete);
 
     let usage = result_json.as_ref().and_then(|v| v.get("usage").cloned());
+    let timing: Option<TurnTiming> = result_json
+        .as_ref()
+        .and_then(|v| v.get("timing"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| {
+            fs::read(run_dir.join("live-progress.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.get("timing").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+        });
 
     let (state, verified, report_sha256, verified_report, diagnostics) = if was_cancelled {
         (
@@ -1574,10 +1637,15 @@ async fn watch_helper_process(
         verified,
         cleanup_complete,
         elapsed_ms,
+        shared_endpoint: Some(shared_endpoint),
+        enqueued_offset_ms: Some(enqueued_offset_ms),
+        spawned_offset_ms: Some(spawned_offset_ms),
+        queued_ms: Some(queued_ms),
         exit_code,
         report_sha256,
         diagnostics,
         usage,
+        timing,
         compact_report,
         scratch_dir,
         run_dir,
