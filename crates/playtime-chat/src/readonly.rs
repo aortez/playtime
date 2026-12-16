@@ -131,10 +131,58 @@ pub fn configure(
     Ok(config)
 }
 
+/// Check role-specific cross-field invariants that JSON Schema alone cannot
+/// express, so Playtime's bounded repair turn can fix them immediately instead
+/// of letting the caller reject an otherwise complete read-only run.
+fn validate_role_invariants(role: Role, value: &Value) -> std::result::Result<(), String> {
+    if role == Role::Reviewer
+        && let Some(status) = value.get("status").and_then(Value::as_str)
+        && let Some(findings) = value.get("findings").and_then(Value::as_array)
+        && let Some(blockers) = value.get("blockers").and_then(Value::as_array)
+    {
+        match status {
+            "approved" if !findings.is_empty() || !blockers.is_empty() => {
+                return Err(
+                    "status \"approved\" requires both \"findings\" and \"blockers\" to be empty arrays []; \
+move any non-blocking notes or suggestions into \"summary\" only, or change \"status\" to \"changes_requested\" if changes are actually required"
+                        .into(),
+                );
+            }
+            "changes_requested" if findings.is_empty() || !blockers.is_empty() => {
+                return Err(
+                    "status \"changes_requested\" requires at least one entry in \"findings\" and an empty \"blockers\" array []"
+                        .into(),
+                );
+            }
+            "blocked" if blockers.is_empty() || !findings.is_empty() => {
+                return Err(
+                    "status \"blocked\" requires at least one entry in \"blockers\" and an empty \"findings\" array []"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Save the exact model text first, then validate it. A rejection is returned
 /// for the caller's explicit repair policy. Nothing here repairs output, replays
 /// tools or turns a model decision into action authority.
 pub fn save_response(
+    response: &str,
+    records: &PrivateDirectory,
+    raw_name: &str,
+    contract: &Contract,
+) -> Result<std::result::Result<String, Rejection>> {
+    save_response_for_role(Role::Setup, response, records, raw_name, contract)
+}
+
+/// Same as `save_response`, also enforcing role-specific cross-field invariants
+/// (such as `reviewer` `status`/`findings`/`blockers` agreement) before saving
+/// `response.json` so a caller-enabled repair turn can correct mismatches.
+pub fn save_response_for_role(
+    role: Role,
     response: &str,
     records: &PrivateDirectory,
     raw_name: &str,
@@ -150,6 +198,9 @@ pub fn save_response(
         Ok(value) => value,
         Err(error) => return Ok(Err(Rejection::new("invalid_output", error))),
     };
+    if let Err(error) = validate_role_invariants(role, &validated) {
+        return Ok(Err(Rejection::new("invalid_output", error)));
+    }
     let bytes = serde_json::to_vec(&validated)?;
     records.write_new("response.json", &bytes)?;
     Ok(Ok(digest(&bytes)))
@@ -362,5 +413,66 @@ mod tests {
             assert!(!root.join("response.json").exists());
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+    #[test]
+    fn reviewer_save_response_rejects_verdict_findings_mismatch_for_repair() {
+        let review_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "summary", "findings", "blockers"],
+            "properties": {
+                "status": {"type": "string", "enum": ["approved", "changes_requested", "blocked"]},
+                "summary": {"type": "string"},
+                "findings": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        let contract = contract(review_schema).unwrap();
+        for bad in [
+            r#"{"status":"approved","summary":"ok","findings":["F1"],"blockers":[]}"#,
+            r#"{"status":"approved","summary":"ok","findings":[],"blockers":["B1"]}"#,
+            r#"{"status":"changes_requested","summary":"fix","findings":[],"blockers":[]}"#,
+            r#"{"status":"changes_requested","summary":"fix","findings":["F1"],"blockers":["B1"]}"#,
+            r#"{"status":"blocked","summary":"no","findings":[],"blockers":[]}"#,
+            r#"{"status":"blocked","summary":"no","findings":["F1"],"blockers":["B1"]}"#,
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "reviewer-inv-bad-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let rej = save_response_for_role(
+                Role::Reviewer,
+                bad,
+                &records,
+                "response.raw.txt",
+                &contract,
+            )
+            .unwrap()
+            .expect_err("mismatched verdict/findings/blockers must reject");
+            assert_eq!(rej.reason, "invalid_output");
+            assert!(!root.join("response.json").exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        let root = std::env::temp_dir().join(format!(
+            "reviewer-inv-ok-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let records = PrivateDirectory::open(&root, true).unwrap();
+        let ok = r#"{"status":"approved","summary":"all good; advisory tip here","findings":[],"blockers":[]}"#;
+        let sha = save_response_for_role(
+            Role::Reviewer,
+            ok,
+            &records,
+            "response.repair-1.raw.txt",
+            &contract,
+        )
+        .unwrap()
+        .expect("consistent approved verdict passes");
+        assert_eq!(
+            sha,
+            digest(&records.read("response.json", MAX_RESPONSE as u64).unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

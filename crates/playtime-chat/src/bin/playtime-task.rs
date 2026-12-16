@@ -1177,7 +1177,8 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
                     Err(rejection) => Err(rejection),
                 }
             }
-            Kind::Readonly => readonly::save_response(
+            Kind::Readonly => readonly::save_response_for_role(
+                args.role,
                 &response,
                 &records,
                 &raw,
@@ -1212,7 +1213,7 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         let mut repair = (rejected.len() as u32) < args.repair_turns && !cancel.is_cancelled();
         // The caller stops the worker at its deadline, so a repair turn that
         // couldn't use its whole wall budget and clean up first never starts.
-        let repair_needed = if matches!(kind, Kind::Worker | Kind::Lead) {
+        let repair_needed = if matches!(kind, Kind::Worker | Kind::Lead | Kind::Readonly) {
             Duration::from_secs(args.wall_seconds.min(60))
         } else {
             Duration::from_secs(args.wall_seconds)
