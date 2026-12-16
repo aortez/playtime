@@ -88,6 +88,7 @@
       "helper": ".local/lib/codex-basalt/basalt-session.py",
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
+      "drafting": "dspark8",
       "model_lock": "bird-basalt-deepseek-1214-v1.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65

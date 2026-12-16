@@ -213,7 +213,7 @@ def stop_process(process, grace):
             process.wait(timeout=launch_protocol.KILL_GRACE)
 
 
-def check_ready(ready, lock):
+def check_ready(ready, lock, preset=None):
     identity = lock["identity"]
     if identity.get("service") == "llama_server":
         expected = {"model": identity["model"], "context": identity["context_tokens"],
@@ -221,8 +221,9 @@ def check_ready(ready, lock):
         if {key: ready.get(key) for key in expected} != expected:
             raise HostError("mismatch", "llama-server returned a different model, context or slot count")
         return
-    if identity.get("service") == "basalt":
-        drafting = "mtp8"
+    is_basalt = identity.get("service") == "basalt"
+    if is_basalt:
+        drafting = (preset or {}).get("drafting", "mtp8")
     elif lock.get("host", {}).get("quantization", "").startswith("STRATA_"):
         drafting = "off"
     else:
@@ -230,7 +231,7 @@ def check_ready(ready, lock):
     slots = ready.get("engine_slots", ready.get("parallel"))
     clients = ready.get("parallel")
     basalt_slots_bad = (
-        drafting == "mtp8"
+        is_basalt
         and (
             slots != lock["identity"]["parallel"]
             or not isinstance(clients, int)
@@ -654,7 +655,7 @@ def session(preset, profile, args, launch=None, signals=None, hold=None):
             if time.monotonic() >= deadline:
                 raise HostError("startup_timeout", "owned model startup deadline exceeded")
             time.sleep(.1)
-        check_ready(ready, lock)
+        check_ready(ready, lock, preset)
         model_ready_seconds = time.monotonic() - started_at
         mode = "full hashing" if full_verify else "reuse hashes of unchanged files"
         log(f"model ready in {model_ready_seconds:.1f}s; verifying artifacts ({mode})…")
