@@ -25,6 +25,7 @@ const CHECKPOINT_MS: u64 = 80000;
 pub const LIFECYCLE_MS: u64 = 20000;
 const MODEL_BYTES: u64 = 4 * 1024 * 1024;
 const CHUNK_BYTES: u64 = 512 * 1024;
+const MAX_LENGTH_RECOVERY_NUDGES: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -115,6 +116,7 @@ pub struct Controller<I: IdSource> {
     finished: bool,
     active_helpers: BTreeSet<String>,
     active_helper_nudges: u8,
+    length_recovery_nudges: u8,
     reason: Option<StopReason>,
     diagnostics: Vec<String>,
     result: Option<RunResult>,
@@ -361,6 +363,7 @@ impl<I: IdSource> Controller<I> {
             finished: false,
             active_helpers: BTreeSet::new(),
             active_helper_nudges: 0,
+            length_recovery_nudges: 0,
             reason: None,
             diagnostics: Vec::new(),
             result: None,
@@ -1282,6 +1285,29 @@ impl<I: IdSource> Controller<I> {
             if finish_reason == Some("length") && self.remaining_tokens() == 0 {
                 self.diagnostic("turn generated-token budget exhausted before normal completion; partial output is retained in observations");
                 self.stop(StopReason::TokenLimit);
+                return;
+            }
+            if finish_reason == Some("length")
+                && self.remaining_tokens() > 0
+                && !self.log_exhausted
+                && self.length_recovery_nudges < MAX_LENGTH_RECOVERY_NUDGES
+            {
+                self.length_recovery_nudges += 1;
+                let had_tool_calls = response.message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty());
+                self.emit(
+                    "incomplete_response_nudge",
+                    json!({
+                        "call": request.call,
+                        "nudge": self.length_recovery_nudges,
+                        "had_tool_calls": had_tool_calls,
+                    }),
+                );
+                self.policy.push_user_notice(
+                    "Harness notice: your previous response hit the per-call token limit (`length`) and was discarded without executing any partial tool call. \
+Keep your thinking concise and either split the action into a smaller tool call (for example, write large content in smaller steps or via a concise script) or return a compact final JSON report.",
+                );
                 return;
             }
             self.diagnostic("chat requires explicit normal completion; partial output is retained in observations");

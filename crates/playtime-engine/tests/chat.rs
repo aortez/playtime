@@ -223,25 +223,46 @@ fn earlier_follow_up_constraints_are_included_when_they_eventually_compact() {
 
 #[test]
 fn partial_or_empty_replies_and_uncertain_cleanup_are_not_resumable() {
-    for (message, finish, reason) in [
+    for (message, finish, reason, repeat) in [
         (
             json!({"role":"assistant", "content":"partial"}),
             "length",
             StopReason::IncompleteModelResponse,
+            3,
         ),
         (
             json!({"role":"assistant", "content":""}),
             "stop",
             StopReason::InvalidCompletion,
+            1,
         ),
         (
             json!({"role":"assistant", "tool_calls":[{"function":{"name":"exec", "arguments":{"command":"must-not-run"}}}]}),
             "length",
             StopReason::IncompleteModelResponse,
+            3,
         ),
     ] {
         let mut chat = Chat::new(config(), None, "Fix it.", 0);
-        chat.response(message, finish);
+        for attempt in 0..repeat {
+            chat.response(message.clone(), finish);
+            if attempt + 1 < repeat {
+                // Bounded length-truncation recovery never executes partial tool calls
+                // and asks the model for a smaller/concise response.
+                assert_eq!(chat.controller.terminal_decision(), None);
+                assert!(matches!(
+                    chat.controller.pending().unwrap().kind,
+                    EffectKind::Model(_)
+                ));
+                let last_user = chat
+                    .request()
+                    .messages
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                assert!(last_user.contains("per-call token limit (`length`)"));
+            }
+        }
         assert_eq!(chat.controller.terminal_decision(), Some(reason));
         assert!(matches!(
             chat.controller.pending().unwrap().kind,
@@ -249,12 +270,37 @@ fn partial_or_empty_replies_and_uncertain_cleanup_are_not_resumable() {
         ));
         chat.complete(Outcome::Cleaned(vec![]));
         assert!(chat.controller.conversation_checkpoint().is_none());
-        assert_eq!(chat.controller.usage().known_generated_tokens(), 10);
+        assert_eq!(
+            chat.controller.usage().known_generated_tokens(),
+            10 * repeat as u64
+        );
     }
     let mut chat = Chat::new(config(), None, "Fix it.", 0);
     chat.response(json!({"role":"assistant", "content":"Done."}), "stop");
     chat.complete(Outcome::Cleaned(vec!["process still running".into()]));
     assert!(chat.controller.conversation_checkpoint().is_none());
+}
+
+#[test]
+fn length_truncated_response_recovers_via_bounded_nudge_without_running_partial_tools() {
+    let mut chat = Chat::new(config(), None, "Write report.", 0);
+    // Truncated tool call must be discarded, never executed.
+    chat.response(
+        json!({"role":"assistant", "tool_calls":[{"id":"t1","function":{"name":"exec", "arguments":{"command":"must-not-run"}}}]}),
+        "length",
+    );
+    assert_eq!(chat.controller.terminal_decision(), None);
+    assert!(matches!(
+        chat.controller.pending().unwrap().kind,
+        EffectKind::Model(_)
+    ));
+    assert!(
+        chat.records
+            .iter()
+            .any(|r| r.kind == "incomplete_response_nudge")
+    );
+    let checkpoint = chat.final_reply("Recovered with a concise answer.");
+    config().validate_checkpoint(&checkpoint).unwrap();
 }
 
 #[test]
