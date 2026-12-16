@@ -50,7 +50,7 @@ Requirements:
 - Only list a ledger ID under `## Items done` if its status in the pinned `## Ledger` is already `done`; never move an `open`, `in_progress`, or `blocked` ledger ID into `## Items done`.
 - Never list or mention a `done` ledger ID under `## Open items` or `## Work in progress` (not even in a parenthetical note saying it is closed; write simply `none` when a section is empty); closed items stay only under `## Items done`.
 - Under `## Work in progress`, include the owner when known, do not mark actions already completed in retained recent exchanges as still pending, and preserve exact observed evidence citations (`ref:...`, `read:...`, `file:...`, `commit:...`) already obtained so the agent can close the item via `update_ledger` without repeating reads or commands.
-- Under `## Items done`, cite only exact verified evidence observed in the run (`ref:...`, `read:...`, `file:...`, `commit:...`, or exact commands that exited 0). Do not invent files, tests, or commits.
+- Under `## Items done`, cite only verified evidence already on the pinned Ledger or observed in this session (`ref:<exit_0_tool_log>`, `ref:<verified_helper_id>`, `read:<path_from_read_file>`, `file:<path_from_write_file>`, `commit:<sha>`). Never cite a `ref:tool-...json` from a non-zero `exec` (such as `grep` exit 1), never put `file:` or `read:` prefixes on helper scratch files or files inspected only via `exec` (write plain filenames without `file:`/`read:` prefix instead), and do not invent files, tests, or commits.
 - Keep `## Settled results` and `## Open questions` concrete and concise; use `none` when a section has no entries.
 - Do not call tools. Reply with the structured summary only.";
 
@@ -370,18 +370,25 @@ impl ObservedEvidence {
         if original.get("error").is_some() {
             return;
         }
+        let record_ev_ref = |refs: &mut BTreeSet<String>| {
+            if let Some(ev_ref) = original.get("evidence_log_path").and_then(Value::as_str) {
+                insert_bounded(refs, ev_ref.trim().to_owned());
+            }
+        };
         match tool_name {
             "read_file" => {
                 if let Some(path) = arguments.get("path").and_then(Value::as_str) {
                     let norm = normalize_file_path(path);
                     insert_bounded(&mut self.files_read, norm);
                 }
+                record_ev_ref(&mut self.evidence_refs);
             }
             "write_file" => {
                 if let Some(path) = arguments.get("path").and_then(Value::as_str) {
                     let norm = normalize_file_path(path);
                     insert_bounded(&mut self.files_written, norm);
                 }
+                record_ev_ref(&mut self.evidence_refs);
             }
             "exec" => {
                 let exit_code = original.get("exit_code").and_then(Value::as_i64);
@@ -394,10 +401,7 @@ impl ObservedEvidence {
                         let norm = normalize_command(cmd);
                         insert_bounded(&mut self.passed_commands, norm);
                     }
-                    if let Some(ev_ref) = original.get("evidence_log_path").and_then(Value::as_str)
-                    {
-                        insert_bounded(&mut self.evidence_refs, ev_ref.trim().to_owned());
-                    }
+                    record_ev_ref(&mut self.evidence_refs);
                     for key in ["stdout", "stderr", "output"] {
                         if let Some(out) = original.get(key).and_then(Value::as_str) {
                             for sha in extract_commits_from_output(out) {
@@ -408,6 +412,7 @@ impl ObservedEvidence {
                 }
             }
             "wait_events" => {
+                record_ev_ref(&mut self.evidence_refs);
                 if let Some(events) = original.get("events").and_then(Value::as_array) {
                     for ev in events {
                         if ev.get("verified").and_then(Value::as_bool) == Some(true)
@@ -420,12 +425,16 @@ impl ObservedEvidence {
                 }
             }
             "read_helper_report" => {
+                record_ev_ref(&mut self.evidence_refs);
                 if original.get("verified").and_then(Value::as_bool) == Some(true)
                     && let Some(id) = original.get("helper_id").and_then(Value::as_str)
                     && !id.trim().is_empty()
                 {
                     insert_bounded(&mut self.evidence_refs, id.trim().to_owned());
                 }
+            }
+            "diff_helper_claims" => {
+                record_ev_ref(&mut self.evidence_refs);
             }
             _ => {}
         }
@@ -1126,7 +1135,7 @@ pub fn format_summary_repair_feedback(
     }
     if !report.unverified_evidence.is_empty() {
         problems.push(format!(
-            "Unverified evidence citations under `## Items done`: {}. Cite only observed session evidence (`ref:<evidence_log_path>`, `read:<path>`, `file:<path>`, `cmd:<exit_0_command>`, or `commit:<sha>`), or remove unbacked claims.",
+            "Unverified evidence citations under `## Items done`: {}. Delete or rewrite every listed token: `ref:tool-...json` is valid only for exit-0 `exec` or successful controller tool logs (never non-zero `exec` such as `grep` exit 1); `file:<path>` is valid only for files written via `write_file` in this session; `read:<path>` is valid only for files read via `read_file` in this session. For helper scratch files or `exec`-inspected files, remove the `file:`/`read:` prefix (write the plain filename alongside `ref:<helper_id>` or an exit-0 `ref:...`), or keep only the verified citations already on the pinned Ledger.",
             report.unverified_evidence.join(", ")
         ));
     }
@@ -1463,5 +1472,80 @@ mod tests {
 - none";
         let report = check_structured_summary(summary, Some(&state));
         assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn successful_non_exec_tool_logs_are_citable_while_nonzero_exec_stays_rejected() {
+        let mut state = sample_state();
+        state.observed.observe_tool_result(
+            "read_file",
+            &json!({"path": "src/lib.rs"}),
+            &json!({"content": "ok", "evidence_log_path": "tool-aaa11111-05.json"}),
+        );
+        state.observed.observe_tool_result(
+            "diff_helper_claims",
+            &json!({"left_helper_id": "helper-001", "right_helper_id": "helper-002"}),
+            &json!({"matched_claim_ids": ["C1"], "evidence_log_path": "tool-aaa11111-12.json"}),
+        );
+        state.observed.observe_tool_result(
+            "exec",
+            &json!({"command": "grep missing file.txt"}),
+            &json!({"exit_code": 1, "timed_out": false, "evidence_log_path": "tool-aaa11111-29.json"}),
+        );
+        assert!(
+            state
+                .observed
+                .evidence_refs
+                .contains("tool-aaa11111-05.json")
+        );
+        assert!(
+            state
+                .observed
+                .evidence_refs
+                .contains("tool-aaa11111-12.json")
+        );
+        assert!(
+            !state
+                .observed
+                .evidence_refs
+                .contains("tool-aaa11111-29.json")
+        );
+        state
+            .apply_update(&LedgerUpdateRequest {
+                id: "L1".into(),
+                status: LedgerStatus::Done,
+                title: None,
+                owner: None,
+                evidence: vec![
+                    "ref:tool-aaa11111-05.json".into(),
+                    "ref:tool-aaa11111-12.json".into(),
+                ],
+                notes: None,
+            })
+            .unwrap();
+        let bad_summary = "\
+## Rules in force
+- SR1, SR2
+## Open items
+- L2: pending
+## Items done
+- L1: ref:tool-aaa11111-05.json ref:tool-aaa11111-12.json ref:tool-aaa11111-29.json file:helper-scratch.txt
+## Work in progress
+- none
+## Settled results
+- none
+## Open questions
+- none
+## Free notes
+- none";
+        let report = check_structured_summary(bad_summary, Some(&state));
+        assert!(!report.ok);
+        assert_eq!(
+            report.unverified_evidence,
+            vec!["ref:tool-aaa11111-29.json", "file:helper-scratch.txt"]
+        );
+        let feedback = format_summary_repair_feedback(&report, false, false);
+        assert!(feedback.contains("non-zero `exec`"));
+        assert!(feedback.contains("remove the `file:`/`read:` prefix"));
     }
 }
