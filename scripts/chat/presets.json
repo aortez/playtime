@@ -75,7 +75,20 @@
       "helper": ".local/lib/codex-basalt/basalt-session.py",
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
-      "model_lock": "bird-basalt-q5-256k-v1.lock.json",
+      "model_lock": "bird-basalt-q5-256k-v2.lock.json",
+      "startup_timeout": 450,
+      "cleanup_timeout": 65
+    },
+    "bird-basalt-deepseek-1214": {
+      "host": "oldman@oldman-bird.local",
+      "ssh_options": [
+        "-i",
+        "~/.ssh/id_ed25519_oldman_bird_codex"
+      ],
+      "helper": ".local/lib/codex-basalt/basalt-session.py",
+      "state_parent": ".local/state/codex-basalt",
+      "port": 8082,
+      "model_lock": "bird-basalt-deepseek-1214-v1.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },

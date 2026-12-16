@@ -176,7 +176,10 @@ def verify_basalt(root, expected_host, full=False):
     if environment.get("CUDA_VISIBLE_DEVICES") != session["gpu_uuid"]:
         raise RuntimeError("Basalt selected a different GPU")
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
-    sources = [Path(model["model"]), release / "requirements.txt"]
+    deps = [release / name for name in ("requirements.txt", "pyproject.toml", "uv.lock") if (release / name).is_file()]
+    if not deps:
+        raise RuntimeError("Basalt release is missing dependency manifest")
+    sources = [Path(model["model"]), *deps]
     sources += sorted(p for directory in (release / "serve", release / "tools") for p in directory.rglob("*")
                       if p.is_file() and p.suffix in (".py", ".jinja"))
     artifacts = [hashes.hash_file(p, reusable=p.suffix == ".basalt") for p in sorted(sources)]

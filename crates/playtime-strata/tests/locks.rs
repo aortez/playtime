@@ -122,6 +122,14 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             include_str!("../../../models/bird-basalt-q5-256k-v1.lock.json"),
             "78b92a1eae4c8884a837cf654e366e9fe8261ace5b7e5d6332d2d0537c4f30cd",
         ),
+        (
+            include_str!("../../../models/bird-basalt-q5-256k-v2.lock.json"),
+            "fd28c7691817be372b916b96c2cde2c542a2e8ea793f1a0f69f1cf7b29e68fc8",
+        ),
+        (
+            include_str!("../../../models/bird-basalt-deepseek-1214-v1.lock.json"),
+            "163fd3fde12ed56d461f1f0a5eba4303ff88487a8f6d537b375e7f7ab274e33b",
+        ),
     ] {
         let basalt = lock(text);
         assert_eq!(basalt.fingerprint().unwrap(), sha(fingerprint));

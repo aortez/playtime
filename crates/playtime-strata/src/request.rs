@@ -322,6 +322,9 @@ fn responses_body(
         "penalty_last_n":settings.penalty_last_n, "seed":request.sampling_seed});
     if lock.identity.service == Service::Basalt {
         body["relaxed_drafting"] = json!(false);
+        if !matches!(lock.identity.engine.as_str(), "0.4.1" | "0.7.3") {
+            body["reasoning"]["summary"] = json!("none");
+        }
     }
     body
 }
