@@ -97,6 +97,22 @@ fn strata_locks_pin_their_server_release_and_keep_earlier_sessions_resumable() {
     let mut ultra_wrong_manifest = mario_ultra.clone();
     ultra_wrong_manifest.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
     assert!(ultra_wrong_manifest.validate().is_err());
+
+    // Mario Strata 0.1.73/0.1.79 v1 lock for Unsloth UD-IQ4_XS-v31 (4-shard GGUF).
+    let mario_unsloth = lock(include_str!(
+        "../../../models/mario-strata-unsloth-iq4-v1.lock.json"
+    ));
+    assert!(mario_unsloth.validate().is_ok());
+    assert_eq!(
+        mario_unsloth.fingerprint().unwrap(),
+        sha("9eb7ca93123e09f83346242fc0710ecfc2b8b5f214984b914a88a3ed2ef029ce")
+    );
+    let mut unsloth_wrong_engine = mario_unsloth.clone();
+    unsloth_wrong_engine.identity.engine = "0.1.58".into();
+    assert!(unsloth_wrong_engine.validate().is_err());
+    let mut unsloth_wrong_manifest = mario_unsloth.clone();
+    unsloth_wrong_manifest.host.server_release_manifest_sha256 = Some(sha(&"1".repeat(64)));
+    assert!(unsloth_wrong_manifest.validate().is_err());
 }
 
 #[test]

@@ -611,6 +611,18 @@ class LlamaVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'outside ~/.local/share/basalt'):
             verifier.basalt_release(outside, home=self.root)
 
+    def test_split_gguf_shards_expands_all_siblings_and_rejects_missing(self):
+        single = self.root / 'single.gguf'
+        single.write_bytes(b's')
+        self.assertEqual(verifier.split_gguf_shards(single), [single])
+        shards = [self.root / f'Model-UD-IQ4_XS-{i:05d}-of-00003.gguf' for i in range(1, 4)]
+        for s in shards:
+            s.write_bytes(b'shard')
+        self.assertEqual(verifier.split_gguf_shards(shards[0]), shards)
+        shards[2].unlink()
+        with self.assertRaisesRegex(RuntimeError, 'missing GGUF shard'):
+            verifier.split_gguf_shards(shards[0])
+
 
 if __name__ == '__main__':
     unittest.main()

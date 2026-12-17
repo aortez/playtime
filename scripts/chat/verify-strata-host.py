@@ -401,6 +401,23 @@ def verify_llama(root, expected_host, full=False):
     return report
 
 
+def split_gguf_shards(path):
+    """Expand a shard-1 split GGUF path into all verified sibling shard files."""
+    match = re.match(r"^(.*)-00001-of-(\d{5})\.gguf$", path.name)
+    if not match:
+        return [path]
+    prefix, total = match.group(1), int(match.group(2))
+    if total < 2:
+        return [path]
+    shards = []
+    for index in range(1, total + 1):
+        shard = path.with_name(f"{prefix}-{index:05d}-of-{total:05d}.gguf")
+        if not shard.is_file():
+            raise RuntimeError(f"missing GGUF shard: {shard}")
+        shards.append(shard)
+    return shards
+
+
 def verify(root, expected_host, full=False):
     if (root / "llama-session.json").exists():
         return verify_llama(root, expected_host, full)
@@ -445,10 +462,12 @@ def verify(root, expected_host, full=False):
             path = Path(argv[argv.index(flag) + 1])
             if not path.exists():
                 raise RuntimeError(f"missing artifact: {path}")
-            sources.update([path] if path.is_file() else (p for p in path.rglob("*") if p.is_file()))
+            sources.update(split_gguf_shards(path) if path.is_file() else (p for p in path.rglob("*") if p.is_file()))
     if q4_lite:
         strata_experts, quantization = qwen4_strata_metadata(Path(native))
         sources.add(strata_experts)
+    elif "ud-iq4_xs" in config.get("model_name", "").lower():
+        quantization = "UD-IQ4_XS"
     else:
         quantization = "TQ2_0"
     artifacts = [hashes.hash_file(path, reusable=True) for path in sorted(sources)]
