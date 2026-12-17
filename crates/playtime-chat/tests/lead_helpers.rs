@@ -563,10 +563,25 @@ fn lead_runs_parallel_helpers_verifies_claims_repairs_diffs_and_updates_ledger()
     assert_eq!(helpers_summary["still_running"], 0);
     assert_eq!(helpers_summary["helpers"].as_array().unwrap().len(), 2);
 
-    // Carson's receipt records exactly 1 repair turn used.
+    // Carson's receipt records exactly 1 repair turn used, and top-level usage
+    // aggregates initial + repair turns to match merged timing.
     let carson_result = read_json(&run_dir.join("helpers/helper-002/run/helper-result.json"));
     assert_eq!(carson_result["type"], "helper_finished");
     assert_eq!(carson_result["repair_turns_used"], 1);
+    let rejected_tokens = carson_result["rejected"][0]["usage"]["known_generated_tokens"]
+        .as_u64()
+        .unwrap();
+    let total_tokens = carson_result["usage"]["known_generated_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        total_tokens > rejected_tokens,
+        "merged usage ({total_tokens}) must exceed rejected turn usage ({rejected_tokens})"
+    );
+    assert_eq!(
+        helpers_summary["helpers"][1]["usage"]["known_generated_tokens"],
+        carson_result["usage"]["known_generated_tokens"]
+    );
     // Nash's dispatch received the full 180s seat wall budget (not clamped to 90s command cap).
     let nash_dispatch = read_json(&run_dir.join("helpers/helper-001/dispatch.json"));
     assert_eq!(nash_dispatch["wall_seconds"], 180);
