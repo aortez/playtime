@@ -1,11 +1,12 @@
 use playtime_core::{CommonLimits, StopReason};
 use playtime_engine::{
     compaction::{CompactionSettings, summary_transcript},
-    conversation::{Budget, ContextPolicy, ContextWindow, History, Plan},
+    conversation::{Budget, ContextPolicy, ContextWindow, DeferralReason, History, Plan},
 };
 use serde_json::{Value, json};
 
 /// A standalone caller's history, with no experiment configuration or archive.
+#[derive(Clone)]
 struct Chat {
     root: Vec<Value>,
     exchanges: Vec<Vec<Value>>,
@@ -164,8 +165,28 @@ fn a_caller_cannot_plan_a_summary_without_budget_for_continued_work() {
     let before = chat.work_messages();
     let mut remaining = budget();
     remaining.remaining_tokens = 128 + 512 - 1;
+    // Past only the preference trigger with context headroom left, work defers
+    // compaction so the caller can wrap up instead of stopping early.
     assert!(matches!(
         policy().plan(&chat, &ContextWindow::default(), remaining),
+        Plan::Work {
+            deferred: Some(deferred),
+            ..
+        } if deferred.reason == DeferralReason::TokenBudget
+    ));
+    // Once context reaches the hard fit boundary, a summary is mandatory and
+    // must stop with TokenLimit when budget cannot cover summary + continued work.
+    let mut full_chat = chat.clone();
+    full_chat.exchanges.extend((3..6).map(|index| {
+        vec![
+            json!({"role":"assistant", "tool_calls":[{
+                "function":{"name":"read_file", "arguments":{"path":format!("part-{index}")}}
+            }]}),
+            json!({"role":"tool", "tool_name":"read_file", "content":"x".repeat(2800)}),
+        ]
+    }));
+    assert!(matches!(
+        policy().plan(&full_chat, &ContextWindow::default(), remaining),
         Plan::Stop {
             reason: StopReason::TokenLimit,
             detail: Some(_)

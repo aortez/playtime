@@ -43,8 +43,24 @@ pub struct Estimate {
     pub basis: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferralReason {
+    WallBudget,
+    TokenBudget,
+}
+
+impl DeferralReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WallBudget => "wall_budget",
+            Self::TokenBudget => "token_budget",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeferredSummary {
+    pub reason: DeferralReason,
     pub expected_ms: u64,
     pub work: Estimate,
     pub projected_tokens: u64,
@@ -116,6 +132,24 @@ impl ContextPolicy {
 
     pub(crate) fn recent_exchanges(&self) -> u8 {
         self.settings.recent_exchanges
+    }
+
+    /// Remaining generated-token threshold below which long conversation turns
+    /// receive a one-shot wind-down notice before hitting the compaction token
+    /// cliff (`summary_tokens + tokens_per_call`) or exhausting the turn budget.
+    pub(crate) fn token_wind_down_threshold(&self) -> u64 {
+        let per_call = self.limits.tokens_per_call.get();
+        let total = self.limits.generated_tokens.get();
+        if total < per_call.saturating_mul(4) {
+            return per_call;
+        }
+        let reserve = self
+            .settings
+            .summary_tokens
+            .get()
+            .saturating_add(per_call.saturating_mul(2));
+        let pct = total / 10;
+        reserve.max(pct).min(total / 4).max(per_call)
     }
 
     pub(crate) fn summary_messages_fit(
@@ -190,7 +224,26 @@ impl ContextPolicy {
                 return Plan::Work {
                     messages,
                     deferred: Some(DeferredSummary {
+                        reason: DeferralReason::WallBudget,
                         expected_ms,
+                        work,
+                        projected_tokens: projected,
+                        summary,
+                    }),
+                };
+            }
+            if budget.remaining_tokens
+                < self
+                    .settings
+                    .summary_tokens
+                    .get()
+                    .saturating_add(self.limits.tokens_per_call.get())
+            {
+                return Plan::Work {
+                    messages,
+                    deferred: Some(DeferredSummary {
+                        reason: DeferralReason::TokenBudget,
+                        expected_ms: 0,
                         work,
                         projected_tokens: projected,
                         summary,

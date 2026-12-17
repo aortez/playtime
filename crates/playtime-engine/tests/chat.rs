@@ -766,3 +766,142 @@ fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
         Some(StopReason::AgentFinished)
     );
 }
+
+#[test]
+fn token_wind_down_warns_before_compaction_cliff_and_allows_checkpoint() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 50,
+        recent_exchanges: 2,
+        summary_tokens: 4_096.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Run long bounded investigation.", 0);
+    // Spend 136,000 tokens over 17 calls (remaining 27,840 > wind-down 20,480),
+    // then 8,000 more on call 18 -> remaining 19,840 (above compaction cliff
+    // 12,288, below wind-down threshold 20,480).
+    for idx in 0..18 {
+        chat.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("c{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+                done: true,
+                generated_tokens: Some(8_000),
+                prompt_tokens: Some(4_000 + idx * 400),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        if idx < 17 {
+            let next = chat.request();
+            assert_eq!(next.messages.last().unwrap()["role"], "tool");
+        }
+    }
+    let warned = chat.request();
+    assert_eq!(warned.purpose, RequestPurpose::Work);
+    assert_eq!(warned.maximum_tokens, 8_192);
+    let notice = warned.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn token budget notice: 19840 of 163840 generated tokens remain")
+            && text.contains("Stop starting new exploratory checks"),
+        "{text}"
+    );
+    // One wrap-up tool call (e.g. update_ledger) does not duplicate the notice.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"wrap","function":{"name":"read_file","arguments":{"path":"ledger.json"}}}]}),
+            done: true,
+            generated_tokens: Some(1_000),
+            prompt_tokens: Some(14_000),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"saved"})));
+    let after_wrap = chat.request();
+    assert_eq!(after_wrap.messages.last().unwrap()["role"], "tool");
+    let warnings = after_wrap
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn token budget notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("{\"status\":\"checkpoint\",\"summary\":\"Clean wind-down.\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}
+
+#[test]
+fn preference_compaction_defers_past_trigger_when_token_budget_is_tight() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 20,
+        recent_exchanges: 1,
+        summary_tokens: 4_096.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(
+        cfg.clone(),
+        None,
+        "Investigate with tight remaining budget.",
+        0,
+    );
+    // Spend 153,232 tokens over 20 calls while staying below the 20% trigger
+    // (32,768) until the final call pushes projected context past 32,768 with
+    // exactly 10,608 tokens remaining (< summary_tokens 4,096 + tokens_per_call 8,192).
+    for idx in 0..20 {
+        let spent = if idx < 19 { 8_000 } else { 1_232 };
+        let prompt = if idx < 19 { 4_000 + idx * 500 } else { 26_000 };
+        chat.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("t{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                done: true,
+                generated_tokens: Some(spent),
+                prompt_tokens: Some(prompt),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        let payload = if idx < 19 {
+            "ok".into()
+        } else {
+            "z".repeat(8_000)
+        };
+        chat.complete(Outcome::Tool(json!({"content": payload})));
+    }
+    // Must defer preference compaction instead of stopping on TokenLimit.
+    let next = chat.request();
+    assert_eq!(next.purpose, RequestPurpose::Work);
+    assert_eq!(chat.controller.terminal_decision(), None);
+    let deferred = chat
+        .records
+        .iter()
+        .find(|r| r.kind == "compaction_deferred")
+        .expect("expected token_budget compaction deferral");
+    assert_eq!(deferred.data["reason"], "token_budget");
+    assert_eq!(deferred.data["remaining_tokens"], 10_608);
+    let saved = chat
+        .final_reply("{\"status\":\"checkpoint\",\"summary\":\"Deferred compaction cleanly.\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}

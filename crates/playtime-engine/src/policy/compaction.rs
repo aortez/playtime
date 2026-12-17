@@ -29,12 +29,19 @@ const CONTINUE_NOTICE: &str = "Your last response did not call a tool, so the ru
 /// The same notice for a run that offers no finish_run.
 const CONTINUE_TO_LIMIT_NOTICE: &str = "Your last response did not call a tool, so the run continues. Continue independently; the run ends when its time or token budget runs out.";
 
-/// Tells a chat/task turn that Playtime is now clamping calls below one full
-/// per-call allowance, so the model can finish cleanly instead of truncating.
-fn low_token_budget_notice(remaining: u64, limit: u64) -> String {
-    format!(
-        "Turn token budget notice: {remaining} of {limit} generated tokens remain in this turn (below one full call allowance). Stop calling tools and return your final response now."
-    )
+/// Tells a chat/task turn that its remaining generated-token budget has entered
+/// wind-down (or dropped below one full per-call allowance) so the model can
+/// save progress and emit a clean final report instead of hitting `token_limit`.
+fn low_token_budget_notice(remaining: u64, limit: u64, below_single_call: bool) -> String {
+    if below_single_call {
+        format!(
+            "Turn token budget notice: {remaining} of {limit} generated tokens remain in this turn (below one full call allowance). Stop calling tools and return your final response now."
+        )
+    } else {
+        format!(
+            "Turn token budget notice: {remaining} of {limit} generated tokens remain in this turn. Stop starting new exploratory checks, long commands, or helper dispatches, save any required progress, and return your final response now with the evidence already verified."
+        )
+    }
 }
 
 /// Wind-down threshold in milliseconds for long conversation turns (`>= 120s`),
@@ -495,7 +502,9 @@ impl Compaction {
                     self.observations.push_back((
                         "compaction_deferred",
                         json!({
-                            "ordinal":self.ordinal + 1, "remaining_ms":facts.remaining_ms,
+                            "ordinal":self.ordinal + 1, "reason":deferred.reason.as_str(),
+                            "remaining_tokens":facts.remaining_tokens,
+                            "remaining_ms":facts.remaining_ms,
                             "expected_summary_ms":deferred.expected_ms,
                             "summary_input_bound":deferred.summary.input_tokens,
                             "summary_estimate_basis":deferred.summary.basis,
@@ -716,6 +725,9 @@ impl Compaction {
             self.summary = Some(candidate);
             self.failures = failures;
             self.stage = Stage::Ready;
+            if view.config.conversation.is_some() {
+                self.maybe_warn_budgets(view);
+            }
         } else {
             self.calls = response.message["tool_calls"]
                 .as_array()
@@ -814,6 +826,34 @@ impl Compaction {
             self.retry_attempt = super::retry_attempt::message(request, error);
         }
     }
+    fn maybe_warn_budgets(&mut self, view: View<'_>) {
+        let limits = &view.config.parameters.limits;
+        let remaining = view.facts.remaining_tokens;
+        let threshold = self.context_policy.token_wind_down_threshold();
+        if !self.budget_warned && remaining > 0 && remaining < threshold {
+            self.notices.push(message(
+                "user",
+                low_token_budget_notice(
+                    remaining,
+                    limits.generated_tokens.get(),
+                    remaining < limits.tokens_per_call.get(),
+                ),
+            ));
+            self.budget_warned = true;
+        }
+        let wall_budget_seconds = view.facts.wall_budget_ms / 1000;
+        if !self.wall_warned
+            && let Some(threshold_ms) = wall_wind_down_ms(wall_budget_seconds)
+            && view.facts.remaining_ms > 0
+            && view.facts.remaining_ms <= threshold_ms
+        {
+            self.notices.push(message(
+                "user",
+                low_wall_budget_notice(view.facts.remaining_ms.div_ceil(1000), wall_budget_seconds),
+            ));
+            self.wall_warned = true;
+        }
+    }
     pub fn after_response(&mut self, view: View<'_>) {
         // A retried request left no response, so it adds no exchange.
         if let Some(exchange) = self.current.take() {
@@ -829,31 +869,7 @@ impl Compaction {
                     },
                 ));
             } else if last_role == Some("tool") && view.config.conversation.is_some() {
-                let limits = &view.config.parameters.limits;
-                let remaining = view.facts.remaining_tokens;
-                if !self.budget_warned && remaining > 0 && remaining < limits.tokens_per_call.get()
-                {
-                    self.notices.push(message(
-                        "user",
-                        low_token_budget_notice(remaining, limits.generated_tokens.get()),
-                    ));
-                    self.budget_warned = true;
-                }
-                let wall_budget_seconds = view.facts.wall_budget_ms / 1000;
-                if !self.wall_warned
-                    && let Some(threshold_ms) = wall_wind_down_ms(wall_budget_seconds)
-                    && view.facts.remaining_ms > 0
-                    && view.facts.remaining_ms <= threshold_ms
-                {
-                    self.notices.push(message(
-                        "user",
-                        low_wall_budget_notice(
-                            view.facts.remaining_ms.div_ceil(1000),
-                            wall_budget_seconds,
-                        ),
-                    ));
-                    self.wall_warned = true;
-                }
+                self.maybe_warn_budgets(view);
             }
             self.exchanges.push(exchange);
         }

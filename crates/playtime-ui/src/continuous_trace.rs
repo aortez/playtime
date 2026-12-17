@@ -211,19 +211,32 @@ pub(super) fn project(fact: &Fact, p: &mut Projection) {
                 }
                 "compaction_deferred" => {
                     p.title = format!("Compaction {} · deferred", v["ordinal"]);
-                    let seconds = |field: &str| match v[field].as_u64() {
-                        Some(ms) => format!("{} s", thousands(ms.div_ceil(1000))),
-                        None => "unavailable".into(),
-                    };
-                    section(
-                        p,
-                        "Time",
-                        format!(
-                            "{} left; at the run's measured pace a summary was expected to take {}, so work continues past the trigger.",
-                            seconds("remaining_ms"),
-                            seconds("expected_summary_ms")
-                        ),
-                    );
+                    if v["reason"].as_str() == Some("token_budget") {
+                        let remaining = v["remaining_tokens"]
+                            .as_u64()
+                            .map_or_else(|| "unavailable".into(), thousands);
+                        section(
+                            p,
+                            "Token budget",
+                            format!(
+                                "{remaining} generated tokens left; too tight for a summary plus another full call, so work continues past the trigger to wrap up."
+                            ),
+                        );
+                    } else {
+                        let seconds = |field: &str| match v[field].as_u64() {
+                            Some(ms) => format!("{} s", thousands(ms.div_ceil(1000))),
+                            None => "unavailable".into(),
+                        };
+                        section(
+                            p,
+                            "Time",
+                            format!(
+                                "{} left; at the run's measured pace a summary was expected to take {}, so work continues past the trigger.",
+                                seconds("remaining_ms"),
+                                seconds("expected_summary_ms")
+                            ),
+                        );
+                    }
                     section(
                         p,
                         "Context estimate",
