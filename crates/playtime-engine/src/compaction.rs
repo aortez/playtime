@@ -25,7 +25,7 @@ pub const TOOL_PARSE_RETRIES: u32 = 5;
 pub(crate) const MIN_TOOL_RESULT_BYTES: u64 = 512;
 /// The system message of a transcript summary request. It replaces the agent's
 /// protocol, so nothing in the request asks the model to keep working.
-pub const SUMMARY_SYSTEM: &str = "You summarize an agent's earlier work so it can continue from your summary. The user message gives the agent's task, its previous summary if any, and the older conversation as text. You have no tools. Reply with the summary only.";
+pub const SUMMARY_SYSTEM: &str = "You summarize an agent's earlier work so it can continue from your summary. The user message gives the agent's task, its previous summary if any, and the older conversation as text. You have no tools. Keep the summary concise and well within the output token limit: use terse bullets, exact file:line paths, and artifact or evidence references instead of pasting raw diffs, logs, or transcripts. Reply with the summary only.";
 
 /// A summary request that gives the conversation as text: the task, the
 /// message holding any previous summary, each message of the older
