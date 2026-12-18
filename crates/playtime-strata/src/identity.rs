@@ -75,7 +75,7 @@ const STRATA_RELEASES: [(&str, &str, &str); 5] = [
 
 /// Each reviewed Basalt server release, by the engine version it reports,
 /// its `bin/basalt` binary digest, and its `serve/api/responses.py` digest.
-const BASALT_RELEASES: [(&str, &str, &str); 3] = [
+const BASALT_RELEASES: [(&str, &str, &str); 4] = [
     (
         "0.4.1",
         "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8",
@@ -90,6 +90,11 @@ const BASALT_RELEASES: [(&str, &str, &str); 3] = [
         "0.8.0",
         "1fdb5f84289a67e703add4ab7c04630fc7b9697ef357ea162d9eea73a41d8e19",
         "bf417297616e98fc66aa33ef2bea5bc6140f82495daa0142d5f4871880c0288c",
+    ),
+    (
+        "0.9.0",
+        "6e9f3faa09e02a6a82585713fab0e3370f6ace1e75219c24dd49dfcf05dfecd2",
+        "f63d3dabcbff6cec90c8c3a30a5fc3b21f9d60d2e9ae66217cf1fd83c2715cda",
     ),
 ];
 
