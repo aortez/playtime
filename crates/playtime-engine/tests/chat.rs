@@ -704,6 +704,42 @@ fn runtime_wall_cap_triggers_wind_down_and_preserves_checkpoint_fingerprint() {
 }
 
 #[test]
+fn long_turn_wall_wind_down_scales_up_to_240s() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 2400.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Run long work.", 0);
+    // Advance without tripping model_seconds, stopping at 300s remaining (outside 240s window).
+    for (idx, at_ms) in (1..=10).map(|i| (i, i * 210_000)) {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("l{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        assert_eq!(chat.request().messages.last().unwrap()["role"], "tool");
+    }
+    // At 220s remaining (inside the 240s wind-down window for 2400s), the notice fires once.
+    chat.now = 2_180_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"l11","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let notice = chat.request().messages.last().unwrap().clone();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("220s of 2400s remain"),
+        "expected 240s wind-down notice at 220s remaining, got: {text}"
+    );
+    let saved = chat.final_reply("Wrapped up with 220s left.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
 fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
     let mut cfg = config();
     cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();

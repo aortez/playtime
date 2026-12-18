@@ -51,7 +51,7 @@ fn wall_wind_down_ms(wall_seconds: u64) -> Option<u64> {
     if wall_seconds < 120 {
         return None;
     }
-    let warn_seconds = (wall_seconds / 10).clamp(60, 90);
+    let warn_seconds = (wall_seconds / 10).clamp(60, 240);
     Some(warn_seconds.saturating_mul(1000))
 }
 
