@@ -116,23 +116,25 @@ fn truncated_first_compaction() -> (Root, ConversationConfig, RunId) {
         .unwrap();
     now = 0;
     complete(&mut turn, &mut now, Outcome::WorkspaceStarted);
-    let EffectKind::Model(request) = &turn.pending().unwrap().kind else {
-        panic!("expected summary")
-    };
-    assert_eq!(request.purpose, RequestPurpose::Compaction);
-    complete(
-        &mut turn,
-        &mut now,
-        Outcome::ModelCompleted {
-            response: ModelResponse {
-                message: json!({"role":"assistant","content":"unfinished summary"}),
-                done: true,
-                generated_tokens: Some(config.compaction.summary_tokens.get()),
-                prompt_tokens: Some(4000),
+    for _ in 0..2 {
+        let EffectKind::Model(request) = &turn.pending().unwrap().kind else {
+            panic!("expected summary")
+        };
+        assert_eq!(request.purpose, RequestPurpose::Compaction);
+        complete(
+            &mut turn,
+            &mut now,
+            Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"unfinished summary"}),
+                    done: true,
+                    generated_tokens: Some(config.compaction.summary_tokens.get()),
+                    prompt_tokens: Some(10_000),
+                },
+                finish_reason: "length".into(),
             },
-            finish_reason: "length".into(),
-        },
-    );
+        );
+    }
     complete(&mut turn, &mut now, Outcome::Cleaned(vec![]));
     assert_eq!(turn.result().unwrap().reason, StopReason::CompactionFailed);
     let failed = turn.id().clone();

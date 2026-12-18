@@ -67,18 +67,20 @@ impl Session {
         let result: RunResult = serde_json::from_slice(
             &directory.read(&format!("result-{failed}.json"), CONFIG_BYTES)?,
         )?;
+        let calls = u64::from(result.model_calls);
         if result.run_id != *failed
             || result.reason != StopReason::CompactionFailed
             || serde_json::to_value(&result.cleanup)? != json!({"status":"complete"})
-            || result.model_calls != 1
+            || !(1..=2).contains(&result.model_calls)
             || !result.usage.usage_complete
             || result.usage.unknown_requests != 0
             || result.usage.unknown_reserved_tokens != 0
-            || result.usage.known_generated_tokens != config.compaction.summary_tokens.get()
+            || result.usage.known_generated_tokens
+                != calls.saturating_mul(config.compaction.summary_tokens.get())
             || result.usage.budget_charged_tokens != result.usage.known_generated_tokens
         {
             return Err(invalid(
-                "recovery requires one fully accounted summary and confirmed cleanup",
+                "recovery requires fully accounted truncated summary attempts and confirmed cleanup",
             ));
         }
         let input: Value = serde_json::from_slice(
@@ -107,7 +109,7 @@ impl Session {
         checkpoint.next_sequence = next_sequence;
         checkpoint.next_request = checkpoint
             .next_request
-            .checked_add(1)
+            .checked_add(result.model_calls)
             .ok_or_else(|| invalid("request ordinal overflow"))?;
         checkpoint.configuration = expected.fingerprint().map_err(invalid)?;
         expected.validate_checkpoint(&checkpoint).map_err(invalid)?;
@@ -198,6 +200,8 @@ fn verify_records(
             if counts.is_empty() && r.kind != "controller_started" {
                 return Err(invalid("missing controller start"));
             }
+            let calls = u64::from(result.model_calls);
+            let valid_call = |v: &Value| v.as_u64().is_some_and(|c| (1..=calls).contains(&c));
             let d = &r.data;
             let valid = match r.kind.as_str() {
                 "controller_started" => {
@@ -207,24 +211,26 @@ fn verify_records(
                 }
                 "compaction_configured" => d["settings"] == config.recorded_compaction(),
                 "model_request" => {
-                    d["call"] == 1
+                    valid_call(&d["call"])
                         && d["purpose"] == "compaction"
                         && d["maximum_tokens"] == config.compaction.summary_tokens.get()
                         && d["tools"] == json!([])
                 }
-                "model_chunk" => d["call"] == 1,
+                "model_chunk" => valid_call(&d["call"]),
                 "request_settled" => {
-                    d["call"] == 1
-                        && d["totals"] == serde_json::to_value(&result.usage)?
+                    valid_call(&d["call"])
+                        && (d["call"] != calls
+                            || d["totals"] == serde_json::to_value(&result.usage)?)
                         && d["usage"]["status"] == "known"
                 }
                 "model_response" => {
-                    d["call"] == 1
+                    valid_call(&d["call"])
                         && d["response"]["done"] == true
                         && d["response"]["generated_tokens"]
                             == config.compaction.summary_tokens.get()
                 }
-                "model_completion" => d["call"] == 1 && d["finish_reason"] == "length",
+                "model_completion" => valid_call(&d["call"]) && d["finish_reason"] == "length",
+                "model_error" => d["error"]["kind"] == "summary_truncated",
                 "controller_stop" => d["reason"] == "compaction_failed",
                 "controller_finished" => {
                     d["run_id"] == turn
@@ -251,19 +257,26 @@ fn verify_records(
                 .ok_or_else(|| invalid("observation sequence overflow"))?;
         }
     }
+    let calls = u64::from(result.model_calls);
     let once = [
         "controller_started",
         "compaction_configured",
         "conversation_workspace_started",
+        "controller_stop",
+        "controller_finished",
+    ];
+    let per_call = [
         "model_request",
         "compaction_planned",
         "request_settled",
         "model_response",
         "model_completion",
-        "controller_stop",
-        "controller_finished",
     ];
-    if last != "controller_finished" || once.iter().any(|k| counts.get(*k) != Some(&1)) {
+    if last != "controller_finished"
+        || once.iter().any(|k| counts.get(*k) != Some(&1))
+        || per_call.iter().any(|k| counts.get(*k) != Some(&calls))
+        || counts.get("model_error").copied().unwrap_or(0) > calls
+    {
         return Err(invalid("incomplete or repeated compaction observations"));
     }
     Ok(sequence)

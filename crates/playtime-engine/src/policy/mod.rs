@@ -63,6 +63,10 @@ pub(crate) struct Facts {
     /// Time spent inside dispatched model requests, settled known or unknown.
     pub model_ms: u64,
     pub known_generated_tokens: u64,
+    pub prefill_ms: u64,
+    pub prefill_tokens: u64,
+    pub decode_ms: u64,
+    pub decode_tokens: u64,
     /// The densest server prompt measurement so far, if any.
     pub calibration: Option<Calibration>,
     pub session: u32,
@@ -329,7 +333,9 @@ impl Policy {
             }
             _ => Recovery::Stop(match error {
                 ModelFailure::Parse(_) => StopReason::ToolParseRetryLimit,
-                ModelFailure::SummaryTools(_) => StopReason::CompactionFailed,
+                ModelFailure::SummaryTools(_) | ModelFailure::SummaryTruncated(_) => {
+                    StopReason::CompactionFailed
+                }
                 ModelFailure::ToolBatchLimit(_) => StopReason::TooManyToolsInOneResponse,
                 ModelFailure::Connection(_) => StopReason::ModelConnectionError,
                 ModelFailure::Incomplete(_) => StopReason::IncompleteModelResponse,

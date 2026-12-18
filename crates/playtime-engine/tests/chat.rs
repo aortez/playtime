@@ -941,3 +941,163 @@ fn preference_compaction_defers_past_trigger_when_token_budget_is_tight() {
         Some(StopReason::AgentFinished)
     );
 }
+
+#[test]
+fn wall_budget_deferral_sends_wrap_up_notice_once_while_keeping_tools() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 16_384.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 50,
+        recent_exchanges: 1,
+        summary_tokens: 256.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Review the candidate.", 0);
+    // Run 3 slow tool exchanges (~100s model_ms each for 100 generated tokens -> ~1000 ms/tok),
+    // leaving 300s of 600s (> 60s wind-down threshold) while pushing context past the 50% trigger
+    // so summary_cannot_finish (~256s decode + prefill > 300s) defers on WallBudget.
+    for idx in 0..3 {
+        let effect_id = chat.controller.pending().unwrap().id;
+        chat.input(Input::Dispatched { effect_id });
+        chat.now += 100_000;
+        chat.input(Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"","tool_calls":[
+                        {"id":format!("w{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                    done: true,
+                    generated_tokens: Some(100),
+                    prompt_tokens: None,
+                },
+                finish_reason: "tool_calls".into(),
+            },
+        });
+        chat.complete(Outcome::Tool(json!({"content":"x".repeat(2800)})));
+    }
+    let next = chat.request();
+    assert_eq!(next.purpose, RequestPurpose::Work);
+    // Tools remain available so the model can finish or update its ledger cleanly.
+    assert!(!next.tools.is_empty());
+    let notice = next.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("too short to afford another context compaction")
+            && text.contains("return your final response now"),
+        "{text}"
+    );
+    assert!(chat.records.iter().any(|r| {
+        r.kind == "compaction_deferred" && r.data["reason"] == "wall_budget"
+    }));
+    // One more quick tool call keeps the wrap-up notice deduplicated (only emitted once).
+    let effect_id = chat.controller.pending().unwrap().id;
+    chat.input(Input::Dispatched { effect_id });
+    chat.now += 1_000;
+    chat.input(Input::Complete {
+        effect_id,
+        outcome: Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":"w3","function":{"name":"read_file","arguments":{"path":"ledger.json"}}}]}),
+                done: true,
+                generated_tokens: Some(50),
+                prompt_tokens: None,
+            },
+            finish_reason: "tool_calls".into(),
+        },
+    });
+    chat.complete(Outcome::Tool(json!({"content":"saved"})));
+    let after = chat.request();
+    assert_eq!(after.purpose, RequestPurpose::Work);
+    assert_eq!(after.messages.last().unwrap()["role"], "tool");
+    let count = after
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("too short to afford another context compaction"))
+        })
+        .count();
+    assert_eq!(count, 1);
+    let saved = chat.final_reply("Wrapped up cleanly before mandatory compaction.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn summary_length_truncation_retries_once_concisely_then_fails_if_still_truncated() {
+    let mut cfg = config();
+    cfg.compaction.trigger_percent = 60;
+    cfg.compaction.recent_exchanges = 0;
+    cfg.compaction.summary_tokens = 256.try_into().unwrap();
+    let mut first = Chat::new(cfg.clone(), None, "Investigate the parser.", 0);
+    let saved = first.final_reply(&"checked details ".repeat(600));
+
+    // Case 1: first summary hits `length`, retries once with terse retry directive, then succeeds.
+    let mut recovered = Chat::new(cfg.clone(), Some(saved.clone()), "Now fix the bug.", 1_000_000);
+    assert_eq!(recovered.request().purpose, RequestPurpose::Compaction);
+    assert!(
+        !recovered
+            .request()
+            .messages
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREVIOUS SUMMARY TRUNCATED")
+    );
+    recovered.response(
+        json!({"role":"assistant","content":"truncated verbose summary..."}),
+        "length",
+    );
+    assert_eq!(recovered.controller.terminal_decision(), None);
+    let retry_req = recovered.request();
+    assert_eq!(retry_req.purpose, RequestPurpose::Compaction);
+    assert!(
+        retry_req.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREVIOUS SUMMARY TRUNCATED")
+    );
+    recovered.response(
+        json!({"role":"assistant","content":"Terse summary: delimiter missing in parser.rs:12."}),
+        "stop",
+    );
+    assert_eq!(recovered.request().purpose, RequestPurpose::Work);
+    let done = recovered.final_reply("Fixed concisely.");
+    cfg.validate_checkpoint(&done).unwrap();
+
+    // Case 2: if the single concise retry ALSO hits `length`, fail cleanly with CompactionFailed.
+    let mut failed = Chat::new(cfg.clone(), Some(saved), "Now fix the bug.", 2_000_000);
+    assert_eq!(failed.request().purpose, RequestPurpose::Compaction);
+    failed.response(
+        json!({"role":"assistant","content":"first truncation"}),
+        "length",
+    );
+    assert_eq!(failed.request().purpose, RequestPurpose::Compaction);
+    failed.response(
+        json!({"role":"assistant","content":"second truncation"}),
+        "length",
+    );
+    assert_eq!(
+        failed.controller.terminal_decision(),
+        Some(StopReason::CompactionFailed)
+    );
+    failed.complete(Outcome::Cleaned(vec![]));
+    assert!(failed.controller.conversation_checkpoint().is_none());
+    let result = failed.controller.result().unwrap();
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("summary requires explicit normal completion")),
+        "{:?}",
+        result.diagnostics
+    );
+}

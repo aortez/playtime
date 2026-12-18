@@ -55,6 +55,16 @@ fn wall_wind_down_ms(wall_seconds: u64) -> Option<u64> {
     Some(warn_seconds.saturating_mul(1000))
 }
 
+/// Appended to summary instructions on a bounded retry after a summary hit
+/// `finish_reason == "length"`.
+const SUMMARY_LENGTH_RETRY_ADDENDUM: &str = "RETRY — PREVIOUS SUMMARY TRUNCATED AT THE OUTPUT TOKEN LIMIT: Rewrite the summary from scratch in at most half the length. Use strictly terse bullets, exact file:line paths, and verified numbers/refs only — omit prose explanations, raw diffs, and transcripts — so it finishes well under the output token limit.";
+
+fn wall_deferral_wrap_up_notice(remaining_seconds: u64, wall_seconds: u64) -> String {
+    format!(
+        "Turn wall-time notice: about {remaining_seconds}s of {wall_seconds}s remain, which is too short to afford another context compaction. Stop starting new exploratory checks or long commands, save any required progress, and return your final response now (use your schema's checkpoint or incomplete/blocked status if required work or verification cannot finish in time)."
+    )
+}
+
 fn low_wall_budget_notice(remaining_seconds: u64, wall_seconds: u64) -> String {
     format!(
         "Turn wall-time notice: about {remaining_seconds}s of {wall_seconds}s remain in this turn. Stop starting new exploratory checks or long commands, save any required progress, and return your final response now with the evidence already verified."
@@ -122,6 +132,7 @@ pub(crate) struct Compaction {
     observations: VecDeque<(&'static str, Value)>,
     budget_warned: bool,
     wall_warned: bool,
+    summary_length_retries: u8,
     long_work: Option<LongWorkState>,
 }
 
@@ -269,6 +280,7 @@ impl Compaction {
             observations: VecDeque::new(),
             budget_warned: false,
             wall_warned: false,
+            summary_length_retries: 0,
             long_work,
         })
     }
@@ -373,7 +385,14 @@ impl Compaction {
         config: &PolicyConfig,
         interactive: bool,
     ) -> Vec<Value> {
-        let instructions = config.settings.effective_summary_instructions();
+        let base_instructions = config.settings.effective_summary_instructions();
+        let retry_instructions;
+        let instructions = if self.summary_length_retries > 0 {
+            retry_instructions = format!("{base_instructions}\n\n{SUMMARY_LENGTH_RETRY_ADDENDUM}");
+            retry_instructions.as_str()
+        } else {
+            base_instructions
+        };
         if config.settings.recent_exchanges == 0 {
             // Nothing bounds the bytes of the next response, which joins this
             // summary. Extending the measured work prefix lets server usage
@@ -495,10 +514,20 @@ impl Compaction {
             remaining_ms: facts.remaining_ms,
             model_ms: facts.model_ms,
             known_generated_tokens: facts.known_generated_tokens,
+            prefill_ms: facts.prefill_ms,
+            prefill_tokens: facts.prefill_tokens,
+            decode_ms: facts.decode_ms,
+            decode_tokens: facts.decode_tokens,
         };
         match self.context_policy.plan(&history, context, budget) {
-            Plan::Work { messages, deferred } => {
+            Plan::Work {
+                mut messages,
+                deferred,
+            } => {
+                self.summary_length_retries = 0;
                 if let Some(deferred) = deferred {
+                    let is_wall_deferral =
+                        deferred.reason == crate::conversation::DeferralReason::WallBudget;
                     self.observations.push_back((
                         "compaction_deferred",
                         json!({
@@ -515,6 +544,21 @@ impl Compaction {
                             "known_generated_tokens":facts.known_generated_tokens
                         }),
                     ));
+                    if is_wall_deferral
+                        && !self.wall_warned
+                        && view.config.conversation.is_some()
+                    {
+                        let notice = message(
+                            "user",
+                            wall_deferral_wrap_up_notice(
+                                facts.remaining_ms.div_ceil(1000),
+                                facts.wall_budget_ms / 1000,
+                            ),
+                        );
+                        self.notices.push(notice.clone());
+                        messages.push(notice);
+                        self.wall_warned = true;
+                    }
                 }
                 Proposal::Infer(Inference {
                     purpose: RequestPurpose::Work,
@@ -724,6 +768,7 @@ impl Compaction {
             self.exchanges.drain(..older);
             self.summary = Some(candidate);
             self.failures = failures;
+            self.summary_length_retries = 0;
             self.stage = Stage::Ready;
             if view.config.conversation.is_some() {
                 self.maybe_warn_budgets(view);
@@ -794,6 +839,27 @@ impl Compaction {
         let recoverable = match error {
             ModelFailure::Parse(_) => matches!(self.stage, Stage::Ready | Stage::Summary { .. }),
             ModelFailure::SummaryTools(_) => matches!(self.stage, Stage::Summary { .. }),
+            ModelFailure::SummaryTruncated(_) => {
+                let facts = view.facts;
+                let budget = Budget {
+                    remaining_tokens: facts.remaining_tokens,
+                    remaining_ms: facts.remaining_ms,
+                    model_ms: facts.model_ms,
+                    known_generated_tokens: facts.known_generated_tokens,
+                    prefill_ms: facts.prefill_ms,
+                    prefill_tokens: facts.prefill_tokens,
+                    decode_ms: facts.decode_ms,
+                    decode_tokens: facts.decode_tokens,
+                };
+                matches!(self.stage, Stage::Summary { .. })
+                    && self.summary_length_retries == 0
+                    && facts.remaining_tokens
+                        >= self
+                            .context_policy
+                            .summary_tokens()
+                            .saturating_add(view.config.parameters.limits.tokens_per_call.get())
+                    && self.context_policy.summary_retry_has_wall_budget(budget)
+            }
             ModelFailure::ToolBatchLimit(_) => matches!(self.stage, Stage::Ready),
             _ => false,
         };
@@ -807,6 +873,9 @@ impl Compaction {
             // attempt's charge, and keeps its ordinal. The work notice would
             // describe a response the next exchange never had.
             self.ordinal -= 1;
+            if matches!(error, ModelFailure::SummaryTruncated(_)) {
+                self.summary_length_retries = self.summary_length_retries.saturating_add(1);
+            }
         } else {
             self.notices.push(
                 self.retry_attempt

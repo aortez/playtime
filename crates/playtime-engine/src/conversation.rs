@@ -35,6 +35,14 @@ pub struct Budget {
     pub remaining_ms: u64,
     pub model_ms: u64,
     pub known_generated_tokens: u64,
+    /// Observed prefill milliseconds on streamed uncached prompt segments.
+    pub prefill_ms: u64,
+    /// Observed uncached prompt tokens corresponding to `prefill_ms`.
+    pub prefill_tokens: u64,
+    /// Observed decode milliseconds (first chunk to completion) on streamed responses.
+    pub decode_ms: u64,
+    /// Observed generated tokens corresponding to `decode_ms`.
+    pub decode_tokens: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,22 +407,71 @@ impl ContextPolicy {
         self.summary_fits(input)
     }
 
+    pub(crate) fn summary_retry_has_wall_budget(&self, budget: Budget) -> bool {
+        if budget.remaining_ms == 0 {
+            return false;
+        }
+        if budget.model_ms < PACE_MINIMUM_MS {
+            return true;
+        }
+        let decode_expected_ms = if budget.decode_tokens > 0 && budget.decode_ms > 0 {
+            self.settings
+                .summary_tokens
+                .get()
+                .saturating_mul(budget.decode_ms)
+                .div_ceil(budget.decode_tokens)
+        } else if budget.known_generated_tokens > 0 {
+            let ms_per_token = budget.model_ms.div_ceil(budget.known_generated_tokens);
+            self.settings
+                .summary_tokens
+                .get()
+                .saturating_mul(ms_per_token)
+        } else {
+            return true;
+        };
+        budget.remaining_ms >= decode_expected_ms
+    }
+
     fn summary_cannot_finish(&self, budget: Budget, input: u64) -> Option<u64> {
-        if budget.model_ms < PACE_MINIMUM_MS || budget.known_generated_tokens == 0 {
+        if budget.model_ms < PACE_MINIMUM_MS {
             return None;
         }
-        // Use the whole summary cap and conservative prompt throughput, as the
-        // experiment controller does. This estimate is not a deadline guarantee.
-        let ms_per_token = budget.model_ms.div_ceil(budget.known_generated_tokens);
-        let expected_ms = input
-            .saturating_mul(ms_per_token)
-            .div_ceil(PROMPT_SPEEDUP)
-            .saturating_add(
-                self.settings
-                    .summary_tokens
-                    .get()
-                    .saturating_mul(ms_per_token),
-            );
+        // When streamed chunk timings have been observed, estimate prefill and
+        // decode separately instead of deriving prefill from blended model_ms.
+        let expected_ms = if budget.decode_tokens > 0 && budget.decode_ms > 0 {
+            let decode_expected_ms = self
+                .settings
+                .summary_tokens
+                .get()
+                .saturating_mul(budget.decode_ms)
+                .div_ceil(budget.decode_tokens);
+            let prefill_expected_ms = if budget.prefill_tokens > 0 && budget.prefill_ms > 0 {
+                input
+                    .saturating_mul(budget.prefill_ms)
+                    .div_ceil(budget.prefill_tokens)
+            } else {
+                input
+                    .saturating_mul(budget.decode_ms)
+                    .div_ceil(budget.decode_tokens.saturating_mul(PROMPT_SPEEDUP))
+            };
+            prefill_expected_ms.saturating_add(decode_expected_ms)
+        } else {
+            if budget.known_generated_tokens == 0 {
+                return None;
+            }
+            // Fallback for non-streaming runs without first-chunk timings: use
+            // the whole summary cap and conservative prompt throughput.
+            let ms_per_token = budget.model_ms.div_ceil(budget.known_generated_tokens);
+            input
+                .saturating_mul(ms_per_token)
+                .div_ceil(PROMPT_SPEEDUP)
+                .saturating_add(
+                    self.settings
+                        .summary_tokens
+                        .get()
+                        .saturating_mul(ms_per_token),
+                )
+        };
         (budget.remaining_ms < expected_ms).then_some(expected_ms)
     }
 }

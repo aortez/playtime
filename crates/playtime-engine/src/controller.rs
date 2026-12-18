@@ -105,6 +105,12 @@ pub struct Controller<I: IdSource> {
     /// Time inside dispatched model requests, for the policy's pace estimates.
     model_ms: u64,
     request_started_ms: Option<u64>,
+    request_first_chunk_ms: Option<u64>,
+    prefill_ms: u64,
+    prefill_tokens: u64,
+    decode_ms: u64,
+    decode_tokens: u64,
+    last_prompt_tokens: u64,
     turns: u32,
     handoff_attempts: u32,
     current_handoff: bool,
@@ -352,6 +358,12 @@ impl<I: IdSource> Controller<I> {
             context: ContextWindow::default(),
             model_ms: 0,
             request_started_ms: None,
+            request_first_chunk_ms: None,
+            prefill_ms: 0,
+            prefill_tokens: 0,
+            decode_ms: 0,
+            decode_tokens: 0,
+            last_prompt_tokens: 0,
             turns: 0,
             handoff_attempts: 0,
             current_handoff: false,
@@ -542,6 +554,7 @@ impl<I: IdSource> Controller<I> {
                     })
                 ) {
                     self.request_started_ms = Some(self.now_ms);
+                    self.request_first_chunk_ms = None;
                 }
                 if let Some((id, _, started)) = &mut self.publication
                     && *id == effect_id
@@ -561,6 +574,9 @@ impl<I: IdSource> Controller<I> {
                     .as_ref()
                     .is_some_and(|effect| effect.id == effect_id) =>
             {
+                if self.request_first_chunk_ms.is_none() {
+                    self.request_first_chunk_ms = Some(self.now_ms);
+                }
                 let bytes = encoded_size(&chunk);
                 self.response_bytes = self.response_bytes.saturating_add(bytes);
                 if bytes > CHUNK_BYTES || self.response_bytes > MODEL_BYTES {
@@ -819,6 +835,7 @@ impl<I: IdSource> Controller<I> {
         // Unknown usage has no tokens to pace against, so its time stays out
         // of the generation pace instead of slowing it.
         self.request_started_ms = None;
+        self.request_first_chunk_ms = None;
         if let Some(reserved_tokens) = self.reservation.take() {
             let request = self
                 .request_context
@@ -1145,8 +1162,34 @@ impl<I: IdSource> Controller<I> {
             self.model_error(ModelFailure::Parse("invalid assistant message".into()));
             return;
         }
+        let started_ms = self.request_started_ms;
+        let first_chunk_ms = self.request_first_chunk_ms.take();
         if !self.settle_known(tokens) {
             return;
+        }
+        if let (Some(started), Some(first_chunk)) = (started_ms, first_chunk_ms) {
+            let prefill = first_chunk.saturating_sub(started);
+            let decode = self.now_ms.saturating_sub(first_chunk);
+            if tokens > 0 && decode > 0 {
+                self.decode_ms = self.decode_ms.saturating_add(decode);
+                self.decode_tokens = self.decode_tokens.saturating_add(tokens);
+            }
+            if let Some(prompt_tokens) = response.prompt_tokens {
+                let uncached = if request.purpose == RequestPurpose::Compaction {
+                    prompt_tokens
+                } else {
+                    prompt_tokens.saturating_sub(self.last_prompt_tokens)
+                };
+                if uncached >= 512 && prefill > 0 {
+                    self.prefill_ms = self.prefill_ms.saturating_add(prefill);
+                    self.prefill_tokens = self.prefill_tokens.saturating_add(uncached);
+                }
+            }
+        }
+        if request.purpose == RequestPurpose::Compaction {
+            self.last_prompt_tokens = 0;
+        } else if let Some(prompt_tokens) = response.prompt_tokens {
+            self.last_prompt_tokens = prompt_tokens;
         }
         let batch = self.config.compaction.as_ref().map(|config| {
             crate::compaction::validate_tools(
@@ -1186,11 +1229,14 @@ impl<I: IdSource> Controller<I> {
             && response.message["tool_calls"]
                 .as_array()
                 .is_some_and(|calls| !calls.is_empty());
+        let summary_truncated = self.config.compaction.is_some()
+            && request.purpose == RequestPurpose::Compaction
+            && finish_reason == Some("length");
         // The prompt count measures the exact input, whatever the policy does
         // with the prefix afterwards, so it always calibrates the byte estimates.
         self.context
             .calibrate(&request.messages, &request.tools, response.prompt_tokens);
-        if !summary_tools && !oversized_batch {
+        if !summary_tools && !summary_truncated && !oversized_batch {
             let mut observed_messages = request.messages;
             observed_messages.push(response.message.clone());
             self.context.observe(
@@ -1218,6 +1264,20 @@ impl<I: IdSource> Controller<I> {
                 self.model_error(ModelFailure::SummaryTools(
                     "summary returned tools despite its tool-free contract".into(),
                 ));
+                return;
+            }
+            if summary_truncated {
+                // Allow the compaction policy to retry once with a stricter
+                // conciseness directive if budget remains; if recovery is
+                // refused, recover_model_error records the diagnostic and stops.
+                self.recover_model_error(
+                    ModelFailure::SummaryTruncated(
+                        "summary requires explicit normal completion".into(),
+                    ),
+                    tokens,
+                    Some(tokens),
+                    false,
+                );
                 return;
             }
             if request.purpose == RequestPurpose::Compaction && finish_reason != Some("stop") {
@@ -1453,6 +1513,7 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
             error,
             ModelFailure::Parse(_)
                 | ModelFailure::SummaryTools(_)
+                | ModelFailure::SummaryTruncated(_)
                 | ModelFailure::ToolBatchLimit(_)
         ) {
             self.parse_streak += 1;
