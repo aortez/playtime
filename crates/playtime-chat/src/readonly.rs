@@ -126,7 +126,7 @@ pub fn configure(
         contract.schema()
     );
     config.execution.limits.generated_tokens = DEFAULT_GENERATED_TOKENS.try_into()?;
-    config.execution.limits.log_bytes = (64 * 1024 * 1024).try_into()?;
+    config.execution.limits.log_bytes = (256 * 1024 * 1024).try_into()?;
     config.validate()?;
     Ok(config)
 }

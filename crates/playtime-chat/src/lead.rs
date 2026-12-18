@@ -266,7 +266,7 @@ pub fn inplace_config(
     }))?;
     config.workspace = playtime_core::Sha256Digest::new(sha256_hex(&combined_binding))?;
     config.execution.tool_profile = ToolProfile::InPlaceLeadV1;
-    config.execution.limits.log_bytes = (64 * 1024 * 1024).try_into()?;
+    config.execution.limits.log_bytes = (256 * 1024 * 1024).try_into()?;
     config.instructions = format!(
         "{INSTRUCTIONS}\nProject checkout: {}",
         workspace.root().display()

@@ -132,8 +132,8 @@ async fn emit(log: &Arc<std::sync::Mutex<Events>>, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
         let mut log = log.lock().map_err(|_| "worker event writer failed")?;
-        if log.bytes + bytes.len() > 64 * 1024 * 1024 {
-            return Err("worker event log exceeds 64 MiB".into());
+        if log.bytes + bytes.len() > 256 * 1024 * 1024 {
+            return Err("worker event log exceeds 256 MiB".into());
         }
         log.file.write_all(&bytes)?;
         log.bytes += bytes.len();

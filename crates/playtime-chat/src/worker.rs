@@ -701,7 +701,7 @@ pub fn with_turn_limits(
     )
     .try_into()?;
     if generated_tokens > DEFAULT_GENERATED_TOKENS {
-        config.execution.limits.log_bytes = (64 * 1024 * 1024).try_into()?;
+        config.execution.limits.log_bytes = (256 * 1024 * 1024).try_into()?;
     }
     config.validate()?;
     Ok(config)
@@ -724,7 +724,7 @@ pub fn with_long_work(
     }
     if structured_summary || long_work.is_some() {
         config.compaction.structured_summary = true;
-        config.execution.limits.log_bytes = (64 * 1024 * 1024).try_into()?;
+        config.execution.limits.log_bytes = (256 * 1024 * 1024).try_into()?;
     }
     if let Some(ctx) = long_work {
         config.instructions.push_str(
@@ -774,7 +774,7 @@ pub fn save_long_work_artifacts(
             if !name.starts_with(&prefix) || !name.ends_with(".jsonl") {
                 continue;
             }
-            if let Ok(bytes) = dir.read(&name, 64 * 1024 * 1024) {
+            if let Ok(bytes) = dir.read(&name, 256 * 1024 * 1024) {
                 for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                     if let Ok(rec) = serde_json::from_slice::<playtime_engine::Record>(line) {
                         match rec.kind.as_str() {
