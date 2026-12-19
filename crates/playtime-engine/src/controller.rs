@@ -1180,7 +1180,15 @@ impl<I: IdSource> Controller<I> {
                 } else {
                     prompt_tokens.saturating_sub(self.last_prompt_tokens)
                 };
-                if uncached >= 512 && prefill > 0 {
+                // Only calibrate bulk prefill pace from compaction prompts or
+                // large uncached work prefills (>= 16K tokens). Small
+                // incremental turns carry fixed per-request overhead that
+                // severely understates bulk prompt throughput when extrapolated
+                // across a full summary transcript.
+                if (request.purpose == RequestPurpose::Compaction || uncached >= 16_384)
+                    && uncached > 0
+                    && prefill > 0
+                {
                     self.prefill_ms = self.prefill_ms.saturating_add(prefill);
                     self.prefill_tokens = self.prefill_tokens.saturating_add(uncached);
                 }

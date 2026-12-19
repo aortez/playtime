@@ -213,6 +213,7 @@ fn compaction_recovery_rejects_uncertainty_changed_identity_and_missing_or_unsaf
         "work_request",
         "tools",
         "request_tools",
+        "duplicate_call_completion",
         "missing_result",
     ] {
         let (source, config, failed) = truncated_first_compaction();
@@ -234,6 +235,41 @@ fn compaction_recovery_rejects_uncertainty_changed_identity_and_missing_or_unsaf
                 fs::write(result_path, serde_json::to_vec(&result).unwrap()).unwrap();
             }
             "missing_result" => fs::remove_file(result_path).unwrap(),
+            "duplicate_call_completion" => {
+                // Rewrite call 2's model_completion to call 1 so call 1 has two
+                // completions and call 2 has none; per-call checks must reject it.
+                let mut patched = false;
+                for entry in fs::read_dir(&source.0).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    if !name.starts_with(&format!("events-{failed}-")) {
+                        continue;
+                    }
+                    let mut records: Vec<Record> = fs::read_to_string(&path)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    for record in &mut records {
+                        if record.kind == "model_completion" && record.data["call"] == 2 {
+                            record.data["call"] = json!(1);
+                            patched = true;
+                        }
+                    }
+                    if patched {
+                        fs::write(
+                            &path,
+                            records
+                                .iter()
+                                .map(|r| serde_json::to_string(r).unwrap() + "\n")
+                                .collect::<String>(),
+                        )
+                        .unwrap();
+                        break;
+                    }
+                }
+                assert!(patched, "expected call 2 model_completion in failed turn");
+            }
             _ => {
                 let path = fs::read_dir(&source.0)
                     .unwrap()

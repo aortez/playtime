@@ -179,6 +179,7 @@ fn verify_records(
     names.sort();
     let mut remaining = config.execution.limits.log_bytes.get();
     let mut counts = BTreeMap::<String, u64>::new();
+    let mut call_counts = BTreeMap::<(u64, String), u64>::new();
     let mut last = String::new();
     let mut elapsed = 0;
     for name in names {
@@ -249,6 +250,15 @@ fn verify_records(
                     r.kind
                 )));
             }
+            if matches!(
+                r.kind.as_str(),
+                "model_request" | "request_settled" | "model_response" | "model_completion"
+            ) {
+                let call = d["call"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("missing call ordinal on compaction observation"))?;
+                *call_counts.entry((call, r.kind.clone())).or_default() += 1;
+            }
             *counts.entry(r.kind.clone()).or_default() += 1;
             last = r.kind;
             elapsed = r.elapsed_ms;
@@ -267,15 +277,22 @@ fn verify_records(
     ];
     let per_call = [
         "model_request",
-        "compaction_planned",
         "request_settled",
         "model_response",
         "model_completion",
     ];
+    let per_call_complete = (1..=calls).all(|call| {
+        per_call
+            .iter()
+            .all(|k| call_counts.get(&(call, (*k).to_owned())) == Some(&1))
+    });
+    let error_count = counts.get("model_error").copied().unwrap_or(0);
     if last != "controller_finished"
         || once.iter().any(|k| counts.get(*k) != Some(&1))
-        || per_call.iter().any(|k| counts.get(*k) != Some(&calls))
-        || counts.get("model_error").copied().unwrap_or(0) > calls
+        || counts.get("compaction_planned") != Some(&calls)
+        || !per_call_complete
+        || (calls == 2 && error_count != 2)
+        || error_count > calls
     {
         return Err(invalid("incomplete or repeated compaction observations"));
     }

@@ -15,6 +15,12 @@ use crate::{
 pub use crate::context::{Calibration, ContextWindow};
 
 const PROMPT_SPEEDUP: u64 = 10;
+/// Conservative prompt-to-decode throughput ratio used from pure observed
+/// decode pace before a bulk/compaction prefill has been measured directly.
+const BULK_PROMPT_SPEEDUP: u64 = 20;
+/// Minimal follow-up reply decode margin reserved when deciding whether enough
+/// wall time remains to retry a truncated compaction summary.
+const RETRY_FOLLOWUP_TOKENS: u64 = 1024;
 const PACE_MINIMUM_MS: u64 = 10_000;
 
 /// A caller-owned transcript. An exchange includes an assistant response and
@@ -407,38 +413,34 @@ impl ContextPolicy {
         self.summary_fits(input)
     }
 
-    pub(crate) fn summary_retry_has_wall_budget(&self, budget: Budget) -> bool {
+    pub(crate) fn summary_retry_has_wall_budget(&self, budget: Budget, input: u64) -> bool {
         if budget.remaining_ms == 0 {
             return false;
         }
-        if budget.model_ms < PACE_MINIMUM_MS {
+        let Some(summary_ms) = self.expected_summary_ms(budget, input) else {
             return true;
-        }
-        let decode_expected_ms = if budget.decode_tokens > 0 && budget.decode_ms > 0 {
-            self.settings
-                .summary_tokens
-                .get()
+        };
+        let followup_tokens = self.limits.tokens_per_call.get().min(RETRY_FOLLOWUP_TOKENS);
+        let followup_ms = if budget.decode_tokens > 0 && budget.decode_ms > 0 {
+            followup_tokens
                 .saturating_mul(budget.decode_ms)
                 .div_ceil(budget.decode_tokens)
         } else if budget.known_generated_tokens > 0 {
-            let ms_per_token = budget.model_ms.div_ceil(budget.known_generated_tokens);
-            self.settings
-                .summary_tokens
-                .get()
-                .saturating_mul(ms_per_token)
+            followup_tokens
+                .saturating_mul(budget.model_ms.div_ceil(budget.known_generated_tokens))
         } else {
-            return true;
+            0
         };
-        budget.remaining_ms >= decode_expected_ms
+        budget.remaining_ms >= summary_ms.saturating_add(followup_ms)
     }
 
-    fn summary_cannot_finish(&self, budget: Budget, input: u64) -> Option<u64> {
+    fn expected_summary_ms(&self, budget: Budget, input: u64) -> Option<u64> {
         if budget.model_ms < PACE_MINIMUM_MS {
             return None;
         }
         // When streamed chunk timings have been observed, estimate prefill and
         // decode separately instead of deriving prefill from blended model_ms.
-        let expected_ms = if budget.decode_tokens > 0 && budget.decode_ms > 0 {
+        if budget.decode_tokens > 0 && budget.decode_ms > 0 {
             let decode_expected_ms = self
                 .settings
                 .summary_tokens
@@ -452,26 +454,31 @@ impl ContextPolicy {
             } else {
                 input
                     .saturating_mul(budget.decode_ms)
-                    .div_ceil(budget.decode_tokens.saturating_mul(PROMPT_SPEEDUP))
+                    .div_ceil(budget.decode_tokens.saturating_mul(BULK_PROMPT_SPEEDUP))
             };
-            prefill_expected_ms.saturating_add(decode_expected_ms)
-        } else {
-            if budget.known_generated_tokens == 0 {
-                return None;
-            }
+            Some(prefill_expected_ms.saturating_add(decode_expected_ms))
+        } else if budget.known_generated_tokens > 0 {
             // Fallback for non-streaming runs without first-chunk timings: use
             // the whole summary cap and conservative prompt throughput.
             let ms_per_token = budget.model_ms.div_ceil(budget.known_generated_tokens);
-            input
-                .saturating_mul(ms_per_token)
-                .div_ceil(PROMPT_SPEEDUP)
-                .saturating_add(
-                    self.settings
-                        .summary_tokens
-                        .get()
-                        .saturating_mul(ms_per_token),
-                )
-        };
+            Some(
+                input
+                    .saturating_mul(ms_per_token)
+                    .div_ceil(PROMPT_SPEEDUP)
+                    .saturating_add(
+                        self.settings
+                            .summary_tokens
+                            .get()
+                            .saturating_mul(ms_per_token),
+                    ),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn summary_cannot_finish(&self, budget: Budget, input: u64) -> Option<u64> {
+        let expected_ms = self.expected_summary_ms(budget, input)?;
         (budget.remaining_ms < expected_ms).then_some(expected_ms)
     }
 }

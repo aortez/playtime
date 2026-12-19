@@ -1101,3 +1101,118 @@ fn summary_length_truncation_retries_once_concisely_then_fails_if_still_truncate
         result.diagnostics
     );
 }
+
+#[test]
+fn incremental_turn_ttft_overhead_does_not_corrupt_compaction_prefill_estimate() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 1200.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    cfg.execution.limits.context_tokens = 262_144.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.output_bytes = 4_096.try_into().unwrap();
+    cfg.execution.limits.log_bytes = (16 * 1024 * 1024).try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 75,
+        recent_exchanges: 1,
+        summary_tokens: 8_192.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Review the candidate.", 0);
+    // Drive 60 incremental streamed turns modeled directly on Review 3:
+    // ~3,200 uncached prompt tokens each with 5,000 ms TTFT (~640 tok/s
+    // apparent rate from fixed per-call overhead) and 600 generated tokens
+    // decoded in 8,000 ms (75 tok/s). Total elapsed ~780 s -> ~420 s remaining.
+    // Under the old incremental-TTFT prefill calibration, ~200K / 640 ≈ 312 s
+    // + 109 s decode ≈ 421 s+ falsely deferred compaction. Ignoring small
+    // incremental turns (< 16K) keeps pure decode pace (75 tok/s -> 20x = 1500
+    // tok/s bulk prefill -> ~242 s total < 420 s), so compaction starts!
+    let mut prompt_tokens = 3_200u64;
+    for idx in 0..60 {
+        let effect_id = chat.controller.pending().unwrap().id;
+        chat.input(Input::Dispatched { effect_id });
+        chat.now += 5_000;
+        chat.input(Input::Chunk {
+            effect_id,
+            chunk: json!({"content": "a"}),
+        });
+        chat.now += 8_000;
+        chat.input(Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"","tool_calls":[
+                        {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.rs")}}}]}),
+                    done: true,
+                    generated_tokens: Some(600),
+                    prompt_tokens: Some(prompt_tokens),
+                },
+                finish_reason: "tool_calls".into(),
+            },
+        });
+        chat.complete(Outcome::Tool(json!({"content": "x".repeat(3_500)})));
+        prompt_tokens += 3_250;
+        if chat.request().purpose == RequestPurpose::Compaction {
+            break;
+        }
+    }
+    assert_eq!(
+        chat.request().purpose,
+        RequestPurpose::Compaction,
+        "expected compaction to start instead of falsely deferring on incremental TTFT overhead"
+    );
+    assert!(
+        !chat.records.iter().any(|r| r.kind == "compaction_deferred"),
+        "should not have deferred compaction on incremental TTFT"
+    );
+}
+
+#[test]
+fn summary_length_retry_refused_when_wall_budget_cannot_cover_prefill_and_followup() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 60.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 60.try_into().unwrap();
+    cfg.compaction.trigger_percent = 60;
+    cfg.compaction.recent_exchanges = 0;
+    cfg.compaction.summary_tokens = 256.try_into().unwrap();
+    let mut first = Chat::new(cfg.clone(), None, "Investigate the parser.", 0);
+    let saved = first.final_reply(&"checked details ".repeat(600));
+
+    // Turn 2 starts mandatory/first-call compaction with 60s wall budget.
+    // The summary request takes 36s TTFT + 10s decode = 46s total and hits
+    // `length`, leaving only 14s remaining (< 36s prefill + 10s decode +
+    // follow-up margin). Retry must be refused cleanly -> CompactionFailed.
+    let mut turn2 = Chat::new(cfg, Some(saved), "Now fix the bug.", 1_000_000);
+    assert_eq!(turn2.request().purpose, RequestPurpose::Compaction);
+    let effect_id = turn2.controller.pending().unwrap().id;
+    turn2.input(Input::Dispatched { effect_id });
+    turn2.now += 36_000;
+    turn2.input(Input::Chunk {
+        effect_id,
+        chunk: json!({"content": "verbose..."}),
+    });
+    turn2.now += 10_000;
+    turn2.input(Input::Complete {
+        effect_id,
+        outcome: Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"truncated verbose summary"}),
+                done: true,
+                generated_tokens: Some(256),
+                prompt_tokens: Some(10_000),
+            },
+            finish_reason: "length".into(),
+        },
+    });
+    assert_eq!(
+        turn2.controller.terminal_decision(),
+        Some(StopReason::CompactionFailed)
+    );
+    assert!(matches!(
+        turn2.controller.pending().unwrap().kind,
+        EffectKind::Cleanup
+    ));
+    turn2.complete(Outcome::Cleaned(vec![]));
+    assert!(turn2.controller.conversation_checkpoint().is_none());
+}

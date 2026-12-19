@@ -86,12 +86,14 @@ enum Stage {
     Summary {
         older: usize,
         before_bytes: u64,
+        input_tokens: u64,
         repair_attempts: u8,
         original_messages: Vec<Value>,
     },
     SummaryRepair {
         older: usize,
         before_bytes: u64,
+        input_tokens: u64,
         messages: Vec<Value>,
     },
     Failed(StopReason),
@@ -479,6 +481,7 @@ impl Compaction {
                 let Stage::SummaryRepair {
                     older,
                     before_bytes,
+                    input_tokens,
                     messages,
                 } = std::mem::replace(&mut self.stage, Stage::Ready)
                 else {
@@ -487,6 +490,7 @@ impl Compaction {
                 self.stage = Stage::Summary {
                     older,
                     before_bytes,
+                    input_tokens,
                     repair_attempts: 1,
                     original_messages: Vec::new(),
                 };
@@ -591,6 +595,7 @@ impl Compaction {
                 self.stage = Stage::Summary {
                     older,
                     before_bytes: plan.before_bytes,
+                    input_tokens: plan.summary.input_tokens,
                     repair_attempts: 0,
                     original_messages: if structured {
                         plan.messages.clone()
@@ -634,6 +639,7 @@ impl Compaction {
             let Stage::Summary {
                 older,
                 before_bytes,
+                input_tokens,
                 repair_attempts,
                 original_messages,
             } = std::mem::replace(&mut self.stage, Stage::Ready)
@@ -701,6 +707,7 @@ impl Compaction {
                         self.stage = Stage::SummaryRepair {
                             older,
                             before_bytes,
+                            input_tokens,
                             messages: repair_messages,
                         };
                         return;
@@ -840,6 +847,9 @@ impl Compaction {
             ModelFailure::Parse(_) => matches!(self.stage, Stage::Ready | Stage::Summary { .. }),
             ModelFailure::SummaryTools(_) => matches!(self.stage, Stage::Summary { .. }),
             ModelFailure::SummaryTruncated(_) => {
+                let Stage::Summary { input_tokens, .. } = self.stage else {
+                    return false;
+                };
                 let facts = view.facts;
                 let budget = Budget {
                     remaining_tokens: facts.remaining_tokens,
@@ -851,14 +861,15 @@ impl Compaction {
                     decode_ms: facts.decode_ms,
                     decode_tokens: facts.decode_tokens,
                 };
-                matches!(self.stage, Stage::Summary { .. })
-                    && self.summary_length_retries == 0
+                self.summary_length_retries == 0
                     && facts.remaining_tokens
                         >= self
                             .context_policy
                             .summary_tokens()
                             .saturating_add(view.config.parameters.limits.tokens_per_call.get())
-                    && self.context_policy.summary_retry_has_wall_budget(budget)
+                    && self
+                        .context_policy
+                        .summary_retry_has_wall_budget(budget, input_tokens)
             }
             ModelFailure::ToolBatchLimit(_) => matches!(self.stage, Stage::Ready),
             _ => false,
