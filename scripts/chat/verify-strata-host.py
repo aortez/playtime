@@ -359,17 +359,44 @@ def verify_llama(root, expected_host, full=False):
         raise RuntimeError("owned llama-server does not serve its recorded port and model")
     build_bytes = (runtime / "BUILD.json").read_bytes()
     build = json.loads(build_bytes)
-    # A GPU or RPC backend would need its own review, and a different label.
+    backend = record.get("backend", "cpu")
     if (build.get("schema_version") != 1 or build.get("target") != "llama-server"
-            or build.get("binary", {}).get("path") != "bin/llama-server"
-            or any(option.startswith("-DGGML_") and option.endswith("=ON") and option != "-DGGML_NATIVE=ON"
-                   for option in build.get("cmake_options", []))):
+            or build.get("binary", {}).get("path") != "bin/llama-server"):
         raise RuntimeError("unreviewed llama-server build record")
+    if backend == "cpu":
+        if any(option.startswith("-DGGML_") and option.endswith("=ON") and option != "-DGGML_NATIVE=ON"
+               for option in build.get("cmake_options", [])):
+            raise RuntimeError("unreviewed llama-server build record")
+    elif backend == "cuda":
+        if build.get("backend") != "cuda" or not isinstance(build.get("runtime_libraries"), list) or not build["runtime_libraries"]:
+            raise RuntimeError("unreviewed CUDA llama-server build record")
+    else:
+        raise RuntimeError(f"unsupported llama-server backend: {backend}")
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
     engine = hashes.hash_file(proc / "exe")["sha256"]
     if engine != build["binary"]["sha256"]:
         raise RuntimeError("running llama-server differs from its build record")
     artifacts = [hashes.hash_file(model, reusable=True)]
+    if backend == "cuda":
+        # Shared runtime libraries (.so) hold the actual server and CUDA backend.
+        for lib in build["runtime_libraries"]:
+            if (not isinstance(lib, dict) or not isinstance(lib.get("path"), str)
+                    or not isinstance(lib.get("sha256"), str) or type(lib.get("size")) is not int):
+                raise RuntimeError("unreviewed CUDA llama-server build record")
+            lib_path = (runtime / lib["path"]).resolve(strict=True)
+            if not lib_path.is_relative_to(runtime):
+                raise RuntimeError("CUDA llama-server library escapes runtime directory")
+            digest = hashes.hash_file(lib_path, reusable=True)
+            if digest["sha256"] != lib["sha256"] or digest["size"] != lib["size"]:
+                raise RuntimeError(f"CUDA llama-server library differs from its build record: {lib['path']}")
+            artifacts.append(digest)
+    if "--model-draft" in argv:
+        draft = Path(argv[argv.index("--model-draft") + 1])
+        if not draft.is_absolute():
+            raise RuntimeError("llama-server's draft model must be an absolute path")
+        if "draft_model" in record and draft != Path(record["draft_model"]):
+            raise RuntimeError("owned llama-server draft model differs from its session record")
+        artifacts.append(hashes.hash_file(draft, reusable=True))
     # A template file that replaces the model's own is served too. It is small,
     # so it's always hashed again.
     if "--chat-template-file" in argv:
@@ -377,10 +404,11 @@ def verify_llama(root, expected_host, full=False):
         if not template.is_absolute():
             raise RuntimeError("llama-server's chat template file must be an absolute path")
         artifacts.append(hashes.hash_file(template))
-    # Each launch draws its own port; the rest of the command is reviewed.
-    launch = {"argv": ["PORT" if previous == "--port" else value for previous, value in zip(["", *argv], argv)],
+    # Each launch draws its own port (and session tag); the rest of the command is reviewed.
+    launch = {"argv": ["PORT" if previous == "--port" else "TAG" if previous == "--tags" else value
+                       for previous, value in zip(["", *argv], argv)],
               "environment": environment, "cwd": str(runtime)}
-    host = {"backend": "cpu", "quantization": gguf_quantization(model), "engine_sha256": engine,
+    host = {"backend": backend, "quantization": gguf_quantization(model), "engine_sha256": engine,
             "artifacts_manifest_sha256": digest_json(artifacts),
             "launch_configuration_sha256": digest_json(launch), "source_commit": build["commit"],
             "build_manifest_sha256": hashlib.sha256(build_bytes).hexdigest()}

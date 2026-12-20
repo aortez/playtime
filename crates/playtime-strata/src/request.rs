@@ -82,11 +82,29 @@ impl Settings {
     pub(crate) fn responses_thinking(&self) -> bool {
         self.thinking != Thinking::On && self.summary_thinking != Thinking::On
     }
-    /// llama-server's templates only switch thinking on or off.
-    pub(crate) fn llama_thinking(&self) -> bool {
-        [self.thinking, self.summary_thinking]
-            .iter()
-            .all(|t| matches!(t, Thinking::None | Thinking::On))
+    /// llama-server templates accept boolean `enable_thinking` (`None` / `On`),
+    /// and templates advertising `supports_reasoning_effort` with
+    /// `reasoning_effort_levels` also accept those exact effort levels.
+    pub(crate) fn llama_thinking_for(&self, capabilities: &Value) -> bool {
+        let supported_levels = if capabilities["supports_reasoning_effort"] == true {
+            capabilities["reasoning_effort_levels"].as_array()
+        } else {
+            None
+        };
+        [self.thinking, self.summary_thinking].iter().all(|t| match t {
+            Thinking::None | Thinking::On => true,
+            Thinking::Low | Thinking::Medium | Thinking::High | Thinking::Xhigh => {
+                let name = match t {
+                    Thinking::Low => "low",
+                    Thinking::Medium => "medium",
+                    Thinking::High => "high",
+                    Thinking::Xhigh => "xhigh",
+                    _ => unreachable!(),
+                };
+                supported_levels
+                    .is_some_and(|levels| levels.iter().any(|v| v.as_str() == Some(name)))
+            }
+        })
     }
 }
 
@@ -389,12 +407,18 @@ fn chat_body(
         .map(|function| json!({"type":"function", "function":function}))
         .collect();
     let settings = &lock.settings;
+    let template_kwargs = match thinking {
+        Thinking::None | Thinking::On => json!({"enable_thinking": thinking == Thinking::On}),
+        Thinking::Low | Thinking::Medium | Thinking::High | Thinking::Xhigh => {
+            json!({"reasoning_effort": thinking})
+        }
+    };
     Ok(
         json!({"model":lock.identity.model, "messages":messages, "tools":tools,
         "tool_choice":"auto", "parallel_tool_calls":true, "stream":true,
         "stream_options":{"include_usage":true}, "max_tokens":request.maximum_tokens,
         "reasoning_format":"deepseek",
-        "chat_template_kwargs":{"enable_thinking":thinking == Thinking::On},
+        "chat_template_kwargs":template_kwargs,
         "temperature":settings.temperature, "top_p":settings.top_p, "top_k":settings.top_k,
         "min_p":settings.min_p, "repeat_penalty":settings.repetition_penalty,
         "repeat_last_n":settings.penalty_last_n, "presence_penalty":settings.presence_penalty,

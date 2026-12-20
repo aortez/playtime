@@ -150,6 +150,14 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             include_str!("../../../models/bird-basalt-mistral5-nano-v1.lock.json"),
             "81d39870fdf2ddbb739421c14dc46bd8504e19cf382f628fe7b2cc7d42b18b1c",
         ),
+        (
+            include_str!("../../../models/bird-basalt-mistral5-nano-v2.lock.json"),
+            "1be920f5c05798dcf119b7add0ebf6d113fa7bf6b254d4c267cbae0d841e4e0e",
+        ),
+        (
+            include_str!("../../../models/bird-basalt-glimmer15-v1.lock.json"),
+            "13ec545e27345bb68e0b883d71f63093eb506a4d9342d973c51f4c9208c99f42",
+        ),
     ] {
         let basalt = lock(text);
         assert_eq!(basalt.fingerprint().unwrap(), sha(fingerprint));
@@ -165,4 +173,26 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
         };
         assert!(wrong_engine.validate().is_err());
     }
+}
+
+#[test]
+fn llama_locks_keep_their_fingerprints_and_validate() {
+    let glimmer = lock(include_str!(
+        "../../../models/mario-llama-glimmer15-q4xl-v1.lock.json"
+    ));
+    assert!(glimmer.validate().is_ok());
+    assert_eq!(
+        glimmer.fingerprint().unwrap(),
+        sha("6fd41a52f8b8a5527030bce374c84d798e19be09e5f63e51e747eec5f29c65df")
+    );
+    assert_eq!(glimmer.earlier_fingerprint().unwrap(), None);
+    let mut wrong_backend = glimmer.clone();
+    wrong_backend.host.backend = "cpu".into();
+    assert!(wrong_backend.validate().is_err());
+    let mut wrong_commit = glimmer.clone();
+    wrong_commit.host.source_commit = Some("b1b770d90d94cad9e9ea5b993bdbc383a522fb28".into());
+    assert!(wrong_commit.validate().is_err());
+    let mut wrong_engine = glimmer.clone();
+    wrong_engine.identity.engine = "b13465-000000000".into();
+    assert!(wrong_engine.validate().is_err());
 }

@@ -49,6 +49,16 @@
       "startup_timeout": 630,
       "cleanup_timeout": 110
     },
+    "mario-glimmer15-q4xl": {
+      "host": "oldman@oldman-mario.local",
+      "ssh_options": [],
+      "helper": ".local/lib/codex-mario-glimmer/glimmer-session.py",
+      "state_parent": ".local/state/codex-mario-glimmer",
+      "port": 8092,
+      "model_lock": "mario-llama-glimmer15-q4xl-v1.lock.json",
+      "startup_timeout": 150,
+      "cleanup_timeout": 40
+    },
     "bird-basalt-iq4": {
       "host": "oldman@oldman-bird.local",
       "ssh_options": [
@@ -112,7 +122,21 @@
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
       "drafting": "mtp4",
-      "model_lock": "bird-basalt-mistral5-nano-v1.lock.json",
+      "model_lock": "bird-basalt-mistral5-nano-v2.lock.json",
+      "startup_timeout": 450,
+      "cleanup_timeout": 65
+    },
+    "bird-basalt-glimmer15": {
+      "host": "oldman@oldman-bird.local",
+      "ssh_options": [
+        "-i",
+        "~/.ssh/id_ed25519_oldman_bird_codex"
+      ],
+      "helper": ".local/lib/codex-basalt/basalt-session.py",
+      "state_parent": ".local/state/codex-basalt",
+      "port": 8082,
+      "drafting": "dflash16",
+      "model_lock": "bird-basalt-glimmer15-v1.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },

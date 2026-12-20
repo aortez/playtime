@@ -598,7 +598,7 @@ class LlamaVerificationTests(unittest.TestCase):
 
     def test_basalt_release_must_be_versioned_under_local_share_basalt(self):
         base = self.root / '.local/share/basalt'
-        for version in ('0.4.1', '0.7.3'):
+        for version in ('0.4.1', '0.7.3', '0.10.0'):
             release = base / version / f'basalt-v{version}-linux-x64'
             release.mkdir(parents=True)
             self.assertEqual(verifier.basalt_release(release, home=self.root), release.resolve())
@@ -610,6 +610,54 @@ class LlamaVerificationTests(unittest.TestCase):
         outside.mkdir(parents=True)
         with self.assertRaisesRegex(RuntimeError, 'outside ~/.local/share/basalt'):
             verifier.basalt_release(outside, home=self.root)
+
+    def test_cuda_llama_pins_runtime_libraries_draft_model_and_normalizes_tags(self):
+        runtime_lib = self.runtime / 'bin/libggml-cuda.so.0'
+        runtime_lib.write_bytes(b'cuda-lib-v1')
+        draft = self.root / 'draft.gguf'
+        gguf(draft, 15)
+        cuda_build = {
+            'schema_version': 1,
+            'target': 'llama-server',
+            'backend': 'cuda',
+            'commit': '42d85ab2dbb15e92b62028d8a2857da30c64ce54',
+            'binary': {'path': 'bin/llama-server', 'sha256': self.build['binary']['sha256']},
+            'runtime_libraries': [
+                {
+                    'path': 'bin/libggml-cuda.so.0',
+                    'size': runtime_lib.stat().st_size,
+                    'sha256': hashlib.sha256(runtime_lib.read_bytes()).hexdigest(),
+                },
+            ],
+        }
+        (self.runtime / 'BUILD.json').write_text(json.dumps(cuda_build))
+
+        def serve_cuda(tag):
+            session, _ = self.serve(options=('--model-draft', str(draft), '--tags', tag))
+            rec = json.loads((session / 'llama-session.json').read_text())
+            rec['backend'] = 'cuda'
+            (session / 'llama-session.json').write_text(json.dumps(rec))
+            return session
+
+        session1 = serve_cuda('20261220T000001Z-100')
+        discovered = verifier.verify(session1, None)
+        expected = discovered['host']
+        self.assertEqual(expected['backend'], 'cuda')
+        self.assertEqual(expected['source_commit'], cuda_build['commit'])
+        # A second launch with a different per-session --tags value matches the same lock.
+        session2 = serve_cuda('20261220T000002Z-200')
+        self.assertEqual(verifier.verify(session2, expected)['host'], expected)
+        # Tampering with either the runtime CUDA library or the draft model fails verification.
+        runtime_lib.write_bytes(b'cuda-lib-tampered')
+        with self.assertRaisesRegex(RuntimeError, 'differs from its build record'):
+            verifier.verify(session2, expected)
+        runtime_lib.write_bytes(b'cuda-lib-v1')
+        draft_bytes = draft.read_bytes()
+        draft.write_bytes(draft_bytes + b'x')
+        with self.assertRaisesRegex(RuntimeError, 'differ from the reviewed'):
+            verifier.verify(session2, expected)
+        draft.write_bytes(draft_bytes)
+        self.assertEqual(verifier.verify(session2, expected)['host'], expected)
 
     def test_split_gguf_shards_expands_all_siblings_and_rejects_missing(self):
         single = self.root / 'single.gguf'

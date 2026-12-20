@@ -348,6 +348,38 @@ fn llama_locks_pin_the_reviewed_release_and_its_thinking_switch() {
     let mut commit = strata;
     commit.host.source_commit = Some(COMMIT.into());
     assert!(commit.validate().is_err());
+
+    // Reviewed CUDA b13465 lock with reasoning_effort template capabilities.
+    let glimmer: ModelLock = serde_json::from_str(include_str!(
+        "../../../models/mario-llama-glimmer15-q4xl-v1.lock.json"
+    ))
+    .unwrap();
+    assert!(glimmer.validate().is_ok());
+    assert_eq!(glimmer.identity.service, Service::LlamaServer);
+    assert_eq!(glimmer.host.backend, "cuda");
+    let mut wrong_backend = glimmer.clone();
+    wrong_backend.host.backend = "cpu".into();
+    assert!(wrong_backend.validate().is_err());
+    let mut unsupported_effort = glimmer.clone();
+    unsupported_effort.identity.template_capabilities["supports_reasoning_effort"] = json!(false);
+    assert!(unsupported_effort.validate().is_err());
+    let mut missing_level = glimmer.clone();
+    missing_level.identity.template_capabilities["reasoning_effort_levels"] =
+        json!(["low", "medium", "high"]);
+    assert!(missing_level.validate().is_err());
+
+    let work_body = body(&request(), &glimmer).unwrap();
+    assert_eq!(work_body["reasoning_format"], "deepseek");
+    assert_eq!(
+        work_body["chat_template_kwargs"],
+        json!({"reasoning_effort": "xhigh"})
+    );
+    let mut summary = request();
+    summary.purpose = RequestPurpose::Compaction;
+    assert_eq!(
+        body(&summary, &glimmer).unwrap()["chat_template_kwargs"],
+        json!({"reasoning_effort": "low"})
+    );
 }
 
 #[test]
