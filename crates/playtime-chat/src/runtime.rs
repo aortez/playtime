@@ -578,10 +578,10 @@ async fn drive<E: Effects>(
         if turn.pending().is_none_or(|e| e.id != effect.id) {
             continue;
         }
-        let tool_reply = if let Outcome::Tool(value) = &outcome {
-            Some(value.clone())
-        } else {
-            None
+        let tool_reply = match &outcome {
+            Outcome::Tool(value) => Some(value.clone()),
+            Outcome::ToolWithImages { result, .. } => Some(result.clone()),
+            _ => None,
         };
         let (next, error) = advance(
             turn,

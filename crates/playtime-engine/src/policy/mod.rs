@@ -216,12 +216,23 @@ impl Policy {
         config: &crate::compaction::PolicyConfig,
         saved: Option<&playtime_protocol::conversation::History>,
         input: &str,
+        images: &[crate::ImageAttachment],
         summary_override: Option<&str>,
     ) -> Result<Self, playtime_core::InvalidValue> {
-        let mut policy = Self::compaction(config)?;
+        let mut policy = if saved.is_some() {
+            Self::compaction(config)?
+        } else {
+            let inner = compaction::Compaction::new_with_images(config, images)?;
+            if !inner.initial_fits() {
+                return Err(playtime_core::InvalidValue(
+                    "initial compaction context cannot fit below the trigger with its required reserves",
+                ));
+            }
+            Self::Compaction(Box::new(inner))
+        };
         if let Self::Compaction(p) = &mut policy {
             if let Some(saved) = saved {
-                p.resume(saved, input)?;
+                p.resume(saved, input, images)?;
             }
             if let Some(override_text) = summary_override {
                 p.apply_summary_override(
@@ -387,13 +398,14 @@ impl Policy {
         tool: &ToolRequest,
         original: &Value,
         result: &Value,
+        images: &[crate::ImageAttachment],
         source: ToolResultSource,
     ) {
         match self {
             Self::Memento(policy) => policy.tool_result(&tool.name, result),
             #[cfg(feature = "test-harness")]
             Self::Probe(policy) => policy.tool_result(&tool.name, result),
-            Self::Compaction(policy) => policy.tool_result(tool, original, result, source),
+            Self::Compaction(policy) => policy.tool_result(tool, original, result, images, source),
         }
     }
     pub fn after_response(&mut self, view: View<'_>, complete: bool) -> Option<&'static str> {

@@ -402,9 +402,9 @@ def session(preset, profile, args, launch=None, signals=None, hold=None):
     native = read_only or (worker and worker_option(args, "--tool-backend", "docker") == "native")
     contract = worker and worker_option(args, "--output-contract") is not None
     chat_preset = selected_preset or "workshop"
-    if chat_preset not in ("workshop", "coding-host") or (headless and selected_preset is not None):
-        raise RuntimeError("--preset coding-host is an interactive chat preset")
-    host_tools = not headless and chat_preset == "coding-host"
+    if chat_preset not in ("workshop", "coding-host", "mouse") or (headless and selected_preset is not None):
+        raise RuntimeError("--preset coding-host/mouse are interactive chat presets")
+    host_tools = not headless and chat_preset in ("coding-host", "mouse")
     preset_args = ["--preset", selected_preset] if selected_preset else []
     if (native or host_tools) and environment is not None:
         raise RuntimeError("host/native tools cannot select a Docker environment")

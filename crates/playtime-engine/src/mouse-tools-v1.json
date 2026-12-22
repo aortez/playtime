@@ -1,0 +1,149 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "get_vitals",
+      "description": "Read live rover vitals: battery voltage, power_state (charging, full, discharging), charger cord status, bus watts, cycle duration/energy, gimbal pan/tilt, CPU temperature, forward LiDAR clearance, and whether motion is armed.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "look",
+      "description": "Aim the camera gimbal within safe bounds and capture a live camera frame. Returns telemetry metadata plus the captured image.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pan_deg": {
+            "type": "number",
+            "description": "Optional horizontal gimbal pan angle in degrees (-120 to +120, negative=left, positive=right). Omit to keep current pan."
+          },
+          "tilt_deg": {
+            "type": "number",
+            "description": "Optional vertical gimbal tilt angle in degrees (-20 to +45, negative=down, positive=up). Omit to keep current tilt."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "panorama",
+      "description": "Sweep up to 3 safe gimbal pan angles, capture a camera image at each angle, and return the gimbal to center (0 deg).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "angles_deg": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 1,
+            "maxItems": 3,
+            "description": "Pan angles in degrees (-120 to +120). Defaults to [-60, 0, 60]."
+          },
+          "tilt_deg": {
+            "type": "number",
+            "description": "Tilt angle in degrees (-20 to +45). Defaults to 0."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_map_state",
+      "description": "Read the latest LiDAR clearances, odometer/motion supervisor status, and last step summary.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_notes",
+      "description": "Read your persistent room and session notes file.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_notes",
+      "description": "Overwrite your persistent room and session notes (landmarks, layout observations, charging notes) so they survive compaction and future turns. Max 16 KiB.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Complete updated Markdown notes."
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "step",
+      "description": "Execute one bounded supervised wheel move (forward or pivot). Strictly refused unless motion is armed AND live vitals confirm the charger cord is unplugged.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "forward",
+              "pivot"
+            ],
+            "description": "Type of bounded step."
+          },
+          "distance_m": {
+            "type": "number",
+            "description": "Forward distance in meters (0.05 to 0.30). Required when kind is forward."
+          },
+          "angle_deg": {
+            "type": "number",
+            "description": "Pivot angle in degrees (-90 to +90, positive=left/CCW, negative=right/CW). Required when kind is pivot."
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "stop",
+      "description": "Immediately send a zero-velocity emergency stop to the drive motors.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  }
+]

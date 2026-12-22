@@ -3364,6 +3364,7 @@ dependencies = [
  "playtime-local",
  "playtime-protocol",
  "playtime-strata",
+ "reqwest",
  "rustix 1.1.4",
  "serde",
  "serde_json",

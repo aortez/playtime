@@ -195,4 +195,15 @@ fn llama_locks_keep_their_fingerprints_and_validate() {
     let mut wrong_engine = glimmer.clone();
     wrong_engine.identity.engine = "b13465-000000000".into();
     assert!(wrong_engine.validate().is_err());
+
+    let glimmer_vl = lock(include_str!(
+        "../../../models/mario-llama-glimmer15-q4xl-vl-v1.lock.json"
+    ));
+    assert!(glimmer_vl.validate().is_ok());
+    assert!(glimmer_vl.identity.vision);
+    assert_eq!(glimmer_vl.earlier_fingerprint().unwrap(), None);
+    assert_ne!(
+        glimmer_vl.fingerprint().unwrap(),
+        glimmer.fingerprint().unwrap()
+    );
 }

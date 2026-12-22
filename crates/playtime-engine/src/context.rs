@@ -1,6 +1,8 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::media::{DEFAULT_IMAGE_TOKEN_BUDGET, ImageAttachment};
+
 struct PythonFloats;
 
 impl serde_json::ser::Formatter for PythonFloats {
@@ -49,6 +51,75 @@ pub(crate) fn canonical(value: &Value) -> String {
 
 pub(crate) fn encoded_size(value: &Value) -> u64 {
     canonical(value).len() as u64
+}
+
+pub(crate) fn contains_image_parts(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(contains_image_parts),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("image")
+                && map.get("data_base64").is_some()
+            {
+                return true;
+            }
+            map.values().any(contains_image_parts)
+        }
+        _ => false,
+    }
+}
+
+fn strip_image_payloads(value: &Value, image_tokens: &mut u64) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| strip_image_payloads(v, image_tokens))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("image")
+                && map.get("data_base64").is_some()
+            {
+                let budget = map
+                    .get("token_budget")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_IMAGE_TOKEN_BUDGET);
+                *image_tokens = image_tokens.saturating_add(budget);
+                let mut stripped = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if k == "data_base64" {
+                        stripped.insert(k.clone(), Value::String(String::new()));
+                    } else {
+                        stripped.insert(k.clone(), v.clone());
+                    }
+                }
+                return Value::Object(stripped);
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), strip_image_payloads(v, image_tokens)))
+                    .collect(),
+            )
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Measure text canonical bytes and declared multimodal image token budgets
+/// separately so raw base64 payloads never masquerade as text tokens. For
+/// values with no image parts, this returns `(encoded_size(value), 0)`.
+pub(crate) fn context_size(value: &Value) -> (u64, u64) {
+    if !contains_image_parts(value) {
+        return (encoded_size(value), 0);
+    }
+    let mut image_tokens = 0u64;
+    let stripped = strip_image_payloads(value, &mut image_tokens);
+    (encoded_size(&stripped), image_tokens)
+}
+
+pub(crate) fn context_weight(value: &Value) -> u64 {
+    let (bytes, image_tokens) = context_size(value);
+    bytes.saturating_add(image_tokens)
 }
 
 /// The densest server measurement of this run: a request's prompt tokens and
@@ -145,11 +216,16 @@ impl ContextWindow {
 
     /// Record the server's prompt measurement of a request's exact input. The
     /// densest measurement wins, so content that tokenizes badly, such as
-    /// base64, only makes later estimates more conservative.
+    /// base64, only makes later estimates more conservative. Requests carrying
+    /// multimodal image attachments are excluded so vision patch tokens do not
+    /// skew the text byte-density calibration.
     pub fn calibrate(&mut self, messages: &[Value], tools: &[Value], prompt: Option<u64>) {
         let Some(tokens) = prompt.filter(|n| *n > 0) else {
             return;
         };
+        if messages.iter().any(contains_image_parts) {
+            return;
+        }
         let bytes = encoded_size(&json!({"messages": messages, "tools": tools}));
         if bytes == 0 {
             return;
@@ -172,21 +248,24 @@ impl ContextWindow {
         if let Some(tokens) = self.tokens
             && messages.starts_with(&self.messages)
         {
-            let extra = encoded_size(&json!(&messages[self.messages.len()..]));
+            let (extra_text, extra_images) = context_size(&json!(&messages[self.messages.len()..]));
             let changed_tools = if tools == self.tools {
                 0
             } else {
                 encoded_size(&json!(tools))
             };
             return (
-                tokens.saturating_add(extra).saturating_add(changed_tools),
+                tokens
+                    .saturating_add(extra_text)
+                    .saturating_add(extra_images)
+                    .saturating_add(changed_tools),
                 self.basis,
             );
         }
-        calibrated_tokens(
-            encoded_size(&json!({"messages": messages, "tools": tools})),
-            self.calibration,
-        )
+        let (text_bytes, image_tokens) =
+            context_size(&json!({"messages": messages, "tools": tools}));
+        let (text_tokens, basis) = calibrated_tokens(text_bytes, self.calibration);
+        (text_tokens.saturating_add(image_tokens), basis)
     }
 }
 
@@ -194,9 +273,41 @@ pub(crate) fn message(role: &str, content: impl Into<String>) -> Value {
     json!({"role": role, "content": content.into()})
 }
 
+pub(crate) fn user_message_with_images(
+    content: impl Into<String>,
+    images: &[ImageAttachment],
+) -> Value {
+    if images.is_empty() {
+        return message("user", content);
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(json!({"type": "text", "text": content.into()}));
+    for image in images {
+        parts.push(image.to_content_part());
+    }
+    json!({"role": "user", "content": parts})
+}
+
 pub(crate) fn tool_message(name: &str, result: &Value) -> Value {
     let name = if name.is_empty() { "unknown" } else { name };
     json!({"role": "tool", "tool_name": name, "content": canonical(result)})
+}
+
+pub(crate) fn tool_message_with_images(
+    name: &str,
+    result: &Value,
+    images: &[ImageAttachment],
+) -> Value {
+    if images.is_empty() {
+        return tool_message(name, result);
+    }
+    let name = if name.is_empty() { "unknown" } else { name };
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(json!({"type": "text", "text": canonical(result)}));
+    for image in images {
+        parts.push(image.to_content_part());
+    }
+    json!({"role": "tool", "tool_name": name, "content": parts})
 }
 
 /// The least that runs of base64 must total in a `read_file` slice before
@@ -765,5 +876,36 @@ mod tests {
             window.estimate(&other, &TOOLS).0
                 < encoded_size(&json!({"messages": other, "tools": &*TOOLS}))
         );
+    }
+
+    #[test]
+    fn multimodal_images_use_declared_token_budget_and_do_not_skew_text_calibration() {
+        let large_jpeg = vec![0xABu8; 45_000]; // ~60 KB base64
+        let img = ImageAttachment::from_bytes(
+            "image/jpeg",
+            &large_jpeg,
+            Some(640),
+            Some(480),
+            Some("front".into()),
+        )
+        .unwrap();
+        let msg = user_message_with_images("Describe the room", std::slice::from_ref(&img));
+        let raw_bytes = encoded_size(&msg);
+        assert!(raw_bytes > 55_000);
+        let (text_bytes, img_tokens) = context_size(&msg);
+        assert!(text_bytes < 500);
+        assert_eq!(img_tokens, 1024);
+
+        let mut window = ContextWindow::default();
+        let text_only = vec![message("user", "Hello world ".repeat(40))];
+        let text_only_bytes = encoded_size(&json!({"messages": text_only, "tools": []}));
+        window.calibrate(&text_only, &[], Some(text_only_bytes / 4));
+        let before = window.calibration();
+        // Image-bearing prompt must not overwrite text calibration.
+        window.calibrate(std::slice::from_ref(&msg), &[], Some(2500));
+        assert_eq!(window.calibration(), before);
+        let (est, basis) = window.estimate(std::slice::from_ref(&msg), &[]);
+        assert_eq!(basis, "calibrated_bytes");
+        assert!((1024..2000).contains(&est));
     }
 }

@@ -19,7 +19,10 @@ use super::{Inference, Proposal, View, parse_retry_notice};
 use crate::{
     ModelFailure, ModelResponse, ToolRequest,
     compaction::{PolicyConfig, structured_summary_transcript, summary_transcript},
-    context::{ContextWindow, encoded_size, fit_tool_result_with_notice, message, tool_message},
+    context::{
+        ContextWindow, context_size, fit_tool_result_with_notice, message,
+        tool_message_with_images, user_message_with_images,
+    },
     conversation::{Budget, ContextPolicy, History, Plan},
 };
 
@@ -143,6 +146,7 @@ impl Compaction {
         &mut self,
         saved: &playtime_protocol::conversation::History,
         input: &str,
+        images: &[crate::ImageAttachment],
     ) -> Result<(), playtime_core::InvalidValue> {
         self.root = saved.root.clone();
         self.summary = saved.summary.clone();
@@ -162,7 +166,7 @@ impl Compaction {
         if let Some(long_work) = &saved.long_work {
             self.long_work = Some(long_work.clone());
         }
-        self.notices.push(message("user", input));
+        self.notices.push(user_message_with_images(input, images));
         Ok(())
     }
 
@@ -251,6 +255,13 @@ impl Compaction {
     }
 
     pub fn new(config: &PolicyConfig) -> Result<Self, playtime_core::InvalidValue> {
+        Self::new_with_images(config, &[])
+    }
+
+    pub fn new_with_images(
+        config: &PolicyConfig,
+        images: &[crate::ImageAttachment],
+    ) -> Result<Self, playtime_core::InvalidValue> {
         let long_work = config
             .settings
             .long_work
@@ -268,7 +279,7 @@ impl Compaction {
                     "system",
                     format!("{}\n\n{}", config.protocol, config.inventory),
                 ),
-                message("user", &config.prompt),
+                user_message_with_images(&config.prompt, images),
             ],
             summary: None,
             failures: Failures::default(),
@@ -800,7 +811,7 @@ impl Compaction {
             .messages
             .iter()
             .filter(|message| message["role"] == "tool")
-            .map(encoded_size)
+            .map(|message| context_size(message).0)
             .sum();
         let available = view
             .config
@@ -822,6 +833,7 @@ impl Compaction {
         tool: &ToolRequest,
         original: &Value,
         result: &Value,
+        images: &[crate::ImageAttachment],
         source: ToolResultSource,
     ) {
         if let Some(long_work) = &mut self.long_work {
@@ -833,7 +845,9 @@ impl Compaction {
         exchange
             .failures
             .observe(&exchange.request_id, tool, original, source);
-        exchange.messages.push(tool_message(&tool.name, result));
+        exchange
+            .messages
+            .push(tool_message_with_images(&tool.name, result, images));
     }
     /// A parse failure is retried, as in memento, for a work request or a
     /// summary. A summary answered with tool calls is retried the same way:
@@ -975,18 +989,18 @@ pub(crate) fn validate_chat_history(
     let text = |m: &Value, role: &str| {
         m["role"] == role && m["content"].is_string() && m.get("tool_calls").is_none()
     };
+    let multimodal = |m: &Value, role: &str, nonempty_text: bool| {
+        m["role"] == role
+            && crate::media::valid_content(&m["content"], nonempty_text)
+            && m.get("tool_calls").is_none()
+    };
     if history.root.len() != 2
         || history.root[0]
             != message(
                 "system",
                 format!("{}\n\n{}", config.instructions, config.inventory),
             )
-        || !text(&history.root[1], "user")
-        || history.root[1]["content"]
-            .as_str()
-            .unwrap()
-            .trim()
-            .is_empty()
+        || !multimodal(&history.root[1], "user", true)
         || history
             .summary
             .as_ref()
@@ -1013,7 +1027,10 @@ pub(crate) fn validate_chat_history(
         }
         Failures::restore(&exchange.failures)?;
         let mut messages = exchange.messages.iter().peekable();
-        while messages.peek().is_some_and(|m| text(m, "user")) {
+        while messages
+            .peek()
+            .is_some_and(|m| multimodal(m, "user", false))
+        {
             messages.next();
         }
         let response = messages.next().ok_or_else(invalid)?;
@@ -1028,7 +1045,7 @@ pub(crate) fn validate_chat_history(
         }
         for call in calls {
             let result = messages.next().ok_or_else(invalid)?;
-            if !text(result, "tool")
+            if !multimodal(result, "tool", false)
                 || !call["function"]["name"].is_string()
                 || result["tool_name"] != call["function"]["name"]
             {

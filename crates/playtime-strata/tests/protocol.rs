@@ -421,3 +421,94 @@ fn basalt_080_requests_suppress_duplicate_summary_channel_and_decoder_accepts_su
     assert_eq!(done.response.message["thinking"], "step 1");
     assert_eq!(done.response.message["content"], "ok");
 }
+
+#[test]
+fn multimodal_messages_encode_for_vision_llama_and_basalt_and_reject_text_only_llama() {
+    let img_part = json!({
+        "type": "image",
+        "media_type": "image/jpeg",
+        "data_base64": "/9j/4AAQ",
+        "sha256": "0".repeat(64),
+        "token_budget": 1024,
+        "width": 640,
+        "height": 480
+    });
+    let mut req = request();
+    req.messages = vec![
+        json!({"role": "system", "content": "Be concise."}),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What do you see?"},
+                img_part.clone()
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "look", "arguments": {}}
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_name": "look",
+            "content": [
+                {"type": "text", "text": "{\"pan_deg\":0}"},
+                img_part
+            ]
+        }),
+    ];
+    req.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "look",
+            "description": "Capture a view",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    })];
+
+    // Text-only llama-server lock rejects image inputs.
+    let text_llama: ModelLock = serde_json::from_str(include_str!(
+        "../../../models/mario-llama-glimmer15-q4xl-v1.lock.json"
+    ))
+    .unwrap();
+    assert!(!text_llama.identity.vision);
+    let err = encode_request(&req, &text_llama, &Limits::default()).unwrap_err();
+    assert_eq!(err.kind, FailureKind::Request);
+
+    // Vision-enabled llama-server lock encodes Chat Completions image_url parts
+    // on both user and tool messages.
+    let mut vision_llama = text_llama.clone();
+    vision_llama.identity.vision = true;
+    let body: Value =
+        serde_json::from_slice(&encode_request(&req, &vision_llama, &Limits::default()).unwrap())
+            .unwrap();
+    assert_eq!(
+        body["messages"][1]["content"][1],
+        json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}})
+    );
+    assert_eq!(
+        body["messages"][3]["content"][1],
+        json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}})
+    );
+
+    // Basalt Responses API encodes input_text / input_image parts.
+    let basalt: ModelLock = serde_json::from_str(include_str!(
+        "../../../models/bird-basalt-glimmer15-v1.lock.json"
+    ))
+    .unwrap();
+    let resp_body: Value =
+        serde_json::from_slice(&encode_request(&req, &basalt, &Limits::default()).unwrap())
+            .unwrap();
+    assert_eq!(
+        resp_body["input"][1]["content"][1],
+        json!({"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQ"})
+    );
+    assert_eq!(
+        resp_body["input"][4]["output"][1],
+        json!({"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/4AAQ"})
+    );
+}

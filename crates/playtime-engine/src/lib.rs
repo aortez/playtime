@@ -13,6 +13,7 @@ mod controller;
 pub mod conversation;
 pub mod evidence;
 pub mod execution;
+pub mod media;
 mod policy;
 pub mod simulation;
 mod types;
@@ -20,5 +21,6 @@ mod validation;
 
 pub use control::*;
 pub use controller::{Controller, LIFECYCLE_MS};
+pub use media::ImageAttachment;
 pub use policy::SessionInput;
 pub use types::*;

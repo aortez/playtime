@@ -46,10 +46,20 @@ impl Chat {
         input: &str,
         now: u64,
     ) -> Self {
+        Self::new_with_images(config, previous, input, Vec::new(), now)
+    }
+
+    fn new_with_images(
+        config: ConversationConfig,
+        previous: Option<ConversationCheckpoint>,
+        input: &str,
+        images: Vec<ImageAttachment>,
+        now: u64,
+    ) -> Self {
         let run_id = RunId::new(format!("turn-{now}")).unwrap();
         let controller = Controller::chat(
             config,
-            ConversationTurn::new(input.into(), previous),
+            ConversationTurn::new(input.into(), previous).with_images(images),
             run_id,
             SequentialIds,
             now,
@@ -369,6 +379,7 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
             ToolProfile::NativeV1 => ",\"tool_profile\":\"native_v1\"",
             ToolProfile::InPlaceV1 => ",\"tool_profile\":\"in_place_v1\"",
             ToolProfile::InPlaceLeadV1 => ",\"tool_profile\":\"in_place_lead_v1\"",
+            ToolProfile::MouseV1 => ",\"tool_profile\":\"mouse_v1\"",
         };
         let expected = format!(
             "{{\"schema_version\":1,\"model\":{},\"workspace\":{},\"instructions\":{},\"inventory\":{},\"mode\":\"simulation\",\"tool_policy\":{},\"parameters\":{},\"compaction\":{{\"schema_version\":1,\"trigger_percent\":75,\"recent_exchanges\":2,\"summary_tokens\":256,\"instructions\":{},\"allow_finish_run\":false{suffix}}}}}",
@@ -1218,4 +1229,48 @@ fn summary_length_retry_refused_when_wall_budget_cannot_cover_prefill_and_follow
     ));
     turn2.complete(Outcome::Cleaned(vec![]));
     assert!(turn2.controller.conversation_checkpoint().is_none());
+}
+
+#[test]
+fn multimodal_user_and_tool_images_survive_resume_and_compact_to_markers() {
+    let mut cfg = config();
+    cfg.compaction.trigger_percent = 50;
+    cfg.compaction.recent_exchanges = 1;
+    let img = ImageAttachment::from_bytes(
+        "image/jpeg",
+        &vec![0xD8u8; 4_000],
+        Some(640),
+        Some(480),
+        Some("front".into()),
+    )
+    .unwrap();
+    let mut first = Chat::new_with_images(cfg.clone(), None, "Look ahead.", vec![img.clone()], 0);
+    let req1 = first.request();
+    assert!(req1.messages[1]["content"].is_array());
+    assert_eq!(req1.messages[1]["content"][1]["type"], "image");
+    assert!(req1.context_input_bound < 5_000);
+
+    first.response(
+        json!({"role":"assistant", "tool_calls":[{"function":{"name":"read_file", "arguments":{"path":"snap.jpg"}}}]}),
+        "tool_calls",
+    );
+    first.complete(Outcome::ToolWithImages {
+        result: json!({"ok": true, "pan_deg": 0}),
+        images: vec![img.clone()],
+    });
+    let tool_msg = first.request().messages.last().unwrap();
+    assert_eq!(tool_msg["role"], "tool");
+    assert_eq!(tool_msg["content"][1]["type"], "image");
+
+    let saved = first.final_reply("I see a hallway ahead.");
+    cfg.validate_checkpoint(&saved).unwrap();
+
+    // Force compaction on turn 2 (exchange 0 with the tool image is older than
+    // recent_exchanges = 1) and confirm the summary transcript strips raw
+    // base64 into deterministic [image: ...] markers.
+    let turn2 = Chat::new(cfg, Some(saved), &"check ".repeat(1800), 1000);
+    assert_eq!(turn2.request().purpose, RequestPurpose::Compaction);
+    let summary_user = turn2.request().messages[1]["content"].as_str().unwrap();
+    assert!(summary_user.contains("[image: image/jpeg 640x480 sha256="));
+    assert!(!summary_user.contains(&img.data_base64));
 }

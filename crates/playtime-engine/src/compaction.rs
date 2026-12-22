@@ -108,7 +108,7 @@ fn transcript(
     }
     text.push_str("\n\nThe older conversation, oldest first:");
     for message in conversation {
-        let content = message["content"].as_str().unwrap_or("");
+        let content = crate::media::render_content_for_summary(&message["content"]);
         match message["role"].as_str() {
             Some("assistant") => {
                 let calls = message["tool_calls"]

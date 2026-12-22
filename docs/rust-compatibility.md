@@ -2278,3 +2278,27 @@ each grow by 195 bytes. Work requests and the memento fixtures are unchanged.
 A length-truncated summary may retry once with shorter instructions when
 time and token budgets permit. A second truncation stops the run with
 `CompactionFailed`. Neither partial summary replaces the conversation.
+
+## Multimodal image attachments and MouseV1 preset (2026-12-21)
+
+`playtime-engine` adds optional bounded multimodal image attachments (`ImageAttachment`,
+`ConversationTurn.images`, and `Outcome::ToolWithImages`) stored as typed `text`/`image`
+parts inside `user` and `tool` message `content` arrays. Plain string `content` messages
+keep their exact representation, token accounting, and checkpoints. When image parts are
+present, `context.rs` accounts for them using their declared `token_budget` instead of raw
+base64 bytes, skips updating text density calibration on image requests, and `compaction.rs`
+renders images as deterministic `[image: ...]` placeholders in summary transcripts so raw
+pixels are dropped on compaction.
+
+`playtime-strata` adds an optional `vision: bool` flag (omitted when `false`) to `Identity`,
+allowing reviewed `llama-server` locks with `modalities.vision == true` (while still rejecting
+audio and keeping all text-only lock fingerprints unchanged) and adds `b13598` (`a1798caa4...`)
+to the reviewed CUDA `llama-server` releases. `encode_request` translates normalized image parts
+to Chat Completions `image_url` (gated on `lock.identity.vision && supports_typed_content`) and
+Responses API `input_image`. `verify-strata-host.py` attests `--mmproj` into
+`artifacts_manifest_sha256` whenever present.
+
+`ToolProfile::MouseV1` and `playtime-chat --preset mouse` add an opt-in embodied rover harness
+supporting both live `moused` HTTP (`--mouse-url`) and deterministic offline simulation
+(`--mouse-sim`), with schema version 2 configs and a hard charger-cord safety gate on `step`.
+No existing archived run, recipe, lock fingerprint, released coding prompt, or golden changes.

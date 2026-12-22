@@ -187,8 +187,10 @@ def chat_options(args):
     # added to these sets.
     values = {'--workspace', '--state-dir', '--session', '--recover-compaction', '--recover-interrupted',
               '--inspect-interrupted', '--prompt', '--prompt-file', '--completion-receipt', '--launch-id', '--context-tokens', '--wall-seconds', '--tokens-per-call',
-              '--generated-tokens', '--summary-tokens', '--output-bytes', '--agent-prompt', '--preset'}
-    switches = {'--json', '--stream', '--select-session', '--list-sessions', '--acknowledge-uncertain-tools'}
+              '--generated-tokens', '--summary-tokens', '--output-bytes', '--agent-prompt', '--preset',
+              '--mouse-url', '--notes-file'}
+    switches = {'--json', '--stream', '--select-session', '--list-sessions', '--acknowledge-uncertain-tools',
+                '--mouse-sim', '--mouse-sim-unplugged', '--allow-motion'}
     parsed = {}
     i = 0
     while i < len(args):

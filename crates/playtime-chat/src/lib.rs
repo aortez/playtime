@@ -6,6 +6,7 @@ pub mod helper;
 pub mod host;
 pub mod inplace;
 pub mod lead;
+pub mod mouse;
 pub mod native;
 pub mod output;
 pub mod prompt;
