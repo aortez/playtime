@@ -120,17 +120,159 @@
           },
           "distance_m": {
             "type": "number",
-            "description": "Forward distance in meters (0.05 to 0.30). Required when kind is forward."
+            "description": "Forward distance in metres, required for forward.",
+            "minimum": 0.05,
+            "maximum": 0.25
           },
           "angle_deg": {
             "type": "number",
-            "description": "Pivot angle in degrees (-90 to +90, positive=left/CCW, negative=right/CW). Required when kind is pivot."
+            "description": "Pivot 5 to 90 degrees in magnitude, positive=right/CW, negative=left/CCW. Required for pivot.",
+            "minimum": -90,
+            "maximum": 90
           }
         },
         "required": [
           "kind"
         ],
         "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_map_image",
+      "description": "Get an annotated rover-up map PNG and body, space, experience and purpose JSON. Includes revision, pose, camera cone, trail, candidate routes, pins and recent outcomes. Red pins are keep-outs even in free LiDAR cells.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "record_landmark",
+      "description": "Pin a visual observation. Give exactly one pair (world x_m/y_m, body dx_m/dy_m, or body bearing_deg/range_m). Use low_obstacle=true to exclude a below-scan hazard from routes. Refresh get_map_image afterwards.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Short unique name."
+          },
+          "radius_m": {
+            "type": "number",
+            "description": "Footprint radius in metres.",
+            "minimum": 0.04,
+            "maximum": 0.5
+          },
+          "low_obstacle": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "dx_m": {
+            "type": "number",
+            "description": "Forward from the current pose, metres."
+          },
+          "dy_m": {
+            "type": "number",
+            "description": "Right from the current pose, metres."
+          },
+          "x_m": {
+            "type": "number",
+            "description": "Map X, metres."
+          },
+          "y_m": {
+            "type": "number",
+            "description": "Map Y, metres."
+          },
+          "bearing_deg": {
+            "type": "number",
+            "description": "Relative to chassis forward, positive right.",
+            "minimum": -180,
+            "maximum": 180
+          },
+          "range_m": {
+            "type": "number",
+            "description": "Estimated distance in metres.",
+            "minimum": 0.05,
+            "maximum": 8
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "radius_m",
+          "low_obstacle"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "move_path",
+      "description": "Request one supervised blended path. All waypoints are relative to the SAME starting pose, +dx forward, +dy right. Max 1.2 m from start, segments at least 0.05 m, total at most 2.4 m. Requires armed, untethered, idle rover.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "waypoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "dx_m": {
+                  "type": "number",
+                  "description": "Forward from the current pose, metres."
+                },
+                "dy_m": {
+                  "type": "number",
+                  "description": "Right from the current pose, metres."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "dx_m",
+                "dy_m"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 12
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "waypoints"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "navigate_to_viewpoint",
+      "description": "Request the latest checked route to a previously shown candidate using its id and map revision. Requires armed, untethered, idle rover. Refresh the map after any veto or motion.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "revision"
+        ]
       }
     }
   },

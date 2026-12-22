@@ -3,7 +3,16 @@
 //! `moused` and a deterministic in-process simulated rover for repeatable
 //! multimodal experiments.
 
+// draw and landmarks are the portable Mouse renderer, versioned here so a
+// standalone Playtime checkout can run the offline missions. See docs/mouse.md.
+#[cfg(test)]
+mod contract_tests;
+mod draw;
+mod landmarks;
+mod sim;
+mod spatial;
 use crate::{Result, runtime::Effects};
+use landmarks::{Landmark, MapPose, Point, SpatialMap};
 use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +34,7 @@ const PAN_MAX_DEG: f64 = 120.0;
 const TILT_MIN_DEG: f64 = -20.0;
 const TILT_MAX_DEG: f64 = 45.0;
 const STEP_DIST_MIN_M: f64 = 0.05;
-const STEP_DIST_MAX_M: f64 = 0.30;
+const STEP_DIST_MAX_M: f64 = 0.25;
 const STEP_ANGLE_MIN_DEG: f64 = -90.0;
 const STEP_ANGLE_MAX_DEG: f64 = 90.0;
 
@@ -60,11 +69,15 @@ struct SimState {
     tether_state: String,
     battery_v: f64,
     forward_clearance_m: f64,
+    screen_y: f64,
+    sectors: [Option<f64>; 24],
     pan_deg: f64,
     tilt_deg: f64,
-    x_m: f64,
-    y_m: f64,
-    yaw_deg: f64,
+    pose: MapPose,
+    trail: Vec<Point>,
+    pins: Vec<Landmark>,
+    cells: Vec<u8>,
+    revision: u64,
     steps_executed: u64,
 }
 
@@ -75,6 +88,9 @@ pub struct MouseWorkspace {
     allow_motion: bool,
     notes_path: PathBuf,
     motion_dispatched: bool,
+    mission: String,
+    recent: std::collections::VecDeque<Value>,
+    offered: Option<SpatialMap>,
 }
 
 impl MouseWorkspace {
@@ -97,18 +113,23 @@ impl MouseWorkspace {
                 )
             }
             MouseTarget::Simulated(cfg) => {
-                let state = SimState {
+                let mut state = SimState {
                     charging: cfg.charging,
                     tether_state: cfg.tether_state.clone(),
                     battery_v: cfg.battery_v,
                     forward_clearance_m: cfg.forward_clearance_m,
+                    screen_y: cfg.forward_clearance_m,
+                    sectors: [None; 24],
                     pan_deg: 0.0,
                     tilt_deg: 0.0,
-                    x_m: 0.0,
-                    y_m: 0.0,
-                    yaw_deg: 0.0,
+                    pose: MapPose::default(),
+                    trail: vec![Point::default()],
+                    pins: vec![],
+                    cells: vec![],
+                    revision: 1,
                     steps_executed: 0,
                 };
+                state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
             }
         };
@@ -119,7 +140,14 @@ impl MouseWorkspace {
             allow_motion,
             notes_path,
             motion_dispatched: false,
+            mission: String::new(),
+            recent: Default::default(),
+            offered: None,
         })
+    }
+
+    pub fn set_mission(&mut self, prompt: &str) {
+        self.mission = prompt.chars().take(1024).collect();
     }
 
     pub fn binding(&self) -> Value {
@@ -128,6 +156,7 @@ impl MouseWorkspace {
             MouseTarget::Simulated(cfg) => json!({
                 "kind": "simulated",
                 "charging": cfg.charging,
+                "tether_state": cfg.tether_state,
                 "battery_v": cfg.battery_v,
                 "forward_clearance_m": cfg.forward_clearance_m,
             }),
@@ -150,12 +179,12 @@ impl MouseWorkspace {
             }
         };
         let motion = if self.allow_motion {
-            "Bounded wheel steps are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
+            "Bounded step, move_path and navigate_to_viewpoint requests are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
         } else {
-            "Motion is disarmed (stationary inspection mode); `step` is refused."
+            "Motion is disarmed (stationary inspection mode); all wheel requests are refused."
         };
         format!(
-            "{mode} {motion} Available tools: get_vitals, look, panorama, get_map_state, read_notes, update_notes, step, stop. Persistent notes live at {}.",
+            "{mode} {motion} Available tools: get_vitals, look, panorama, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, stop. Persistent notes live at {}.",
             self.notes_path.display()
         )
     }
@@ -237,6 +266,15 @@ impl MouseWorkspace {
             let resp = req.send().await?;
             let status = resp.status();
             let text = resp.text().await?;
+            if matches!(path, "/step" | "/path") && status.is_client_error() {
+                // The supervisor explicitly declined this request. A /stop here
+                // could interrupt somebody else's already active command.
+                let reason = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                return Ok(
+                    json!({"ok":false,"vetoed":true,"reason":"supervisor_rejected",
+                    "status":status.as_u16(),"error":reason["error"]}),
+                );
+            }
             if !status.is_success() {
                 return Err(format!("POST {path} returned HTTP {status}: {text}").into());
             }
@@ -311,7 +349,7 @@ impl MouseWorkspace {
                     "gimbal_tilt_deg": sim.tilt_deg,
                     "forward_clearance_m": sim.forward_clearance_m,
                     "forward_coverage_ok": true,
-                    "reflex_veto": false,
+                    "reflex_veto": sim.forward_clearance_m < 0.25,
                     "motion_mode": "idle",
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
@@ -319,6 +357,74 @@ impl MouseWorkspace {
             }
             _ => Err("inconsistent mouse workspace state".into()),
         }
+    }
+
+    async fn point_camera(
+        &self,
+        pan: Option<f64>,
+        tilt: Option<f64>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(f64, f64, u64)> {
+        let cur = self
+            .live_get_json("/motion", deadline, cancel.clone())
+            .await?;
+        let old = gimbal_pose(&cur)?;
+        if pan.is_none() && tilt.is_none() {
+            return Ok((old.0, old.1, 0));
+        }
+        let cmd = json!({"pan_deg":pan.unwrap_or(old.0).clamp(PAN_MIN_DEG,PAN_MAX_DEG),
+                        "tilt_deg":tilt.unwrap_or(old.1).clamp(TILT_MIN_DEG,TILT_MAX_DEG)});
+        let resp = self
+            .live_post_json("/gimbal", Some(&cmd), deadline, cancel.clone())
+            .await?;
+        let pos = gimbal_pose(&resp)?;
+        let ms = settle_ms(old, pos, resp["estimated_settle_ms"].as_u64());
+        if ms > 10000 {
+            return Err("invalid gimbal settle estimate".into());
+        }
+        bounded(deadline, &cancel, async {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        })
+        .await?;
+        Ok((pos.0, pos.1, ms))
+    }
+
+    // The first JPEG can be from the stream cache, even once the servo is still.
+    async fn fresh_frame(&self, deadline: Instant, cancel: CancellationToken) -> Result<Vec<u8>> {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return Err("camera requires live target".into());
+        };
+        let client = self.http.as_ref().ok_or("missing HTTP client")?;
+        bounded(deadline, &cancel, async {
+            let mut previous = None;
+            for attempt in 0..5 {
+                let resp = client
+                    .get(format!("{base_url}/snapshot.jpg"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let seq = resp
+                    .headers()
+                    .get("x-frame-seq")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                let bytes = resp.bytes().await?;
+                if attempt != 0
+                    && (previous.is_none() || seq.zip(previous).is_some_and(|(a, b)| a > b))
+                {
+                    if jpeg_dimensions(&bytes).is_none() {
+                        return Err("invalid camera JPEG".into());
+                    }
+                    return Ok(bytes.to_vec());
+                }
+                previous = previous.or(seq);
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+            Err("camera returned a stale frame after settling".into())
+        })
+        .await
     }
 
     async fn capture_view(
@@ -330,46 +436,10 @@ impl MouseWorkspace {
     ) -> Result<(Value, ImageAttachment)> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let (actual_pan, actual_tilt) = if pan_deg.is_some() || tilt_deg.is_some() {
-                    let current = self
-                        .live_get_json("/motion", deadline, cancel.clone())
-                        .await?;
-                    let cur_pan = current["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0);
-                    let cur_tilt = current["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0);
-                    let target_pan = pan_deg.unwrap_or(cur_pan).clamp(PAN_MIN_DEG, PAN_MAX_DEG);
-                    let target_tilt = tilt_deg
-                        .unwrap_or(cur_tilt)
-                        .clamp(TILT_MIN_DEG, TILT_MAX_DEG);
-                    let resp = self
-                        .live_post_json(
-                            "/gimbal",
-                            Some(&json!({"pan_deg": target_pan, "tilt_deg": target_tilt})),
-                            deadline,
-                            cancel.clone(),
-                        )
-                        .await?;
-                    // Wait briefly for the servo to settle and a fresh MJPEG frame to arrive.
-                    bounded(deadline, &cancel, async {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        Ok::<(), crate::Error>(())
-                    })
+                let (actual_pan, actual_tilt, wait_ms) = self
+                    .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
                     .await?;
-                    (
-                        resp["pan_deg"].as_f64().unwrap_or(target_pan),
-                        resp["tilt_deg"].as_f64().unwrap_or(target_tilt),
-                    )
-                } else {
-                    let current = self
-                        .live_get_json("/motion", deadline, cancel.clone())
-                        .await?;
-                    (
-                        current["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0),
-                        current["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0),
-                    )
-                };
-                let jpeg = self
-                    .live_get_bytes("/snapshot.jpg", deadline, cancel)
-                    .await?;
+                let jpeg = self.fresh_frame(deadline, cancel).await?;
                 let (w, h) = jpeg_dimensions(&jpeg)
                     .map(|(w, h)| (Some(w), Some(h)))
                     .unwrap_or((None, None));
@@ -381,6 +451,7 @@ impl MouseWorkspace {
                     "source": "live",
                     "pan_deg": actual_pan,
                     "tilt_deg": actual_tilt,
+                    "settle_ms":wait_ms,
                     "width": w,
                     "height": h,
                     "bytes": jpeg.len(),
@@ -398,22 +469,25 @@ impl MouseWorkspace {
                 }
                 let pan = sim.pan_deg;
                 let tilt = sim.tilt_deg;
-                let (scene_desc, rgb) = sim_scene_for_bearing(pan);
-                let png = render_solid_png(64, 48, rgb[0], rgb[1], rgb[2]);
+                let png = sim.camera()?;
                 let label = format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg");
-                let img =
-                    ImageAttachment::from_bytes("image/png", &png, Some(64), Some(48), Some(label))
-                        .map_err(|e| e.0)?;
+                let img = ImageAttachment::from_bytes(
+                    "image/png",
+                    &png,
+                    Some(sim::CAM_W),
+                    Some(sim::CAM_H),
+                    Some(label),
+                )
+                .map_err(|e| e.0)?;
                 let meta = json!({
                     "ok": true,
                     "source": "simulated",
                     "pan_deg": pan,
                     "tilt_deg": tilt,
-                    "width": 64,
-                    "height": 48,
+                    "width": sim::CAM_W,
+                    "height": sim::CAM_H,
                     "bytes": png.len(),
                     "sha256": img.sha256,
-                    "simulated_scene_hint": scene_desc,
                 });
                 Ok((meta, img))
             }
@@ -426,6 +500,11 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Outcome {
+        if cancel.is_cancelled() || deadline <= Instant::now() {
+            return Outcome::Tool(
+                json!({"ok":false,"error":"mouse tool cancelled or deadline expired"}),
+            );
+        }
         let res = match request.name.as_str() {
             "get_vitals" => self.fetch_vitals(deadline, cancel).await.map(Outcome::Tool),
             "look" => {
@@ -446,6 +525,15 @@ impl MouseWorkspace {
                 .tool_map_state(deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "get_map_image" => self.map_image(deadline, cancel).await,
+            "record_landmark" => self
+                .record_landmark(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "move_path" | "navigate_to_viewpoint" => self
+                .path_tool(request, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
             "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
             "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
             "step" => self
@@ -458,13 +546,26 @@ impl MouseWorkspace {
                 "error": format!("unknown mouse tool: {other}"),
             }))),
         };
-        match res {
+        // Never retry an ambiguous POST. Attempt a prompt stop even on
+        // cancellation. The normal session cleanup will retry a failed stop.
+        if self.motion_dispatched
+            && res.is_err()
+            && matches!(
+                request.name.as_str(),
+                "move_path" | "step" | "navigate_to_viewpoint"
+            )
+        {
+            let _ = self.cleanup(Instant::now() + Duration::from_secs(1)).await;
+        }
+        let outcome = match res {
             Ok(outcome) => outcome,
             Err(error) => Outcome::Tool(json!({
                 "ok": false,
                 "error": error.to_string(),
             })),
-        }
+        };
+        self.remember(request, &outcome);
+        outcome
     }
 
     async fn tool_panorama(
@@ -495,33 +596,33 @@ impl MouseWorkspace {
             .clamp(TILT_MIN_DEG, TILT_MAX_DEG);
         let mut frames = Vec::with_capacity(angles.len());
         let mut images = Vec::with_capacity(angles.len());
-        for angle in angles {
-            let (meta, img) = self
-                .capture_view(Some(angle), Some(tilt), deadline, cancel.clone())
-                .await?;
-            frames.push(meta);
-            images.push(img);
-        }
-        // Return gimbal to center after panorama sweep.
-        match &self.target {
-            MouseTarget::Live { .. } => {
-                let _ = self
-                    .live_post_json("/gimbal", Some(&json!({"center": true})), deadline, cancel)
-                    .await;
+        let sweep = async {
+            for angle in angles {
+                let (meta, img) = self
+                    .capture_view(Some(angle), Some(tilt), deadline, cancel.clone())
+                    .await?;
+                frames.push(meta);
+                images.push(img);
             }
-            MouseTarget::Simulated(_) => {
-                if let Some(sim) = self.sim.as_mut() {
-                    sim.pan_deg = 0.0;
-                    sim.tilt_deg = 0.0;
-                }
-            }
+            Ok::<(), crate::Error>(())
         }
+        .await;
+        let centered = if let Some(sim) = &mut self.sim {
+            sim.pan_deg = 0.;
+            sim.tilt_deg = 0.;
+            true
+        } else {
+            self.point_camera(Some(0.), Some(0.), deadline, cancel)
+                .await
+                .is_ok()
+        };
+        sweep?;
         Ok(Outcome::ToolWithImages {
             result: json!({
                 "ok": true,
                 "frame_count": frames.len(),
                 "frames": frames,
-                "gimbal_recentered": true,
+                "gimbal_recentered": centered,
             }),
             images,
         })
@@ -539,6 +640,10 @@ impl MouseWorkspace {
                     "telemetry_age_ms": status["motion"]["telemetry_age_ms"],
                     "gimbal": status["motion"]["gimbal"],
                     "mode": status["motion"]["mode"],
+                    "last_step": status["motion"]["last_step"].as_object().map(|s|json!({
+                        "step_id":s.get("step_id"),"move":s.get("move_spec"),"stop_reason":s.get("stop_reason"),
+                        "settled":s.get("settled_at_rest"),"travel_cm":s.get("travel_cm"),"gyro_deg":s.get("gyro_deg")
+                    })),
                     "odometer_cm": {
                         "left": status["last_telemetry"]["odl_cm"],
                         "right": status["last_telemetry"]["odr_cm"],
@@ -552,7 +657,7 @@ impl MouseWorkspace {
             (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
                 "ok": true,
                 "source": "simulated",
-                "pose": {"x_m": sim.x_m, "y_m": sim.y_m, "yaw_deg": sim.yaw_deg},
+                "pose": sim.pose,
                 "lidar": {
                     "forward_clearance_m": sim.forward_clearance_m,
                     "forward_coverage_ok": true,
@@ -560,6 +665,7 @@ impl MouseWorkspace {
                 },
                 "gimbal": {"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg},
                 "steps_executed": sim.steps_executed,
+                "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
             })),
             _ => Err("inconsistent mouse workspace state".into()),
         }
@@ -620,28 +726,11 @@ impl MouseWorkspace {
         cancel: CancellationToken,
     ) -> Result<Value> {
         if !self.allow_motion {
-            return Ok(json!({
-                "ok": false,
-                "vetoed": true,
-                "reason": "motion_disabled",
-                "message": "Motion is disarmed in this session. Relaunch with --allow-motion only when Mouse is unplugged in clear space.",
-            }));
+            return Ok(json!({"ok":false,"reason":"motion_disabled","vetoed":true}));
         }
-        // Always re-verify live tether & charging status before commanding any wheel motion.
         let vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
-        let charging_estimate = vitals["charging_estimate"].as_str().unwrap_or("unknown");
-        let tether_state = vitals["tether_state"].as_str().unwrap_or("unknown");
-        if tether_state != "disconnected" || matches!(charging_estimate, "charging" | "full") {
-            return Ok(json!({
-                "ok": false,
-                "vetoed": true,
-                "reason": "tether_not_disconnected",
-                "tether_state": tether_state,
-                "charging_estimate": charging_estimate,
-                "message": format!(
-                    "Refusing wheel motion because tether_state is '{tether_state}' and charging_estimate is '{charging_estimate}' (tether_state must be explicitly 'disconnected')."
-                ),
-            }));
+        if let Some(reason) = self.motion_veto(&vitals) {
+            return Ok(reason);
         }
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
         let move_spec = match kind {
@@ -677,43 +766,22 @@ impl MouseWorkspace {
             }
         };
 
-        self.motion_dispatched = true;
-        match &self.target {
-            MouseTarget::Live { .. } => {
-                let resp = self
-                    .live_post_json("/step", Some(&json!({"move": move_spec})), deadline, cancel)
-                    .await?;
-                Ok(json!({"ok": true, "move": move_spec, "response": resp}))
+        self.offered = None;
+        if let Some(sim) = self.sim.as_mut() {
+            if kind == "pivot" {
+                return Ok(sim.pivot(args["angle_deg"].as_f64().unwrap()));
             }
-            MouseTarget::Simulated(_) => {
-                let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
-                if kind == "forward" {
-                    let dist = args["distance_m"].as_f64().unwrap_or(0.0);
-                    let rad = sim.yaw_deg.to_radians();
-                    sim.x_m += dist * rad.cos();
-                    sim.y_m += dist * rad.sin();
-                    sim.forward_clearance_m = (sim.forward_clearance_m - dist).max(0.25);
-                } else {
-                    let angle = args["angle_deg"].as_f64().unwrap_or(0.0);
-                    sim.yaw_deg = (sim.yaw_deg + angle) % 360.0;
-                }
-                sim.steps_executed += 1;
-                Ok(json!({
-                    "ok": true,
-                    "source": "simulated",
-                    "move": move_spec,
-                    "settled": true,
-                    "pose": {"x_m": sim.x_m, "y_m": sim.y_m, "yaw_deg": sim.yaw_deg},
-                    "forward_clearance_m": sim.forward_clearance_m,
-                }))
-            }
+            return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
         }
+        self.dispatch_motion("/step", json!({"move":move_spec}), deadline, cancel)
+            .await
     }
 
     async fn tool_stop(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
         match &self.target {
             MouseTarget::Live { .. } => {
                 let resp = self.live_post_json("/stop", None, deadline, cancel).await?;
+                self.motion_dispatched = false;
                 Ok(json!({"ok": true, "response": resp}))
             }
             MouseTarget::Simulated(_) => {
@@ -775,6 +843,25 @@ impl<M: Effects> Effects for MouseEffects<M> {
         residuals.extend(self.inner.cleanup(deadline).await);
         residuals
     }
+}
+
+fn gimbal_pose(resp: &Value) -> Result<(f64, f64)> {
+    let g = resp.get("gimbal").unwrap_or(resp);
+    Ok((
+        g["pan_deg"].as_f64().ok_or("missing gimbal pan")?,
+        g["tilt_deg"].as_f64().ok_or("missing gimbal tilt")?,
+    ))
+}
+
+fn settle_ms(old: (f64, f64), new: (f64, f64), estimate: Option<u64>) -> u64 {
+    let delta = (new.0 - old.0).abs() + (new.1 - old.1).abs();
+    estimate.filter(|x| *x > 0).unwrap_or_else(|| {
+        if delta < 1. {
+            150
+        } else {
+            (720. + 6.5 * delta).ceil() as u64
+        }
+    })
 }
 
 async fn bounded<T>(
@@ -854,84 +941,6 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         i += len;
     }
     None
-}
-
-fn sim_scene_for_bearing(pan_deg: f64) -> (&'static str, [u8; 3]) {
-    if pan_deg <= -25.0 {
-        ("left: blue wall and bookshelf", [40, 100, 210])
-    } else if pan_deg >= 25.0 {
-        ("right: green doorway and open hallway", [40, 175, 85])
-    } else {
-        ("center: red obstacle box ahead", [210, 50, 45])
-    }
-}
-
-/// Render a valid uncompressed-zlib RGB PNG without extra image crate dependencies.
-fn render_solid_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
-    let row_bytes = 1 + (width as usize) * 3;
-    let mut row = Vec::with_capacity(row_bytes);
-    row.push(0); // filter type 0 (None)
-    for _ in 0..width {
-        row.extend_from_slice(&[r, g, b]);
-    }
-    let mut raw = Vec::with_capacity(row_bytes * (height as usize));
-    for _ in 0..height {
-        raw.extend_from_slice(&row);
-    }
-    let zlib = zlib_store(&raw);
-    let mut out = Vec::with_capacity(zlib.len() + 64);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-    push_png_chunk(&mut out, b"IDAT", &zlib);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    out
-}
-
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 32);
-    out.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let end = (offset + 65535).min(data.len());
-        let is_final = u8::from(end == data.len());
-        let len = (end - offset) as u16;
-        out.push(is_final);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(&data[offset..end]);
-        offset = end;
-    }
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for &byte in data {
-        s1 = (s1 + u32::from(byte)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    let adler = (s2 << 16) | s1;
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in tag.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 #[cfg(test)]
@@ -1165,7 +1174,8 @@ mod tests {
                         "content": "",
                         "tool_calls": [
                             {"function": {"name": "get_vitals", "arguments": {}}},
-                            {"function": {"name": "look", "arguments": {"pan_deg": 0.0}}}
+                            {"function": {"name": "look", "arguments": {"pan_deg": 0.0}}},
+                            {"function": {"name": "get_map_image", "arguments": {}}}
                         ]
                     }),
                     done: true,
@@ -1227,6 +1237,31 @@ mod tests {
             .expect("look tool message");
         assert_eq!(look_msg["content"][1]["type"], "image");
         assert_eq!(look_msg["content"][1]["media_type"], "image/png");
+        let map = second_req
+            .messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_name"] == "get_map_image")
+            .expect("map tool message");
+        assert_eq!(map["content"][1]["media_type"], "image/png");
+        assert!(
+            map["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("experience")
+        );
+        for name in [
+            "get_map_image",
+            "record_landmark",
+            "move_path",
+            "navigate_to_viewpoint",
+        ] {
+            assert!(
+                ToolProfile::MouseV1
+                    .tools(false)
+                    .iter()
+                    .any(|t| t["function"]["name"] == name)
+            );
+        }
         drop(guard);
         drop(completed.session);
         // Reopen the saved session cleanly from disk to verify checkpoint integrity.

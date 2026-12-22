@@ -91,7 +91,7 @@ struct Args {
     /// Start the simulated Mouse rover unplugged/discharging instead of charging (--mouse-sim).
     #[arg(long, requires = "mouse_sim")]
     mouse_sim_unplugged: bool,
-    /// Explicitly arm bounded wheel `step` commands for --preset mouse (still refused while charging).
+    /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
     #[arg(long)]
     allow_motion: bool,
     /// Persistent Markdown notes path for --preset mouse (default: <session>/mouse-notes.md).
@@ -707,6 +707,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
             let Some(prompt) = prompt else {
                 break;
             };
+            if let Some(ws) = &mouse {
+                ws.lock().await.set_mission(&prompt);
+            }
             let effects = if let Some(host) = &host {
                 ChatEffects::Host(playtime_chat::host::HostEffects { inner: ModelEffects(model.clone()), workspace: host.clone() })
             } else if let Some(mouse) = &mouse {

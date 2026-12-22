@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mouse · Behind the screen</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px 4vw 40px;max-width:1440px;color:#17293a;background:#f6f7f4;font:16px/1.5 system-ui,sans-serif}
+header,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin:0 0 18px;border-bottom:1px solid #c4cfcc;padding-bottom:12px}
+small,header,figcaption,.stat,code{font:600 13px/1.4 ui-monospace,monospace;letter-spacing:.035em}
+header b{color:#006956}
+h1{font-size:clamp(26px,3.55vw,45px);letter-spacing:-.045em;margin:0 0 14px;line-height:1.2}
+nav{margin:0 0 20px;justify-content:flex-start;gap:6px}
+button{font:inherit;cursor:pointer;color:inherit;border:1px solid #bdcdcf;border-radius:6px;background:transparent;padding:9px 16px;font-weight:600}
+button[aria-pressed=true]{background:#103950;border-color:#103950;color:white}
+button:hover{border-color:#103950}
+button:focus-visible{outline:3px solid #db8900;outline-offset:2px}
+main{display:grid;grid-template-columns:1.5fr 1fr;gap:24px;align-items:start}
+img{display:block;width:100%;border-radius:6px}
+#map{border:1px solid #c3d0d4}
+h2{font-size:clamp(20px,2vw,28px);line-height:1.15;letter-spacing:-.025em;margin:10px 0}
+p{margin:8px 0 18px}
+small,figcaption{color:#466376}
+figure{margin:0}
+#big{max-height:290px;object-fit:contain;background:#e6eae9}
+#cams{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0 14px}
+#cams button{padding:3px;border-radius:6px;font:600 12px/1.5 ui-monospace,monospace}
+#cams img{border-radius:3px}
+.stat{display:flex;justify-content:space-between;gap:8px;margin-top:8px;padding:10px 2px;color:#164e52}
+details{border-top:1px solid #ccd7d5;margin-top:18px;padding-top:14px}
+summary{cursor:pointer;font-weight:650}
+pre{font:13px/1.5 monospace;max-height:45vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:16px}
+li{margin:6px 0}
+footer{max-width:84ch;color:#476075;font-size:14px;margin-top:14px}
+@media(max-width:810px){main{grid-template-columns:1fr;gap:4px}
+body{padding:14px}
+button{padding:8px 10px;font-size:14px}
+header{font-size:11px}
+#big{max-height:none}
+.stat{font-size:11px}
+nav{flex-wrap:wrap}
+}
+</style>
+<header><span>MOUSE &nbsp;/&nbsp; OFFLINE SIMULATION</span><b><span id="score"></span> CHECKS PASSED</b></header>
+<h1>Behind the screen</h1>
+<nav aria-label="Mission stage"><button>1 &nbsp; Survey</button><button>2 &nbsp; Detour</button><button>3 &nbsp; Arrival</button></nav>
+<main>
+<section><img id="map" width="1024" style="height:auto" alt="Rover-up occupancy map with trail, camera cone and candidate routes">
+<div class="stat"><span id="rev"></span><span id="pose"></span></div></section>
+<section aria-live="polite"><small id="label"></small><h2 id="headline"></h2><p id="narrative"></p>
+<figure><img id="big" alt="Selected camera frame"><div id="cams"><button><img alt="Left camera">−60°</button><button><img alt="Centre camera">0°</button><button><img alt="Right camera">+60°</button></div>
+<figcaption id="caption"></figcaption></figure></section>
+</main>
+<details><summary>Mission checks</summary><ul id="checks"></ul></details>
+<details><summary>Tool calls, observations and outcomes</summary><pre id="raw"></pre></details>
+<footer>This replay uses scripted actions and simulated camera images. The script checks marker colours and receives the box position from the test fixture. The separate unpinned control run starts from the same pose.</footer>
+<script>
+const {report, files} = __MOUSE_DATA__
+const maps = report.actions.filter(action => action.tool === "get_map_image")
+const sweeps = report.actions.filter(action => action.tool === "panorama")
+const reached = report.actions.find(action => action.result.stop_reason === "target_reached")
+const stages=[
+[0,0,'INITIAL SCAN','Two markers and a low box','The red box is visible in the centre camera. It sits below the LiDAR plane, so the blue path to A goes right through it. Select the left and right frames to see markers 1 and 2.'],
+[1,0,'OBSTACLE VETO','A remembered obstacle changes the route','A pin 52 cm ahead blocks the direct path. With the box marked in red, the new blue route bends to the right. The camera view stays the same because Mouse is still at the start.'],
+[2,1,'TARGET REACHED','Marker 3 comes into view','Mouse took a '+(reached.result.travel_cm/100).toFixed(2)+' m detour to a point 1.05 m ahead. The teal trail shows the route. The screen is now to the left and the keep-out remains on the map.']]
+const el=id=>document.getElementById(id)
+const steps=Array.from(document.querySelectorAll('nav button')),cams=Array.from(document.querySelectorAll('#cams button'))
+function show(i){
+ const [m,c,label,title,text]=stages[i], action=maps[m], space=action.result.space, pose=space.pose
+ steps.forEach((b,n)=>b.setAttribute('aria-pressed',n===i))
+ el('label').textContent=label;el('headline').textContent=title;el('narrative').textContent=text
+ el('map').src=files[action.images[0]];el('rev').textContent='REV '+space.revision
+ el('pose').textContent='X '+pose.x_m.toFixed(2)+' m  ·  Y '+pose.y_m.toFixed(2)+' m  ·  Yaw '+Math.round(pose.heading_deg)+'°'
+ cams.forEach((b,n)=>{
+    const img=sweeps[c].images[n]
+    b.querySelector('img').src=files[img]
+    b.onclick=()=>{cams.forEach(t=>t.setAttribute('aria-pressed',t===b));el('big').src=files[img];el('caption').textContent=(i===2?'AT A':'AT START')+'  /  CAMERA '+b.textContent}
+ })
+ cams[1].click()
+}
+steps.forEach((b,n)=>b.onclick=()=>show(n))
+report.checks.forEach(([t,ok])=>{const li=document.createElement('li');li.textContent=(ok?'✓  ':'×  ')+t;el('checks').appendChild(li)})
+el('raw').textContent=JSON.stringify(report,null,2)
+el("score").textContent = report.passed + " / " + report.total
+show(0)
+</script>
+</html>

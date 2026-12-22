@@ -2302,3 +2302,13 @@ Responses API `input_image`. `verify-strata-host.py` attests `--mmproj` into
 supporting both live `moused` HTTP (`--mouse-url`) and deterministic offline simulation
 (`--mouse-sim`), with schema version 2 configs and a hard charger-cord safety gate on `step`.
 No existing archived run, recipe, lock fingerprint, released coding prompt, or golden changes.
+
+## Spatial MouseV1 observations and supervised paths (2026-12-22)
+
+The opt-in Mouse prompt and tool vocabulary add a PNG map, semantic pins,
+bounded paths and revision-bound viewpoints. Simulated look and panorama now
+render the room. Positive pivot is clockwise and the forward step cap is
+25 cm. Successful live movement requires a matching settled completion.
+The simulated binding includes tether state. Start a fresh Mouse session
+when older saved settings differ. Conversation schema version 2, coding
+profiles and model locks are unchanged. See [Mouse spatial tools](mouse.md).

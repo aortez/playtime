@@ -1,0 +1,235 @@
+//! Scripted reference policy. Uses the same tools and images as a chat turn.
+//! The box range is a measured fixture input, never inferred from pixel colour.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use playtime_chat::{
+    Result,
+    mouse::{MouseTarget, MouseWorkspace, SimMouseConfig},
+};
+use playtime_engine::{Outcome, ToolRequest};
+use serde_json::{Value, json};
+use std::{fs, path::Path, time::Duration};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const MISSION: &str =
+    "Find the numbered markers. Inspect behind the screen without touching the low box.";
+fn robot() -> Result<MouseWorkspace> {
+    let mut robot = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused.md".into(),
+    )?;
+    robot.set_mission(MISSION);
+    Ok(robot)
+}
+
+struct Trial<'a> {
+    robot: MouseWorkspace,
+    out: Option<&'a Path>,
+    log: Vec<Value>,
+    images: serde_json::Map<String, Value>,
+}
+
+impl Trial<'_> {
+    async fn call(
+        &mut self,
+        name: &str,
+        args: Value,
+        label: &str,
+    ) -> Result<(Value, Vec<tiny_skia::Pixmap>)> {
+        let req = ToolRequest {
+            name: name.into(),
+            arguments: args,
+        };
+        let (v, images) = match self
+            .robot
+            .execute_tool(
+                &req,
+                Instant::now() + Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Outcome::Tool(v) => (v, vec![]),
+            Outcome::ToolWithImages { result, images } => (result, images),
+            _ => return Err(format!("unexpected effect for {name}").into()),
+        };
+        if let Some(e) = v.get("error") {
+            return Err(format!("{name} failed: {e}").into());
+        }
+        let mut frames = vec![];
+        let mut files = vec![];
+        for (i, image) in images.iter().enumerate() {
+            let bytes = STANDARD.decode(&image.data_base64)?;
+            let file = if images.len() == 1 {
+                format!("{label}.png")
+            } else {
+                format!("{label}-{i}.png")
+            };
+            if let Some(out) = self.out {
+                fs::write(out.join(&file), &bytes)?;
+                self.images.insert(
+                    file.clone(),
+                    Value::String(format!("data:image/png;base64,{}", image.data_base64)),
+                );
+            }
+            files.push(file);
+            frames.push(tiny_skia::Pixmap::decode_png(&bytes)?);
+        }
+        self.log
+            .push(json!({"tool":name,"arguments":req.arguments,"result":v,"images":files}));
+        Ok((v, frames))
+    }
+}
+fn visible(images: &[tiny_skia::Pixmap], rgb: [u8; 3]) -> bool {
+    images.iter().any(|img| {
+        img.data()
+            .chunks_exact(4)
+            .filter(|px| px[..3] == rgb)
+            .take(100)
+            .count()
+            == 100
+    })
+}
+fn has_route(v: &Value) -> bool {
+    v["space"]["viewpoints"].as_array().is_some_and(|vs| {
+        vs.iter()
+            .any(|p| p["id"] == "A" && p["route_available"] == true)
+    })
+}
+pub async fn run(out: Option<&Path>) -> Result<Value> {
+    if let Some(dir) = out {
+        fs::create_dir_all(dir)?;
+    }
+    let mut trial = Trial {
+        robot: robot()?,
+        out,
+        log: vec![],
+        images: Default::default(),
+    };
+    let straight = json!({"waypoints":[{"dx_m":0.95,"dy_m":0.0}]});
+    let (control, _) = trial.call("move_path", straight.clone(), "").await?;
+    let baseline = trial.log.pop().unwrap();
+    trial.robot = robot()?;
+    let (start, first) = trial
+        .call("get_map_image", json!({}), "map-initial")
+        .await?;
+    let (_, before) = trial.call("panorama", json!({}), "before").await?;
+    let red = visible(&before, [204, 43, 36]);
+    if !red {
+        return Err("missing low box in initial camera sweep".into());
+    }
+    let observed_box = json!({
+        "name": "LDROBOT box",
+        "low_obstacle": true,
+        "radius_m": 0.10,
+        "dx_m": 0.52,
+        "dy_m": 0.0
+    });
+    let (pin, _) = trial.call("record_landmark", observed_box, "").await?;
+    let (blocked, _) = trial.call("move_path", straight, "").await?;
+    let (map, annotated) = trial
+        .call("get_map_image", json!({}), "map-keepout")
+        .await?;
+    let (stale, _) = trial
+        .call(
+            "navigate_to_viewpoint",
+            json!({"revision":start["space"]["revision"],"id":"A"}),
+            "",
+        )
+        .await?;
+    let (movement, _) = trial
+        .call(
+            "navigate_to_viewpoint",
+            json!({"revision":map["space"]["revision"],"id":"A"}),
+            "",
+        )
+        .await?;
+    let (_, after) = trial.call("panorama", json!({}), "after").await?;
+    let (arrival, _) = trial
+        .call("get_map_image", json!({}), "map-arrived")
+        .await?;
+    let outcomes = arrival["experience"].as_array().ok_or("no experience")?;
+    let sectors = &start["space"]["sectors_deg_min_m_masked"];
+    let checks = [
+        (
+            "Preserve the rear blind sector and clear forward LiDAR return",
+            sectors.as_array().is_some_and(|s| s.len() == 24)
+                && sectors[0] == json!([180, null, true])
+                && sectors[12][1].as_f64().is_some_and(|d| d > 1.0),
+        ),
+        (
+            "See markers 1 and 2 from the start",
+            visible(&before, [248, 181, 35]) && visible(&before, [92, 220, 128]),
+        ),
+        (
+            "Discover marker 3 only after clearing the screen",
+            !visible(&before, [48, 201, 247]) && visible(&after, [48, 201, 247]),
+        ),
+        (
+            "Without the pin the same direct route makes contact",
+            control["reason"] == "simulated_contact" && has_route(&start),
+        ),
+        (
+            "Veto the direct route once the box is recorded",
+            pin["ok"] == true
+                && blocked["reason"] == "obstacle_veto"
+                && blocked["blocked_by"] == "LDROBOT box",
+        ),
+        (
+            "Update the map and reject an old candidate revision",
+            stale["reason"] == "stale_viewpoint"
+                && first.len() == 1
+                && annotated.len() == 1
+                && first[0].data() != annotated[0].data(),
+        ),
+        (
+            "Reach A via a detour",
+            has_route(&map)
+                && movement["stop_reason"] == "target_reached"
+                && movement["travel_cm"].as_f64().is_some_and(|v| v > 110.)
+                && arrival["space"]["pose"]["y_m"] == 1.05,
+        ),
+        (
+            "Retain the pin, action outcomes and mission after rescanning",
+            arrival["space"]["landmarks"][0]["keep_out"] == true
+                && arrival["purpose"]["mission"] == MISSION
+                && outcomes.iter().any(|o| o["outcome"] == "obstacle_veto")
+                && outcomes.iter().any(|o| o["outcome"] == "target_reached"),
+        ),
+    ];
+    let passed = checks.iter().filter(|(_, ok)| *ok).count();
+    let report = json!({
+        "mode": "scripted --mouse-sim",
+        "mission": MISSION,
+        "passed": passed,
+        "total": checks.len(),
+        "checks": checks,
+        "control": baseline,
+        "actions": trial.log
+    });
+    if let Some(dir) = out {
+        fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
+    }
+    if passed != checks.len() {
+        return Err(format!(
+            "mission failed: {checks:?}, viewpoints {}, move {movement}",
+            map["space"]["viewpoints"]
+        )
+        .into());
+    }
+    if let Some(dir) = out {
+        // A single local file can be opened without an HTTP server. Escape
+        // markup even when an observation contains an HTML end tag.
+        let data = json!({"report": report, "files": trial.images})
+            .to_string()
+            .replace('<', "\\u003c");
+        let html = include_str!("replay.html").replacen("__MOUSE_DATA__", &data, 1);
+        fs::write(dir.join("replay.html"), html)?;
+    }
+    Ok(report)
+}

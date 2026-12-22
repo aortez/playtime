@@ -20,8 +20,7 @@ pub enum ToolProfile {
     /// (`assign_helper`, `wait_events`, `read_helper_report`,
     /// `diff_helper_claims`, `cancel_helper`).
     InPlaceLeadV1,
-    /// Embodied Mouse rover tools (`get_vitals`, `look`, `panorama`,
-    /// `get_map_state`, `read_notes`, `update_notes`, `step`, `stop`).
+    /// Embodied Mouse tools for sensing, mapping, notes and supervised motion.
     MouseV1,
 }
 impl ToolProfile {

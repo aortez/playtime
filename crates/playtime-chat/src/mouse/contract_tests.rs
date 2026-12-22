@@ -1,0 +1,310 @@
+//! Exercise the real HTTP adapter against a private, scripted loopback listener.
+use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct Reply {
+    route: &'static str,
+    status: u16,
+    seq: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+fn reply(route: &'static str, body: Value) -> Reply {
+    Reply {
+        route,
+        status: 200,
+        seq: None,
+        bytes: body.to_string().into_bytes(),
+    }
+}
+fn frame(seq: u64) -> Reply {
+    Reply {
+        route: "GET /snapshot.jpg",
+        status: 200,
+        seq: Some(seq),
+        bytes: vec![
+            255, 216, 255, 192, 0, 11, 8, 0, 48, 0, 64, 1, 1, 17, 0, 255, 217,
+        ],
+    }
+}
+async fn fixture(script: Vec<Reply>) -> (MouseWorkspace, JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for response in script {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("{} HTTP/1.1", response.route));
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            if len > 0 {
+                requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+            }
+            let extra = response
+                .seq
+                .map(|s| format!("X-Frame-Seq: {s}\r\n"))
+                .unwrap_or_default();
+            let headers = format!(
+                "HTTP/1.1 {} Response\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                response.status,
+                response.bytes.len()
+            );
+            reader.write_all(headers.as_bytes()).await.unwrap();
+            reader.write_all(&response.bytes).await.unwrap();
+        }
+        requests
+    });
+    (
+        MouseWorkspace::open(MouseTarget::Live { base_url }, true, "unused".into()).unwrap(),
+        server,
+    )
+}
+
+async fn call(ws: &mut MouseWorkspace, name: &str, arguments: Value) -> Value {
+    let req = ToolRequest {
+        name: name.to_string(),
+        arguments,
+    };
+    match ws
+        .execute_tool(
+            &req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Outcome::Tool(v) => v,
+        Outcome::ToolWithImages { result, images } => {
+            assert!(!images.is_empty());
+            result
+        }
+        _ => panic!("unexpected outcome"),
+    }
+}
+fn motion() -> Reply {
+    reply(
+        "GET /motion",
+        json!({"gimbal":{"pan_deg":-60,"tilt_deg":0}}),
+    )
+}
+fn status() -> Reply {
+    reply(
+        "GET /status",
+        json!({"power":{"state":"discharging","tether_state":"disconnected"},
+        "motion":{"motion_enabled":true,"mode":"idle","gimbal":{"pan_deg":-60,"tilt_deg":0}}}),
+    )
+}
+fn snapshot(rev: u64, dx: f64) -> Vec<Reply> {
+    let pose = json!({"x_m":0,"y_m":0,"heading_deg":90});
+    vec![
+        motion(),
+        reply(
+            "GET /map?cells=1",
+            json!({"revision":rev,"pose":pose,"trail":[pose],
+        "grid":{"cols":4,"rows":4,"min_x_m":-1.,"min_y_m":-1.,"cell_m":0.5,"cells":"#..............?"},
+        "landmarks":[{"name":"marker","x_m":-0.5,"y_m":0.3,"radius_m":0.1,"low_obstacle":false}]}),
+        ),
+        reply(
+            "GET /viewpoints",
+            json!({"revision":rev,"pose":pose,"viewpoints":[{"id":"A",
+            "pose":{"x_m":dx,"y_m":-0.2,"heading_deg":105},"path_world":[[0.,0.],[dx,-0.2]],"predicted_unknown_m2":0.5}]}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn gimbal_uses_server_timing_and_a_new_frame() {
+    assert_eq!(settle_ms((-60., -10.), (60., 0.), None), 1565);
+    let (mut ws, server) = fixture(vec![
+        motion(),
+        reply(
+            "POST /gimbal",
+            json!({
+                "ok":true,"gimbal":{"pan_deg":60,"tilt_deg":5},"estimated_settle_ms":20
+            }),
+        ),
+        frame(11),
+        frame(11),
+        frame(12),
+    ])
+    .await;
+    let v = call(&mut ws, "look", json!({"pan_deg":60,"tilt_deg":5})).await;
+    assert_eq!(v["settle_ms"], 20, "{v}");
+    assert_eq!(v["width"], 64);
+    assert_eq!(
+        server.await.unwrap()[0],
+        json!({"pan_deg":60.,"tilt_deg":5.})
+    );
+}
+
+#[tokio::test]
+async fn map_refresh_rejects_recycled_label_and_checks_motion_completion() {
+    let mut script = vec![status()];
+    script.extend(snapshot(1, 0.6));
+    script.push(reply(
+        "GET /lidar/sectors",
+        json!({"scan_age_ms":17,"sectors":[{"bearing_deg":0,"min_m":1.8,"masked":false}]}),
+    ));
+    script.extend(snapshot(2, 0.3));
+    script.extend(snapshot(3, 0.6));
+    script.extend([status(),Reply{status:202,..reply("POST /path",json!({"ok":true,"step_id":7}))},
+        reply("GET /motion",json!({"active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
+        reply("GET /motion",json!({"last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
+    script.extend(snapshot(4, 0.6));
+    script.push(reply("POST /landmarks", json!({"ok":true})));
+    let (mut ws, server) = fixture(script).await;
+    let m = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(m["space"]["viewpoints"][0]["id"], "A", "{m}");
+    assert_eq!(
+        m["space"]["sectors_deg_min_m_masked"][0],
+        json!([0, 1.8, false])
+    );
+    let args = json!({"revision":1,"id":"A"});
+    let stale = call(&mut ws, "navigate_to_viewpoint", args.clone()).await;
+    assert_eq!(stale["reason"], "stale_viewpoint");
+    let v = call(&mut ws, "navigate_to_viewpoint", args).await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["step_id"], 7, "{v}");
+    assert_eq!(v["stop_reason"], "obstacle_veto");
+    let pin = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name":"box","dx_m":0.4,"dy_m":0.1,"radius_m":0.08,"low_obstacle":true}),
+    )
+    .await;
+    assert_eq!(pin["ok"], true);
+    let bodies = server.await.unwrap();
+    let path = &bodies[0]["waypoints"];
+    assert_eq!(path.as_array().unwrap().len(), 1);
+    assert!((path[0]["dx_m"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert!((path[0]["dy_m"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    assert_eq!(bodies[1]["low_obstacle"], true);
+    assert!((bodies[1]["x_m"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+    assert!((bodies[1]["y_m"].as_f64().unwrap() + 0.1).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn ambiguous_request_stops_once_but_explicit_rejection_never_stops_another_driver() {
+    let step = json!({"kind":"pivot","angle_deg":30});
+    let (mut ws, server) = fixture(vec![
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /step", json!({"error":"busy"}))
+        },
+        status(),
+        reply("POST /step", json!({"ok":true})),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let rejected = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(rejected["reason"], "supervisor_rejected");
+    let uncertain = call(&mut ws, "step", step).await;
+    assert_eq!(uncertain["ok"], false);
+    assert!(!ws.motion_dispatched);
+    assert_eq!(server.await.unwrap(), vec![json!({"move":"pivot:30.0"}); 2]);
+}
+
+#[tokio::test]
+async fn path_limits_tether_and_landmark_protection() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    let path = json!({"waypoints":[{"dx_m":0.15,"dy_m":0.}]});
+    assert_eq!(
+        call(&mut ws, "move_path", path.clone()).await["reason"],
+        "motion_disabled"
+    );
+    ws.allow_motion = true;
+    assert_eq!(
+        call(&mut ws, "move_path", path.clone()).await["reason"],
+        "tether_not_disconnected"
+    );
+    ws.sim.as_mut().unwrap().charging = false;
+    ws.sim.as_mut().unwrap().tether_state = "unknown".into();
+    assert_eq!(
+        call(&mut ws, "move_path", path).await["reason"],
+        "tether_not_disconnected"
+    );
+    ws.sim.as_mut().unwrap().tether_state = "disconnected".into();
+    for waypoints in [
+        json!([]),
+        json!([{"dx_m":1.21,"dy_m":0.}]),
+        json!([{"dx_m":0.02,"dy_m":0.}]),
+        json!([{"dx_m":1.1,"dy_m":0.},{"dx_m":-1.,"dy_m":0.}]),
+        json!(vec![json!({"dx_m":0.2,"dy_m":0.}); 13]),
+    ] {
+        assert_eq!(
+            call(&mut ws, "move_path", json!({"waypoints":waypoints})).await["ok"],
+            false
+        );
+    }
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"pivot","angle_deg":90})).await["pose"]["heading_deg"],
+        90.
+    );
+    let mut pin = json!({"name":"short box","bearing_deg":0.,"range_m":0.4,"radius_m":0.1,"low_obstacle":true});
+    assert_eq!(
+        call(&mut ws, "record_landmark", pin.clone()).await["landmark"]["x_m"],
+        0.4
+    );
+    pin["low_obstacle"] = false.into();
+    assert_eq!(call(&mut ws, "record_landmark", pin).await["ok"], false);
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"forward","distance_m":0.20})).await["reason"],
+        "obstacle_veto"
+    );
+    assert_eq!(ws.recent.len(), 8);
+}
+
+#[tokio::test]
+async fn step_waits_for_actual_rest_and_records_uncertainty() {
+    let (mut ws, server) = fixture(vec![
+        status(),
+        reply("POST /step", json!({"ok":true,"step_id":42})),
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":42, "stop_reason":"target_reached", "settled_at_rest":false
+            }}),
+        ),
+    ])
+    .await;
+    let v = call(&mut ws, "step", json!({"kind":"pivot","angle_deg":-30})).await;
+    assert_eq!(v["ok"], false);
+    assert_eq!(ws.recent.back().unwrap()["settled"], false);
+    assert_eq!(ws.recent.back().unwrap()["ok"], false);
+    assert_eq!(server.await.unwrap()[0]["move"], "pivot:-30.0");
+}
+
+#[tokio::test]
+async fn repeated_exposure_is_never_returned_as_fresh() {
+    let mut script = vec![motion()];
+    script.extend((0..5).map(|_| frame(100)));
+    let (mut ws, server) = fixture(script).await;
+    let v = call(&mut ws, "look", json!({})).await;
+    assert!(v["error"].as_str().unwrap().contains("stale frame"));
+    server.await.unwrap();
+}
