@@ -992,9 +992,11 @@ fn wall_budget_deferral_sends_wrap_up_notice_once_while_keeping_tools() {
             && text.contains("return your final response now"),
         "{text}"
     );
-    assert!(chat.records.iter().any(|r| {
-        r.kind == "compaction_deferred" && r.data["reason"] == "wall_budget"
-    }));
+    assert!(
+        chat.records
+            .iter()
+            .any(|r| { r.kind == "compaction_deferred" && r.data["reason"] == "wall_budget" })
+    );
     // One more quick tool call keeps the wrap-up notice deduplicated (only emitted once).
     let effect_id = chat.controller.pending().unwrap().id;
     chat.input(Input::Dispatched { effect_id });
@@ -1040,14 +1042,15 @@ fn summary_length_truncation_retries_once_concisely_then_fails_if_still_truncate
     let saved = first.final_reply(&"checked details ".repeat(600));
 
     // Case 1: first summary hits `length`, retries once with terse retry directive, then succeeds.
-    let mut recovered = Chat::new(cfg.clone(), Some(saved.clone()), "Now fix the bug.", 1_000_000);
+    let mut recovered = Chat::new(
+        cfg.clone(),
+        Some(saved.clone()),
+        "Now fix the bug.",
+        1_000_000,
+    );
     assert_eq!(recovered.request().purpose, RequestPurpose::Compaction);
     assert!(
-        !recovered
-            .request()
-            .messages
-            .last()
-            .unwrap()["content"]
+        !recovered.request().messages.last().unwrap()["content"]
             .as_str()
             .unwrap()
             .contains("PREVIOUS SUMMARY TRUNCATED")

@@ -67,7 +67,7 @@ impl Session {
         let result: RunResult = serde_json::from_slice(
             &directory.read(&format!("result-{failed}.json"), CONFIG_BYTES)?,
         )?;
-        let calls = u64::from(result.model_calls);
+        let calls = result.model_calls;
         if result.run_id != *failed
             || result.reason != StopReason::CompactionFailed
             || serde_json::to_value(&result.cleanup)? != json!({"status":"complete"})
@@ -201,7 +201,7 @@ fn verify_records(
             if counts.is_empty() && r.kind != "controller_started" {
                 return Err(invalid("missing controller start"));
             }
-            let calls = u64::from(result.model_calls);
+            let calls = result.model_calls;
             let valid_call = |v: &Value| v.as_u64().is_some_and(|c| (1..=calls).contains(&c));
             let d = &r.data;
             let valid = match r.kind.as_str() {
@@ -267,7 +267,7 @@ fn verify_records(
                 .ok_or_else(|| invalid("observation sequence overflow"))?;
         }
     }
-    let calls = u64::from(result.model_calls);
+    let calls = result.model_calls;
     let once = [
         "controller_started",
         "compaction_configured",

@@ -548,10 +548,7 @@ impl Compaction {
                             "known_generated_tokens":facts.known_generated_tokens
                         }),
                     ));
-                    if is_wall_deferral
-                        && !self.wall_warned
-                        && view.config.conversation.is_some()
-                    {
+                    if is_wall_deferral && !self.wall_warned && view.config.conversation.is_some() {
                         let notice = message(
                             "user",
                             wall_deferral_wrap_up_notice(

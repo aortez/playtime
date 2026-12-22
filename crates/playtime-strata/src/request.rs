@@ -91,20 +91,22 @@ impl Settings {
         } else {
             None
         };
-        [self.thinking, self.summary_thinking].iter().all(|t| match t {
-            Thinking::None | Thinking::On => true,
-            Thinking::Low | Thinking::Medium | Thinking::High | Thinking::Xhigh => {
-                let name = match t {
-                    Thinking::Low => "low",
-                    Thinking::Medium => "medium",
-                    Thinking::High => "high",
-                    Thinking::Xhigh => "xhigh",
-                    _ => unreachable!(),
-                };
-                supported_levels
-                    .is_some_and(|levels| levels.iter().any(|v| v.as_str() == Some(name)))
-            }
-        })
+        [self.thinking, self.summary_thinking]
+            .iter()
+            .all(|t| match t {
+                Thinking::None | Thinking::On => true,
+                Thinking::Low | Thinking::Medium | Thinking::High | Thinking::Xhigh => {
+                    let name = match t {
+                        Thinking::Low => "low",
+                        Thinking::Medium => "medium",
+                        Thinking::High => "high",
+                        Thinking::Xhigh => "xhigh",
+                        _ => unreachable!(),
+                    };
+                    supported_levels
+                        .is_some_and(|levels| levels.iter().any(|v| v.as_str() == Some(name)))
+                }
+            })
     }
 }
 

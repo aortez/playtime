@@ -426,8 +426,7 @@ impl ContextPolicy {
                 .saturating_mul(budget.decode_ms)
                 .div_ceil(budget.decode_tokens)
         } else if budget.known_generated_tokens > 0 {
-            followup_tokens
-                .saturating_mul(budget.model_ms.div_ceil(budget.known_generated_tokens))
+            followup_tokens.saturating_mul(budget.model_ms.div_ceil(budget.known_generated_tokens))
         } else {
             0
         };
