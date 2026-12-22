@@ -11,6 +11,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const CAPABILITY: &str = "playtime-readonly-v1";
+/// Default turn generation budget for fresh read-only roles (setup, supervisor,
+/// reviewer) when `--generated-tokens` is omitted.
+pub const DEFAULT_GENERATED_TOKENS: u64 = 65_536;
 pub use playtime_protocol::structured_output::{
     Contract, MAX_CONTRACT, MAX_RESPONSE, check_digest, digest,
 };
@@ -23,10 +26,18 @@ pub enum Role {
     Setup,
     Supervisor,
     Reviewer,
+    Helper,
+    Lead,
 }
 impl Role {
     pub fn is_readonly(self) -> bool {
-        self != Self::Worker
+        matches!(self, Self::Setup | Self::Supervisor | Self::Reviewer)
+    }
+    pub fn is_helper(self) -> bool {
+        self == Self::Helper
+    }
+    pub fn is_lead(self) -> bool {
+        self == Self::Lead
     }
 }
 
@@ -35,7 +46,8 @@ pub fn capability() -> Value {
         "roles":["setup","supervisor","reviewer"],"report":"structured-result-v1",
         "output_contract":"json-schema-subset-v1","continuation":"none",
         "repair_turns":MAX_REPAIR_TURNS,"caller_deadline":"unix-ms-v1",
-        "transport":"strata-responses-v1","tools":"project-native-v1"})
+        "transport":"strata-responses-v1","tools":"project-native-v1",
+        "tool_backends":{"in-place":crate::inplace::CAPABILITY,"native":native_project::CAPABILITY}})
 }
 
 pub fn require_policy(role: Role, mode: &str) -> Result<()> {
@@ -81,6 +93,23 @@ pub fn config(
     )
 }
 
+pub fn inplace_config(
+    lock: &playtime_strata::ModelLock,
+    workspace: &crate::inplace::Workspace,
+    wall_seconds: u64,
+    role: Role,
+    contract: &Contract,
+) -> Result<ConversationConfig> {
+    if !role.is_readonly() || !workspace.is_read_only() {
+        return Err("read-only model roles require a read-only in-place workspace".into());
+    }
+    configure(
+        worker::inplace_config(lock, workspace, wall_seconds)?,
+        role,
+        contract,
+    )
+}
+
 /// Keep role and exact contract bytes in the configuration fingerprint while
 /// preserving the native model/execution identity and the shared tool contract.
 pub fn configure(
@@ -96,8 +125,45 @@ pub fn configure(
         contract.sha256(),
         contract.schema()
     );
+    config.execution.limits.generated_tokens = DEFAULT_GENERATED_TOKENS.try_into()?;
+    config.execution.limits.log_bytes = (256 * 1024 * 1024).try_into()?;
     config.validate()?;
     Ok(config)
+}
+
+/// Check role-specific cross-field invariants that JSON Schema alone cannot
+/// express, so Playtime's bounded repair turn can fix them immediately instead
+/// of letting the caller reject an otherwise complete read-only run.
+fn validate_role_invariants(role: Role, value: &Value) -> std::result::Result<(), String> {
+    if role == Role::Reviewer
+        && let Some(status) = value.get("status").and_then(Value::as_str)
+        && let Some(findings) = value.get("findings").and_then(Value::as_array)
+        && let Some(blockers) = value.get("blockers").and_then(Value::as_array)
+    {
+        match status {
+            "approved" if !findings.is_empty() || !blockers.is_empty() => {
+                return Err(
+                    "status \"approved\" requires both \"findings\" and \"blockers\" to be empty arrays []; \
+move any non-blocking notes or suggestions into \"summary\" only, or change \"status\" to \"changes_requested\" if changes are actually required"
+                        .into(),
+                );
+            }
+            "changes_requested" if findings.is_empty() || !blockers.is_empty() => {
+                return Err(
+                    "status \"changes_requested\" requires at least one entry in \"findings\" and an empty \"blockers\" array []"
+                        .into(),
+                );
+            }
+            "blocked" if blockers.is_empty() || !findings.is_empty() => {
+                return Err(
+                    "status \"blocked\" requires at least one entry in \"blockers\" and an empty \"findings\" array []"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Save the exact model text first, then validate it. A rejection is returned
@@ -109,11 +175,32 @@ pub fn save_response(
     raw_name: &str,
     contract: &Contract,
 ) -> Result<std::result::Result<String, Rejection>> {
+    save_response_for_role(Role::Setup, response, records, raw_name, contract)
+}
+
+/// Same as `save_response`, also enforcing role-specific cross-field invariants
+/// (such as `reviewer` `status`/`findings`/`blockers` agreement) before saving
+/// `response.json` so a caller-enabled repair turn can correct mismatches.
+pub fn save_response_for_role(
+    role: Role,
+    response: &str,
+    records: &PrivateDirectory,
+    raw_name: &str,
+    contract: &Contract,
+) -> Result<std::result::Result<String, Rejection>> {
     records.write_new(raw_name, response.as_bytes())?;
-    let validated = match contract.validate(response.as_bytes()) {
+    let candidate = if response.len() > MAX_RESPONSE {
+        response.as_bytes()
+    } else {
+        worker::unwrap_single_markdown_fence(response.as_bytes())
+    };
+    let validated = match contract.validate(candidate) {
         Ok(value) => value,
         Err(error) => return Ok(Err(Rejection::new("invalid_output", error))),
     };
+    if let Err(error) = validate_role_invariants(role, &validated) {
+        return Ok(Err(Rejection::new("invalid_output", error)));
+    }
     let bytes = serde_json::to_vec(&validated)?;
     records.write_new("response.json", &bytes)?;
     Ok(Ok(digest(&bytes)))
@@ -123,7 +210,7 @@ pub fn save_response(
 /// own diagnosis; the rejected response stays in the conversation and on disk.
 pub fn repair_request(rejection: &Rejection) -> String {
     format!(
-        "Your final response was not accepted ({}): {}. Reply with exactly one complete JSON object matching the trusted output contract, without prose or Markdown.",
+        "Your final response was not accepted ({}): {}. Do not call tools or re-inspect the workspace unless required to supply missing facts; reply directly with exactly one complete raw JSON object starting with '{{' matching the trusted output contract, without prose or Markdown.",
         rejection.reason, rejection.detail
     )
 }
@@ -275,6 +362,115 @@ mod tests {
         );
         assert_eq!(
             response_sha256,
+            digest(&records.read("response.json", MAX_RESPONSE as u64).unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn save_response_unwraps_single_clean_markdown_fence_and_rejects_ambiguous_wrappers() {
+        let contract = contract(schema()).unwrap();
+        let body = r#"{"decision":"ready","notes":["ok"]}"#;
+        for valid in [
+            format!("```json\n{body}\n```"),
+            format!("```\n{body}\n```\n"),
+            format!("\n```JSON\n{body}\n```\n"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "readonly-fence-ok-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let sha = save_response(&valid, &records, "response.raw.txt", &contract)
+                .unwrap()
+                .expect("single clean fence should unwrap");
+            assert_eq!(
+                records
+                    .read("response.raw.txt", MAX_RESPONSE as u64)
+                    .unwrap(),
+                valid.as_bytes()
+            );
+            let canonical = records.read("response.json", MAX_RESPONSE as u64).unwrap();
+            assert_eq!(sha, digest(&canonical));
+            let parsed: Value = serde_json::from_slice(&canonical).unwrap();
+            assert_eq!(parsed, json!({"decision": "ready", "notes": ["ok"]}));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        for rejected in [
+            format!("Done.\n```json\n{body}\n```"),
+            format!("```json\n{body}\n```\nextra"),
+            format!("```json\n{body}\n```\n```json\n{body}\n```"),
+            format!("```json {body}```"),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "readonly-fence-err-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let err = save_response(&rejected, &records, "response.raw.txt", &contract)
+                .unwrap()
+                .expect_err("ambiguous fence wrapper must be rejected");
+            assert_eq!(err.reason, "invalid_output");
+            assert!(!root.join("response.json").exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn reviewer_save_response_rejects_verdict_findings_mismatch_for_repair() {
+        let review_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "summary", "findings", "blockers"],
+            "properties": {
+                "status": {"type": "string", "enum": ["approved", "changes_requested", "blocked"]},
+                "summary": {"type": "string"},
+                "findings": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        let contract = contract(review_schema).unwrap();
+        for bad in [
+            r#"{"status":"approved","summary":"ok","findings":["F1"],"blockers":[]}"#,
+            r#"{"status":"approved","summary":"ok","findings":[],"blockers":["B1"]}"#,
+            r#"{"status":"changes_requested","summary":"fix","findings":[],"blockers":[]}"#,
+            r#"{"status":"changes_requested","summary":"fix","findings":["F1"],"blockers":["B1"]}"#,
+            r#"{"status":"blocked","summary":"no","findings":[],"blockers":[]}"#,
+            r#"{"status":"blocked","summary":"no","findings":["F1"],"blockers":["B1"]}"#,
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "reviewer-inv-bad-{}",
+                playtime_local::Token::generate().unwrap().expose()
+            ));
+            let records = PrivateDirectory::open(&root, true).unwrap();
+            let rej = save_response_for_role(
+                Role::Reviewer,
+                bad,
+                &records,
+                "response.raw.txt",
+                &contract,
+            )
+            .unwrap()
+            .expect_err("mismatched verdict/findings/blockers must reject");
+            assert_eq!(rej.reason, "invalid_output");
+            assert!(!root.join("response.json").exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        let root = std::env::temp_dir().join(format!(
+            "reviewer-inv-ok-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let records = PrivateDirectory::open(&root, true).unwrap();
+        let ok = r#"{"status":"approved","summary":"all good; advisory tip here","findings":[],"blockers":[]}"#;
+        let sha = save_response_for_role(
+            Role::Reviewer,
+            ok,
+            &records,
+            "response.repair-1.raw.txt",
+            &contract,
+        )
+        .unwrap()
+        .expect("consistent approved verdict passes");
+        assert_eq!(
+            sha,
             digest(&records.read("response.json", MAX_RESPONSE as u64).unwrap())
         );
         std::fs::remove_dir_all(root).unwrap();

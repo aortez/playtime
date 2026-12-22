@@ -1,5 +1,76 @@
 # Rust compatibility and goldens
 
+## Continuous compaction recipes on Strata targets (2026-12-12)
+
+Saved `continuous_compaction_v1` recipes now freeze, preview, hold, and execute
+on reviewed Strata targets through `ContinuousProfile::freeze_strata_definition`
+and `NativeProfile::freeze_strata_definition`. Work requests send the recipe's
+sampling over the lock's other settings; compaction summary requests use the
+lock's `summary_thinking`. Saved recipes that selected a registered Ollama model
+are still refused on a Strata target as `selected_model_unsupported`. The Docker
+profile digest's `strata_model_port` marker is now 3, so rebuild the static
+worker bundle before launching Strata continuous runs. No archived run, recipe,
+conversation, or golden changes.
+
+## Pair-record-v1 export for compactions and memento handoffs (2026-12-11)
+
+`playtime-protocol::pair_record`, `playtime-storage::pair_records`,
+`playtime-harness::pair_records`, and the offline `playtime pair-records`
+subcommand derive `pair-record-v1` bundles (`<stem>.pairs.jsonl`,
+`<stem>.messages.jsonl`, `<stem>.stats.json`) from Playtime's verified records:
+
+- Continuous-compaction archives (`execution_v2`) emit one `kind: "compaction"`
+  record per `compaction_applied` event, resolving externalized observation
+  artifacts via `ArchiveReader::read_content`.
+- Memento archives emit one `kind: "restart"` record per published checkpoint,
+  reading verified `CheckpointIndex.changes` and incoming/outgoing mementos.
+- Saved `playtime-harness` chat/task sessions emit one `kind: "compaction"`
+  record per `compaction_applied` event without taking an exclusive write lock.
+
+Existing archive schemas, saved-session schemas, HTTP contracts, receipts, and
+behavioral goldens are unchanged.
+
+## Repair-turn tool evidence and turn token budgets (2026-12-11)
+
+Repair turns in `playtime-task` reuse the same invocation's `EvidenceEffects`
+registry so first-turn references stay citable while the new turn restarts
+controller effect IDs from 1. Repair-turn tool artifacts now write to
+`tool-<nonce>-repair-<turn>-<effect>.json` instead of colliding with first-turn
+`tool-<nonce>-<effect>.json` files. Protocol-1 workers and first-turn artifact
+names, event streams, receipts and session fingerprints are unchanged.
+
+`playtime-task` and `run-strata.py` now accept `--generated-tokens`,
+`--tokens-per-call` and `--model-seconds` beside `--wall-seconds`, keeping the
+existing defaults (`32768`, `8192`, `300`, `900`) and strict saved-session
+matching. Chat and task turns (`conversation` mode only) also emit one
+low-token-budget user notice after a tool batch when remaining generated tokens
+fall below one `tokens_per_call` allowance, and report `token_limit` rather than
+`incomplete_model_response` when a `length` truncation exhausts the turn's
+`generated_tokens` budget. Continuous/memento experiment policies and behavioral
+goldens are unchanged.
+
+## Opt-in in-place project tools (2026-12-01)
+
+`playtime-task --tool-backend in-place --environment-identity ID` adds
+`project-inplace-v1`: the Docker bridge's tools and result keys, run without a
+sandbox where the task runs, through the existing driver, evidence records,
+project lease and `active` fence. Its frozen configuration uses the new
+`in_place_v1` tool profile and binds the checkout's path and identity, the
+account and the caller's environment identity; a changed binding needs a fresh
+session. New sessions save `inplace-execution.json`. Docker stays the default,
+and Docker and native instructions, configurations, records, events and fences
+keep their bytes and meanings. No archive or session golden is regenerated.
+
+Capability descriptions add `"in-place": "project-inplace-v1"` to the worker's,
+contract invocation's, and read-only invocation's `tool_backends`. Read-only
+roles (`setup`, `supervisor`, `reviewer`) also accept `--tool-backend in-place`
+with `--environment-identity`, denying `write_file` and recording `"read_only": true`
+in their execution binding (editing in-place bindings omit `"read_only"`).
+The selected `tools` value names in-place tools when they are selected. Strata
+endpoints stay loopback-only unless an in-place invocation names one private IPv4
+address with `--allow-private-endpoint`, and the existing loopback refusal keeps
+its message. See [in-place tools](rust-inplace-tools.md).
+
 ## Chat console limits (2026-11-25)
 
 New `playtime-chat` sessions allow 16,384 output tokens and 600 seconds per model
@@ -2197,3 +2268,13 @@ default reopen with `--agent-prompt codex`; without it the picker marks them
 `[settings differ]`. The Qwen3-1.7B and LFM2.5-350M llama-server presets keep their
 minimal-prompt defaults; Qwen3.5-0.8B uses `playtime`. No model lock, tool contract,
 worker or read-only role prompt, archived run, recipe or golden changes.
+
+## Bounded summary retries and concise compaction requests (2026-12-22)
+
+Continuous compaction asks for concise evidence and file references. The
+reviewed change in `compaction-policy-v1.json` is limited to requests 5, 8
+and 11. Their message digests change and their input and planning bounds
+each grow by 195 bytes. Work requests and the memento fixtures are unchanged.
+A length-truncated summary may retry once with shorter instructions when
+time and token budgets permit. A second truncation stops the run with
+`CompactionFailed`. Neither partial summary replaces the conversation.

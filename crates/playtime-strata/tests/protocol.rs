@@ -331,3 +331,93 @@ fn requests_freeze_thinking_and_reject_unbounded_or_broken_tool_history() {
         .is_err()
     );
 }
+
+#[test]
+fn basalt_080_requests_suppress_duplicate_summary_channel_and_decoder_accepts_summary_events() {
+    let deepseek: ModelLock = serde_json::from_str(include_str!(
+        "../../../models/bird-basalt-deepseek-1214-v1.lock.json"
+    ))
+    .unwrap();
+    deepseek.validate().unwrap();
+    let body: Value =
+        serde_json::from_slice(&encode_request(&request(), &deepseek, &Limits::default()).unwrap())
+            .unwrap();
+    assert_eq!(body["reasoning"]["effort"], "low");
+    assert_eq!(body["reasoning"]["summary"], "none");
+    assert_eq!(body["relaxed_drafting"], false);
+
+    // Even if a server emits the Basalt 0.8.0 reasoning summary channel, the
+    // strict decoder validates and accepts those events cleanly.
+    let mut stream = Stream::new();
+    stream.event(json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {
+            "id": "rs_1",
+            "type": "reasoning",
+            "status": "in_progress",
+            "summary": [{"type": "summary_text", "text": ""}],
+            "content": [{"type": "reasoning_text", "text": ""}]
+        }
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_summary_part.added",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+        "part": {"type": "summary_text", "text": ""}
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_text.delta",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "step 1"
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_summary_text.delta",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+        "delta": "step 1"
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_text.done",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "content_index": 0,
+        "text": "step 1"
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_summary_text.done",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+        "text": "step 1"
+    }));
+    stream.event(json!({
+        "type": "response.reasoning_summary_part.done",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+        "part": {"type": "summary_text", "text": "step 1"}
+    }));
+    let rs_done = json!({
+        "id": "rs_1",
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": "step 1"}],
+        "content": [{"type": "reasoning_text", "text": "step 1"}]
+    });
+    stream.event(json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": rs_done
+    }));
+    stream.output.push(rs_done);
+    stream.item("message", "ok", "completed");
+    stream.terminal("completed");
+    let done = decode(&stream).unwrap();
+    assert_eq!(done.response.message["thinking"], "step 1");
+    assert_eq!(done.response.message["content"], "ok");
+}

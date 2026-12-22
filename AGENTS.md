@@ -90,6 +90,16 @@ fall back to unrestricted execution.
 Run `./scripts/test-rust-native-project.sh` for native-tool changes; this same-UID
 namespace gate does not establish privileged launch or dedicated-account isolation.
 See `docs/rust-native-project-tools.md` for separate installed-account qualification.
+The opt-in `project-inplace-v1` worker adapter runs the Docker bridge's tools
+without a sandbox where `playtime-task` runs, such as inside the project's own
+container, and binds a caller-supplied environment identity. Keep its results and
+evidence equal to Docker's, the shared lease and fence, one process group per
+command killed on timeout or cancellation, and turn-end cleanup that kills and
+reaps every process the controller parents, by PID only, before removing the
+fence. Its records share the account with the tools, as with host coding. Select it
+only explicitly, never fall back to or from it, and accept a private endpoint
+address only through `--allow-private-endpoint`. Run `cargo test -p playtime-chat
+--locked` for in-place changes; see `docs/rust-inplace-tools.md`.
 Fresh read-only model roles use the same harness/native driver with explicit
 `playtime-readonly-v1` capability; see `docs/rust-readonly-model-roles.md`. Preserve
 worker/report v1, require read_only policy and a bounded pinned output contract,
@@ -216,6 +226,9 @@ Preserve these properties:
   model arguments never select identities, privileged helpers or mounts.
 - Explicit interactive host coding runs as the invoking user without a sandbox.
   Keep that trust model and tool contract distinct from isolated worker profiles.
+- Opt-in in-place worker commands also run without a sandbox, as the task's
+  account wherever its caller started it. Playtime scopes only their processes and
+  time; any isolation comes from the caller's environment, such as a container.
 - Logs, input archives, controller code, and Docker access stay outside it.
 - `memento_turns_v1` starts a new conversation each session; only workspace files
   persist. Other internal policies must use explicit request purposes/scopes and

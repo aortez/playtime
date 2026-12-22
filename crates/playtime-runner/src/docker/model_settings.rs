@@ -156,6 +156,36 @@ impl FrozenRecipe {
         }
         Ok(())
     }
+
+    /// Preflight guard against the reserve cliff: ensures compaction leaves room
+    /// for one full `output_bytes` tool result and multi-session memento runs can
+    /// still start session 2+ with a full `memento_bytes` `MEMENTO.md`.
+    pub fn check_work_headroom(&self) -> Result<()> {
+        if self.compaction.is_some() {
+            let config = self.compaction_config()?;
+            config.check_headroom().map_err(|detail| {
+                Error::Invalid(format!(
+                    "Compaction settings hit the context reserve cliff: {detail}"
+                ))
+            })?;
+            return Ok(());
+        }
+        let required = playtime_engine::SessionInput {
+            parameters: &self.recipe.parameters,
+            protocol: &self.recipe.protocol,
+            prompt: &self.recipe.prompt,
+            inventory: &self.recipe.inventory,
+        }
+        .initial_context_with_memento_required();
+        let context = self.recipe.parameters.limits.context_tokens.get();
+        if required > context {
+            return Err(Error::Invalid(format!(
+                "Context capacity ({context}) cannot fit a full {}-byte MEMENTO.md beside the work reserves (needs at least {required} tokens). Increase context capacity or reduce output_bytes, handoff_tokens, or memento_bytes.",
+                self.recipe.parameters.limits.memento_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Read-only capability evidence, scoped to the complete reviewed lock.

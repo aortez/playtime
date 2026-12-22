@@ -281,6 +281,11 @@ pub enum ModelFailure {
     /// tools. The response settled with known usage; the policy decides
     /// whether the compaction is planned again.
     SummaryTools(String),
+    /// A summary request hit the output token limit (`finish_reason == "length"`)
+    /// before normal completion. The response settled with known usage; the
+    /// policy may retry once with a stricter conciseness directive if budget
+    /// remains, and still rejects truncated summaries.
+    SummaryTruncated(String),
     /// A completed work response whose tool batch exceeds the controller's
     /// count or aggregate-result bound. No call in the batch was admitted.
     ToolBatchLimit(String),

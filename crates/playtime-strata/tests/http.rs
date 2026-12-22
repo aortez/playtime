@@ -202,6 +202,34 @@ fn endpoint_does_not_accept_ambient_hosts_credentials_or_routes() {
     }
 }
 
+#[test]
+fn a_configured_private_address_is_accepted_only_when_named() {
+    let gateway = "172.17.0.1".parse().unwrap();
+    for url in [
+        "http://172.17.0.1:8080/v1",
+        "http://127.0.0.1:80/v1",
+        "http://[::1]:8080/",
+    ] {
+        assert!(Endpoint::parse_private(url, gateway).is_ok(), "{url}");
+    }
+    assert!(Endpoint::parse("http://172.17.0.1:8080/v1").is_err());
+    for url in [
+        "http://172.17.0.2:8080/v1",
+        "http://192.168.1.2:8080",
+        "http://[::ffff:172.17.0.1]:8080/v1",
+        "https://172.17.0.1:8080/v1",
+        "http://u:p@172.17.0.1:8080/v1",
+        "http://172.17.0.1:8080/responses",
+    ] {
+        assert!(Endpoint::parse_private(url, gateway).is_err(), "{url}");
+    }
+    // Only a private address can be configured, never a public or loopback one.
+    for address in ["8.8.8.8", "127.0.0.1", "0.0.0.0", "169.254.1.1"] {
+        let url = format!("http://{address}:8080/v1");
+        assert!(Endpoint::parse_private(&url, address.parse().unwrap()).is_err());
+    }
+}
+
 #[tokio::test]
 async fn metadata_and_process_identity_are_checked_before_every_dispatch() {
     let server = Server::new(Reply::Complete).await;

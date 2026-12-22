@@ -116,23 +116,25 @@ fn truncated_first_compaction() -> (Root, ConversationConfig, RunId) {
         .unwrap();
     now = 0;
     complete(&mut turn, &mut now, Outcome::WorkspaceStarted);
-    let EffectKind::Model(request) = &turn.pending().unwrap().kind else {
-        panic!("expected summary")
-    };
-    assert_eq!(request.purpose, RequestPurpose::Compaction);
-    complete(
-        &mut turn,
-        &mut now,
-        Outcome::ModelCompleted {
-            response: ModelResponse {
-                message: json!({"role":"assistant","content":"unfinished summary"}),
-                done: true,
-                generated_tokens: Some(config.compaction.summary_tokens.get()),
-                prompt_tokens: Some(4000),
+    for _ in 0..2 {
+        let EffectKind::Model(request) = &turn.pending().unwrap().kind else {
+            panic!("expected summary")
+        };
+        assert_eq!(request.purpose, RequestPurpose::Compaction);
+        complete(
+            &mut turn,
+            &mut now,
+            Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"unfinished summary"}),
+                    done: true,
+                    generated_tokens: Some(config.compaction.summary_tokens.get()),
+                    prompt_tokens: Some(10_000),
+                },
+                finish_reason: "length".into(),
             },
-            finish_reason: "length".into(),
-        },
-    );
+        );
+    }
     complete(&mut turn, &mut now, Outcome::Cleaned(vec![]));
     assert_eq!(turn.result().unwrap().reason, StopReason::CompactionFailed);
     let failed = turn.id().clone();
@@ -211,6 +213,7 @@ fn compaction_recovery_rejects_uncertainty_changed_identity_and_missing_or_unsaf
         "work_request",
         "tools",
         "request_tools",
+        "duplicate_call_completion",
         "missing_result",
     ] {
         let (source, config, failed) = truncated_first_compaction();
@@ -232,6 +235,41 @@ fn compaction_recovery_rejects_uncertainty_changed_identity_and_missing_or_unsaf
                 fs::write(result_path, serde_json::to_vec(&result).unwrap()).unwrap();
             }
             "missing_result" => fs::remove_file(result_path).unwrap(),
+            "duplicate_call_completion" => {
+                // Rewrite call 2's model_completion to call 1 so call 1 has two
+                // completions and call 2 has none; per-call checks must reject it.
+                let mut patched = false;
+                for entry in fs::read_dir(&source.0).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    if !name.starts_with(&format!("events-{failed}-")) {
+                        continue;
+                    }
+                    let mut records: Vec<Record> = fs::read_to_string(&path)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    for record in &mut records {
+                        if record.kind == "model_completion" && record.data["call"] == 2 {
+                            record.data["call"] = json!(1);
+                            patched = true;
+                        }
+                    }
+                    if patched {
+                        fs::write(
+                            &path,
+                            records
+                                .iter()
+                                .map(|r| serde_json::to_string(r).unwrap() + "\n")
+                                .collect::<String>(),
+                        )
+                        .unwrap();
+                        break;
+                    }
+                }
+                assert!(patched, "expected call 2 model_completion in failed turn");
+            }
             _ => {
                 let path = fs::read_dir(&source.0)
                     .unwrap()
@@ -798,4 +836,96 @@ fn long_interrupted_input_has_a_bounded_preview_and_explicit_omission_count() {
     assert_eq!(report.pending_input.text.len(), 4096);
     assert_eq!(report.pending_input.omitted_bytes, input.len() - 4096);
     assert!(report.context().unwrap().contains("omitted_bytes"));
+}
+
+#[test]
+fn streaming_model_chunks_batch_on_disk_and_flush_on_interval_or_completion() {
+    let root = Root::new();
+    let config = config();
+    let mut turn = Session::create(&root.0, config.clone())
+        .unwrap()
+        .begin("Summarize the repo.".into(), SequentialIds, 0)
+        .unwrap();
+    let mut now = 0;
+    complete(&mut turn, &mut now, Outcome::WorkspaceStarted);
+    let effect_id = turn.pending().unwrap().id;
+    turn.advance(now, Input::Dispatched { effect_id }).unwrap();
+    let event_files = || {
+        fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("events-") && name.ends_with(".jsonl")
+            })
+            .count()
+    };
+    let before_chunks = event_files();
+    // 50 rapid streaming chunks within <1s stay buffered in RAM instead of creating 50 synced files.
+    for i in 0..50 {
+        now += 5;
+        turn.advance(
+            now,
+            Input::Chunk {
+                effect_id,
+                chunk: json!({"thinking": format!("tok-{i} ")}),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(event_files(), before_chunks);
+    // Crossing the 1s batch window flushes all 51 accumulated chunks into a single batch file.
+    now += 1000;
+    turn.advance(
+        now,
+        Input::Chunk {
+            effect_id,
+            chunk: json!({"thinking": "flush-tick"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(event_files(), before_chunks + 1);
+    // Additional chunks flush together with the Model completion into one more batch file.
+    for i in 0..10 {
+        now += 5;
+        turn.advance(
+            now,
+            Input::Chunk {
+                effect_id,
+                chunk: json!({"text": format!("out-{i} ")}),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(event_files(), before_chunks + 1);
+    now += 5;
+    turn.advance(
+        now,
+        Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role": "assistant", "content": "Done."}),
+                    done: true,
+                    generated_tokens: Some(61),
+                    prompt_tokens: Some(100),
+                },
+                finish_reason: "stop".into(),
+            },
+        },
+    )
+    .unwrap();
+    complete(&mut turn, &mut now, Outcome::Cleaned(vec![]));
+    let session = turn.finish().unwrap();
+    assert!(session.checkpoint().is_some());
+    // Every single chunk record is still present in exact contiguous sequence order.
+    let records = read_records(&root);
+    let chunk_count = records.iter().filter(|r| r.kind == "model_chunk").count();
+    assert_eq!(chunk_count, 61);
+    for (idx, record) in records.iter().enumerate() {
+        assert_eq!(record.sequence, (idx + 1) as u64);
+    }
+    // Pair-record extraction reads batched multi-chunk files cleanly without write locks.
+    let bundle = playtime_harness::pair_records::extract_session(&root.0).unwrap();
+    assert_eq!(bundle.records.len(), 0);
 }

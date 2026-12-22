@@ -67,6 +67,13 @@ the actual assigned checkout path without Docker or an image lock. See
 configuration/session binding, capability fields and separate qualification gates.
 Do not combine native mode with `--environment` or `--image-lock`.
 
+In-place execution is opt-in via `--tool-backend in-place --environment-identity ID`:
+commands run unsandboxed where `playtime-task` runs, as its account, in the actual
+checkout, such as inside the project's own container. Only a direct `playtime-task`
+launch selects it; the wrapper doesn't. See [in-place tools](rust-inplace-tools.md)
+for its trust model, process cleanup, session binding, private endpoint option and
+static build.
+
 ## Report and evidence
 
 Stdout is JSONL, schema version 1: one `worker_started`, shared `runtime` events,
@@ -166,7 +173,7 @@ Workers use opaque `ptw-` IDs followed by 64 lowercase hex digits, under
 `~/.local/state/playtime-chat` unless a trusted `--state-dir` is supplied. They
 share the console's project lease root, so callers should keep that default.
 Resume with `--worker-session ID` only after a completed turn. Model, workspace,
-image and limits must match. Missing/incompatible sessions fail without a fresh
+image or in-place environment identity, and limits must match. Missing/incompatible sessions fail without a fresh
 fallback. Chat/Codex IDs cannot be adopted as worker sessions.
 
 With Docker tools, the Docker connection and locked-image check follow the
@@ -179,10 +186,12 @@ project fence. There is no replay, implicit recovery, publication or second agen
 loop. A caller must allow the wrapper's cleanup bounds (240 seconds covers the
 current client plus Framework host cleanup) before escalating termination.
 
-The default turn limits are 900 seconds, 32,768 generated tokens, 8,192 tokens per
-call, 300 seconds per model call and 90 seconds per command. A caller's shorter
-absolute deadline can cancel startup or execution. Completed continuation uses
-the same frozen configuration; changing `--wall-seconds` changes that binding.
+The default turn limits are 900 seconds (`--wall-seconds`), 32,768 generated
+tokens (`--generated-tokens`), 8,192 tokens per call (`--tokens-per-call`),
+300 seconds per model call (`--model-seconds`) and 90 seconds per command. A
+caller's shorter absolute deadline can cancel startup or execution. Completed
+continuation uses the same frozen configuration; changing any turn or call
+limit changes that binding.
 The reference-reporting instructions also change the configuration fingerprint:
 saved workers from the earlier full-field-only implementation are rejected, even
 though the external protocol remains version 1. Use the caller's explicit fresh
@@ -238,7 +247,8 @@ capability under a new top-level key and leaves every existing field alone:
   "evidence": "evidence-ref-v1", "continuation": "completed-session-only",
   "repair_turns": 1, "caller_deadline": "unix-ms-v1",
   "transport": "strata-responses-v1",
-  "tool_backends": {"docker": "project-docker-v1", "native": "project-native-v1"}
+  "tool_backends": {"docker": "project-docker-v1", "in-place": "project-inplace-v1",
+    "native": "project-native-v1"}
 }
 ```
 
@@ -274,7 +284,9 @@ correction as its next request. That later invocation has a new evidence
 registry, so it must rerun any check it cites.
 
 `--repair-turns 1` lets the harness send one fixed correction request inside the
-same invocation instead, where earlier references are still citable. It is off by
+same invocation instead, where earlier references are still citable. Tool calls
+during a repair turn commit distinct `tool-<nonce>-repair-1-<effect>.json`
+artifacts so both turns' references stay valid without colliding. It is off by
 default and one turn is the maximum. The request names the rejection reason and
 the harness's own diagnostic; it never contains corrected content. A repair turn
 is a second full turn under the same frozen per-turn limits and, with Docker, a
@@ -351,7 +363,9 @@ starts. The third is a version-one worker on the same task path, whose stream,
 files and receipt keep their shape. The last names a locked image that is absent,
 so it stops after admission, with no model request and no session. None runs a
 model or qualifies native tools, the dedicated account or how well a model uses
-the correction. No caller uses the contract invocation yet.
+the correction. `cargo test -p playtime-chat --locked` also runs a contract
+invocation with [in-place tools](rust-inplace-tools.md). No caller uses the
+contract invocation yet.
 
 ### Live check, November 20
 

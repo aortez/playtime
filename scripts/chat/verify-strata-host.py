@@ -124,14 +124,31 @@ class ArtifactHashes:
                 temporary.unlink(missing_ok=True)
 
 
+def basalt_release(cwd, home=None):
+    """Validate that a Basalt process runs from a versioned release under ~/.local/share/basalt."""
+    base = ((home or Path.home()) / ".local/share/basalt").resolve()
+    release = Path(cwd).resolve()
+    try:
+        relative = release.relative_to(base)
+    except ValueError as error:
+        raise RuntimeError("owned Basalt API process runs outside ~/.local/share/basalt") from error
+    parts = relative.parts
+    if (len(parts) != 2
+            or not parts[0]
+            or not all(ch.isdigit() or ch == "." for ch in parts[0])
+            or parts[1] != f"basalt-v{parts[0]}-linux-x64"):
+        raise RuntimeError("owned Basalt API process runs from an unexpected release directory")
+    return release
+
+
 def verify_basalt(root, expected_host, full=False):
     """Attest the API process, its CUDA child, complete pack and serving code."""
     session = json.loads((root / "session.json").read_text())
     config_path = Path(session["config_path"])
     config = json.loads(config_path.read_text())
     model = config["models"][0]
-    release = Path.home() / ".local/share/basalt/0.4.1/basalt-v0.4.1-linux-x64"
     proc = Path("/proc") / str(session["launcher_pid"])
+    release = basalt_release(proc.joinpath("cwd").resolve())
     def argv(path):
         return [s.decode() for s in (path / "cmdline").read_bytes().split(b"\0") if s]
     expected_argv = [str(release / ".venv/bin/python"), "-m", "serve.server", "--engine-bin", str(release / "bin/basalt"), "--config", str(config_path)]
@@ -159,7 +176,10 @@ def verify_basalt(root, expected_host, full=False):
     if environment.get("CUDA_VISIBLE_DEVICES") != session["gpu_uuid"]:
         raise RuntimeError("Basalt selected a different GPU")
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
-    sources = [Path(model["model"]), release / "requirements.txt"]
+    deps = [release / name for name in ("requirements.txt", "pyproject.toml", "uv.lock") if (release / name).is_file()]
+    if not deps:
+        raise RuntimeError("Basalt release is missing dependency manifest")
+    sources = [Path(model["model"]), *deps]
     sources += sorted(p for directory in (release / "serve", release / "tools") for p in directory.rglob("*")
                       if p.is_file() and p.suffix in (".py", ".jinja"))
     artifacts = [hashes.hash_file(p, reusable=p.suffix == ".basalt") for p in sorted(sources)]
@@ -216,19 +236,31 @@ def release_manifest(release, hashes):
 # Reviewed `general.file_type` values from llama.cpp's llama.h.
 GGUF_FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 14: "Q4_K_S", 15: "Q4_K_M",
                    17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
+# Reviewed Qwen4 `.strata` tier names recorded in `qwen4exp.strata_tier`.
+QWEN4_STRATA_TIERS = {"compact": "STRATA_COMPACT", "balanced": "STRATA_BALANCED", "ultra": "STRATA_ULTRA"}
 # Byte widths of GGUF's fixed-size value types; 8 is a string and 9 an array.
 GGUF_WIDTHS = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 GGUF_HEADER_LIMIT = 256 << 20
 
 
-def gguf_quantization(path):
-    """The quantization that a GGUF v3 file's `general.file_type` header names."""
+def _gguf_kv(path, wanted):
+    """Read selected uint32 (type 4) or UTF-8 string (type 8) keys from a GGUF v3 header."""
+    found = {}
     with path.open("rb") as source:
         def number(size):
             data = source.read(size)
             if len(data) != size or source.tell() > GGUF_HEADER_LIMIT:
                 raise RuntimeError(f"unreadable GGUF header: {path}")
             return int.from_bytes(data, "little")
+
+        def read_string():
+            length = number(8)
+            if length > GGUF_HEADER_LIMIT or source.tell() + length > GGUF_HEADER_LIMIT:
+                raise RuntimeError(f"unreadable GGUF header: {path}")
+            data = source.read(length)
+            if len(data) != length:
+                raise RuntimeError(f"unreadable GGUF header: {path}")
+            return data.decode("utf-8")
 
         def skip(kind):
             if kind == 8:
@@ -253,13 +285,45 @@ def gguf_quantization(path):
             if length > 1024:
                 raise RuntimeError(f"unreadable GGUF header: {path}")
             key, kind = source.read(length), number(4)
-            if key == b"general.file_type":
-                file_type = number(4) if kind == 4 else None
-                if file_type not in GGUF_FILE_TYPES:
-                    raise RuntimeError(f"unreviewed GGUF file type {file_type}: {path}")
-                return GGUF_FILE_TYPES[file_type]
-            skip(kind)
-    raise RuntimeError(f"GGUF header names no file type: {path}")
+            if key in wanted:
+                if kind == 4:
+                    found[key] = number(4)
+                elif kind == 8:
+                    found[key] = read_string()
+                else:
+                    found[key] = None
+                    skip(kind)
+                if len(found) == len(wanted):
+                    break
+            else:
+                skip(kind)
+    return found
+
+
+def gguf_quantization(path):
+    """The quantization that a GGUF v3 file's `general.file_type` header names."""
+    values = _gguf_kv(path, {b"general.file_type"})
+    if b"general.file_type" not in values:
+        raise RuntimeError(f"GGUF header names no file type: {path}")
+    file_type = values[b"general.file_type"]
+    if file_type not in GGUF_FILE_TYPES:
+        raise RuntimeError(f"unreviewed GGUF file type {file_type}: {path}")
+    return GGUF_FILE_TYPES[file_type]
+
+
+def qwen4_strata_metadata(path):
+    """The external `.strata` experts file and tier named by a Qwen4 main-route GGUF."""
+    values = _gguf_kv(path, {b"qwen4exp.strata_experts", b"qwen4exp.strata_tier"})
+    experts = values.get(b"qwen4exp.strata_experts")
+    tier = values.get(b"qwen4exp.strata_tier")
+    if not isinstance(experts, str) or not experts:
+        raise RuntimeError(f"Qwen4 GGUF header names no strata_experts file: {path}")
+    experts_path = Path(experts)
+    if not experts_path.is_absolute() or not experts_path.is_file():
+        raise RuntimeError(f"missing or non-absolute Qwen4 strata_experts artifact: {experts}")
+    if not isinstance(tier, str) or tier not in QWEN4_STRATA_TIERS:
+        raise RuntimeError(f"unreviewed Qwen4 strata_tier {tier!r}: {path}")
+    return experts_path, QWEN4_STRATA_TIERS[tier]
 
 
 def serves(pid, port):
@@ -295,17 +359,44 @@ def verify_llama(root, expected_host, full=False):
         raise RuntimeError("owned llama-server does not serve its recorded port and model")
     build_bytes = (runtime / "BUILD.json").read_bytes()
     build = json.loads(build_bytes)
-    # A GPU or RPC backend would need its own review, and a different label.
+    backend = record.get("backend", "cpu")
     if (build.get("schema_version") != 1 or build.get("target") != "llama-server"
-            or build.get("binary", {}).get("path") != "bin/llama-server"
-            or any(option.startswith("-DGGML_") and option.endswith("=ON") and option != "-DGGML_NATIVE=ON"
-                   for option in build.get("cmake_options", []))):
+            or build.get("binary", {}).get("path") != "bin/llama-server"):
         raise RuntimeError("unreviewed llama-server build record")
+    if backend == "cpu":
+        if any(option.startswith("-DGGML_") and option.endswith("=ON") and option != "-DGGML_NATIVE=ON"
+               for option in build.get("cmake_options", [])):
+            raise RuntimeError("unreviewed llama-server build record")
+    elif backend == "cuda":
+        if build.get("backend") != "cuda" or not isinstance(build.get("runtime_libraries"), list) or not build["runtime_libraries"]:
+            raise RuntimeError("unreviewed CUDA llama-server build record")
+    else:
+        raise RuntimeError(f"unsupported llama-server backend: {backend}")
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
     engine = hashes.hash_file(proc / "exe")["sha256"]
     if engine != build["binary"]["sha256"]:
         raise RuntimeError("running llama-server differs from its build record")
     artifacts = [hashes.hash_file(model, reusable=True)]
+    if backend == "cuda":
+        # Shared runtime libraries (.so) hold the actual server and CUDA backend.
+        for lib in build["runtime_libraries"]:
+            if (not isinstance(lib, dict) or not isinstance(lib.get("path"), str)
+                    or not isinstance(lib.get("sha256"), str) or type(lib.get("size")) is not int):
+                raise RuntimeError("unreviewed CUDA llama-server build record")
+            lib_path = (runtime / lib["path"]).resolve(strict=True)
+            if not lib_path.is_relative_to(runtime):
+                raise RuntimeError("CUDA llama-server library escapes runtime directory")
+            digest = hashes.hash_file(lib_path, reusable=True)
+            if digest["sha256"] != lib["sha256"] or digest["size"] != lib["size"]:
+                raise RuntimeError(f"CUDA llama-server library differs from its build record: {lib['path']}")
+            artifacts.append(digest)
+    if "--model-draft" in argv:
+        draft = Path(argv[argv.index("--model-draft") + 1])
+        if not draft.is_absolute():
+            raise RuntimeError("llama-server's draft model must be an absolute path")
+        if "draft_model" in record and draft != Path(record["draft_model"]):
+            raise RuntimeError("owned llama-server draft model differs from its session record")
+        artifacts.append(hashes.hash_file(draft, reusable=True))
     # A template file that replaces the model's own is served too. It is small,
     # so it's always hashed again.
     if "--chat-template-file" in argv:
@@ -313,10 +404,11 @@ def verify_llama(root, expected_host, full=False):
         if not template.is_absolute():
             raise RuntimeError("llama-server's chat template file must be an absolute path")
         artifacts.append(hashes.hash_file(template))
-    # Each launch draws its own port; the rest of the command is reviewed.
-    launch = {"argv": ["PORT" if previous == "--port" else value for previous, value in zip(["", *argv], argv)],
+    # Each launch draws its own port (and session tag); the rest of the command is reviewed.
+    launch = {"argv": ["PORT" if previous == "--port" else "TAG" if previous == "--tags" else value
+                       for previous, value in zip(["", *argv], argv)],
               "environment": environment, "cwd": str(runtime)}
-    host = {"backend": "cpu", "quantization": gguf_quantization(model), "engine_sha256": engine,
+    host = {"backend": backend, "quantization": gguf_quantization(model), "engine_sha256": engine,
             "artifacts_manifest_sha256": digest_json(artifacts),
             "launch_configuration_sha256": digest_json(launch), "source_commit": build["commit"],
             "build_manifest_sha256": hashlib.sha256(build_bytes).hexdigest()}
@@ -337,6 +429,23 @@ def verify_llama(root, expected_host, full=False):
     return report
 
 
+def split_gguf_shards(path):
+    """Expand a shard-1 split GGUF path into all verified sibling shard files."""
+    match = re.match(r"^(.*)-00001-of-(\d{5})\.gguf$", path.name)
+    if not match:
+        return [path]
+    prefix, total = match.group(1), int(match.group(2))
+    if total < 2:
+        return [path]
+    shards = []
+    for index in range(1, total + 1):
+        shard = path.with_name(f"{prefix}-{index:05d}-of-{total:05d}.gguf")
+        if not shard.is_file():
+            raise RuntimeError(f"missing GGUF shard: {shard}")
+        shards.append(shard)
+    return shards
+
+
 def verify(root, expected_host, full=False):
     if (root / "llama-session.json").exists():
         return verify_llama(root, expected_host, full)
@@ -345,11 +454,16 @@ def verify(root, expected_host, full=False):
     hashes = ArtifactHashes(Path.home() / ".cache/playtime-chat", expected_host or {}, full or expected_host is None)
     config = json.loads((root / "engine-config.json").read_text())
     native = config["args"][config["args"].index("--native") + 1]
+    q4_lite = config.get("exe") == "component:strata-q4-lite"
+    if q4_lite and config.get("arch") != "qwen4exp_q4_lite":
+        raise RuntimeError("unreviewed strata-q4-lite architecture")
+    engine_prefix = str(Path.home() / (".local/share/strata/components/shapes/q4_lite/engine/"
+                                       if q4_lite else ".local/share/strata/components/engine/"))
     processes = []
     for path in Path("/proc").glob("[0-9]*/cmdline"):
         try:
             argv = [v.decode() for v in path.read_bytes().split(b"\0") if v]
-            if (argv and argv[0].startswith(str(Path.home() / ".local/share/strata/components/engine/"))
+            if (argv and argv[0].startswith(engine_prefix)
                     and "--serve" in argv and "--native" in argv
                     and argv[argv.index("--native") + 1] == native):
                 processes.append({"pid": int(path.parent.name), "argv": argv})
@@ -362,27 +476,50 @@ def verify(root, expected_host, full=False):
     backend = "cuda" if "-cuda-" in argv[0] else "hip" if "-hip-" in argv[0] else None
     if backend is None or config.get("backend", backend) != backend:
         raise RuntimeError("unrecognized Strata backend")
-    if (config["drafting"] != "dflash2" or argv[argv.index("--draft") + 1] != "dflash2"
+    if q4_lite:
+        if (config["drafting"] != "off" or "--draft" in argv or "--mtp" in argv
+                or "--spec" not in argv or argv[argv.index("--spec") + 1] != "2"):
+            raise RuntimeError("engine does not use the reviewed q4_lite settings")
+    elif (config["drafting"] != "dflash2" or argv[argv.index("--draft") + 1] != "dflash2"
             or argv[argv.index("--draft-fallback") + 1] != "none" or "--mtp" in argv):
         raise RuntimeError("engine does not use the reviewed fast drafting settings")
     sources = set()
-    for flag in ("--native", "--ple-gguf", "--pack", "--expert-profile", "--draft-model", "--mtp-draft-vocab"):
+    for flag in ("--native", "--native-dense-gguf", "--ple-gguf", "--pack",
+                 "--expert-profile", "--draft-model", "--mtp-draft-vocab"):
         if flag in argv:
             path = Path(argv[argv.index(flag) + 1])
             if not path.exists():
                 raise RuntimeError(f"missing artifact: {path}")
-            sources.update([path] if path.is_file() else (p for p in path.rglob("*") if p.is_file()))
+            sources.update(split_gguf_shards(path) if path.is_file() else (p for p in path.rglob("*") if p.is_file()))
+    if q4_lite:
+        strata_experts, quantization = qwen4_strata_metadata(Path(native))
+        sources.add(strata_experts)
+    elif "ud-iq4_xs" in config.get("model_name", "").lower():
+        quantization = "UD-IQ4_XS"
+    else:
+        quantization = "TQ2_0"
     artifacts = [hashes.hash_file(path, reusable=True) for path in sorted(sources)]
     proc = Path("/proc") / str(process["pid"])
     environment = proc.joinpath("environ").read_bytes().decode().split("\0")
     environment = dict(value.split("=", 1) for value in environment
                        if "=" in value and value.startswith(("STRATA_", "CUDA_", "HIP_", "HSA_", "ROCR_")))
-    launch = {"config": config, "argv": argv, "environment": environment}
+    # Strata 0.1.78 auto-sizes --conversation-cache-mib from free RAM on each launch.
+    # Normalize only a positive integer argument in the hashed launch config while
+    # preserving the exact observed argv in report["process"]["argv"].
+    normalized_argv = []
+    for previous, value in zip(["", *argv], argv):
+        if previous == "--conversation-cache-mib":
+            if not (value.isdigit() and int(value) > 0):
+                raise RuntimeError("invalid --conversation-cache-mib value")
+            normalized_argv.append("AUTO_CONVERSATION_CACHE_MIB")
+        else:
+            normalized_argv.append(value)
+    launch = {"config": config, "argv": normalized_argv, "environment": environment}
     release = Path(config["cwd"])
     release_files = release_manifest(release, hashes)
     host = {
         "backend": backend,
-        "quantization": "TQ2_0",
+        "quantization": quantization,
         "engine_sha256": hashes.hash_file(proc / "exe")["sha256"],
         "artifacts_manifest_sha256": digest_json(artifacts),
         "launch_configuration_sha256": digest_json(launch),

@@ -1,7 +1,7 @@
 //! Editing-worker invocations whose result shape the caller supplies. The
 //! version-one worker keeps its compiled report; nothing here changes it.
 use crate::{
-    Result, native_project,
+    Result, inplace, native_project,
     readonly::{Contract, digest},
     worker::{self, CommittedEvidence},
 };
@@ -26,7 +26,8 @@ pub fn capability() -> Value {
         "evidence":EVIDENCE,"continuation":"completed-session-only",
         "repair_turns":MAX_REPAIR_TURNS,"caller_deadline":"unix-ms-v1",
         "transport":"strata-responses-v1",
-        "tool_backends":{"docker":"project-docker-v1","native":native_project::CAPABILITY}})
+        "tool_backends":{"docker":"project-docker-v1","in-place":inplace::CAPABILITY,
+            "native":native_project::CAPABILITY}})
 }
 
 pub fn session_id(value: &str) -> Result<()> {
@@ -120,6 +121,26 @@ impl CallerDeadline {
                 .ok_or("the caller deadline is out of range")?,
         ))
     }
+    /// Remaining duration before the caller's deadline.
+    pub fn remaining(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+    /// Runtime wall-seconds budget for a worker or lead turn before the caller's
+    /// deadline, reserving a grace window for checkpoint commit, helper cleanup,
+    /// and caller handoff while staying within `configured_wall_seconds`.
+    pub fn effective_wall_seconds(&self, configured_wall_seconds: u64) -> u64 {
+        let remaining = self.remaining().as_secs();
+        let grace = if configured_wall_seconds >= 300 {
+            90
+        } else {
+            10
+        };
+        let floor = configured_wall_seconds.clamp(1, 15);
+        remaining
+            .saturating_sub(grace)
+            .min(configured_wall_seconds)
+            .max(floor)
+    }
     /// Whether a turn starting now could use its whole wall budget and finish
     /// its bounded cleanup first, so its receipt normally lands before the signal.
     pub fn allows(&self, wall: Duration) -> bool {
@@ -150,19 +171,46 @@ pub fn binding(
 /// Replace the version-one report instructions on a worker configuration. The
 /// exact contract and evidence property enter the fingerprint through this text.
 pub fn configure(
-    mut config: ConversationConfig,
+    config: ConversationConfig,
     native: Option<&native_project::Policy>,
     spec: &Spec,
 ) -> Result<ConversationConfig> {
-    let (location, conduct) = match native {
+    let location = match native {
         Some(policy) if policy.mode != "edit" => {
             return Err("worker contract invocations require an edit policy; inspection uses the read-only protocol".into());
         }
-        Some(policy) => (
-            format!(
-                "Project paths use the actual host checkout {}.",
-                policy.workspace.display()
-            ),
+        Some(policy) => Some(format!(
+            "Project paths use the actual host checkout {}.",
+            policy.workspace.display()
+        )),
+        None => None,
+    };
+    compose(config, location, spec)
+}
+
+/// The same instructions for in-place tools, at the checkout's actual path.
+pub fn configure_in_place(
+    config: ConversationConfig,
+    checkout: &std::path::Path,
+    spec: &Spec,
+) -> Result<ConversationConfig> {
+    let location = format!(
+        "Project paths use the actual checkout {}.",
+        checkout.display()
+    );
+    compose(config, Some(location), spec)
+}
+
+/// Docker tools see the project at /work; other backends use its actual path
+/// and may download dependencies.
+fn compose(
+    mut config: ConversationConfig,
+    location: Option<String>,
+    spec: &Spec,
+) -> Result<ConversationConfig> {
+    let (location, conduct) = match location {
+        Some(location) => (
+            location,
             "Do not commit or publish. Network access is permitted only for task dependency downloads; do not access unrelated services or attempt to read host credentials.",
         ),
         None => (
@@ -380,6 +428,14 @@ mod tests {
         assert!(deadline.allows(Duration::from_secs(570)));
         // The turn's 20-second cleanup bound must fit as well.
         assert!(!deadline.allows(Duration::from_secs(590)));
+        // Long configured turn (2400s) clamps to remaining (~600s) minus 90s grace (~510s).
+        let eff = deadline.effective_wall_seconds(2400);
+        assert!(
+            (500..=515).contains(&eff),
+            "unexpected effective_wall_seconds: {eff}"
+        );
+        // Short configured turn (60s) stays uncapped when plenty of time remains.
+        assert_eq!(deadline.effective_wall_seconds(60), 60);
         for passed in [0, now - 1_000, now] {
             assert!(CallerDeadline::new(passed).is_err(), "{passed}");
         }

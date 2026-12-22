@@ -528,6 +528,10 @@ The separate `ui-snapshots` CI job pins Ubuntu 26.04 image digest
 Mesa `26.0.8-1ubuntu0.3`, LLVM `1:21.1.8-6ubuntu1`, and Vulkan loader
 `1.4.341.0-1`. The selector requires the CPU Vulkan adapter with exact driver info
 `Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)`; missing packages/renderer fail explicitly.
+The job downloads the amd64 Mesa package from the [Ubuntu snapshot
+service](https://snapshot.ubuntu.com/) for 2026-11-27 at 21:00 UTC.
+It checks the SHA256 from the signed `resolute-updates/main` package
+index before installation. The rest of the setup uses the usual mirrors.
 Fonts come from the locked egui default-font package, with Hack behind the
 proportional font. Viewport, scale 1, fake clock, and paused first animation
 frame are fixed. No display server or inference GPU is required; ordinary

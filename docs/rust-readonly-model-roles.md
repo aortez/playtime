@@ -194,7 +194,7 @@ The private run directory retains:
 | `request.txt`, `output-contract.json` | Exact admitted inputs, committed before model startup |
 | `invocation.json` | Session ID, configuration fingerprint and invocation binding |
 | `invocation-events.jsonl` | Startup, streamed runtime observations and terminal event |
-| `artifacts/tool-<nonce>-<effect>.json` | Committed tool request/result, including read inspections and denied writes |
+| `artifacts/tool-<nonce>-<effect>.json` | Committed tool request/result, including read inspections and denied writes (repair turns write `tool-<nonce>-repair-<turn>-<effect>.json`) |
 | `response.raw.txt` | Exact completed model text, committed before parsing/validation |
 | `response.repair-1.raw.txt` | The repair turn's exact text, when one ran |
 | `response.json` | Validated JSON serialization, created only after successful validation |

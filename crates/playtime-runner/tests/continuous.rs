@@ -563,7 +563,11 @@ fn failed_summaries_and_cancel_preserve_history_and_finalize_without_success() {
         let queries = ArchiveQueries::offline(temp.archive(), StorageLimits::default()).unwrap();
         let summary =
             &queries.request_accounting().unwrap().by_purpose[&RequestPurpose::Compaction];
-        assert_eq!(summary.admitted_calls, 1);
+        if fault == 1 {
+            assert!((2..=3).contains(&summary.admitted_calls));
+        } else {
+            assert_eq!(summary.admitted_calls, 1);
+        }
         if fault == 3 {
             assert_eq!(summary.usage.unknown_requests, 1);
         }

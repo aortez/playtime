@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "identity": {
+    "model": "qwen4-35b-a3b-ultra",
+    "engine": "0.1.79",
+    "context_tokens": 131072,
+    "model_path": "/home/oldman/Strata-data/models/qwen4-35b-a3b-ultra/main/ultra/Ultra.gguf",
+    "template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+    "defaults": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "n_predict": -1
+    },
+    "template_capabilities": {
+      "supports_tools": true,
+      "supports_tool_calls": true,
+      "supports_system_role": true,
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true
+    },
+    "shared_settings": {
+      "shared": false,
+      "defaults": {}
+    }
+  },
+  "host": {
+    "backend": "cuda",
+    "quantization": "STRATA_ULTRA",
+    "engine_sha256": "a3d4340d0919a6e697cda6933af189693cbfa90293489ae9a9d9f7e94544d04e",
+    "artifacts_manifest_sha256": "8ad5e5a69c7287e38641cff419a80dd246b598eab178256180b3ea42698be51f",
+    "launch_configuration_sha256": "65ee99aad89182055f840d72b31bed47537741490da215801ef33d34571307e9",
+    "responses_source_sha256": "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+    "server_release_manifest_sha256": "6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3"
+  },
+  "settings": {
+    "thinking": "high",
+    "summary_thinking": "none",
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "penalty_last_n": 64
+  }
+}

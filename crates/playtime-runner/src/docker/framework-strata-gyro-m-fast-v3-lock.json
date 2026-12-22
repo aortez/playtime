@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "identity": {
+    "model": "qwen3.8-flash-next-gyro-gyro-m",
+    "engine": "0.1.73",
+    "context_tokens": 163840,
+    "model_path": "/home/oldman/Strata-data/models/gyro-Gyro-M/Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf",
+    "template_sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce",
+    "defaults": {
+      "n_predict": -1,
+      "temperature": 1.0,
+      "top_k": 20,
+      "top_p": 0.95
+    },
+    "template_capabilities": {
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true,
+      "supports_system_role": true,
+      "supports_tool_calls": true,
+      "supports_tools": true
+    },
+    "shared_settings": {
+      "defaults": {},
+      "shared": false
+    }
+  },
+  "host": {
+    "backend": "hip",
+    "quantization": "TQ2_0",
+    "engine_sha256": "e2ce5c1148da19775c3651b54a07e930df873e3fe81865bac3161385dd4b58eb",
+    "artifacts_manifest_sha256": "2d1817a3803aea2b2bbdcae0dd87c9d78540b279be9d8f1c236b9a65842038a0",
+    "launch_configuration_sha256": "7946d6f7766de2d5bea75c71365734a0c415ab65b415f69a60f36c7e8fb8528e",
+    "responses_source_sha256": "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+    "server_release_manifest_sha256": "a293c5e6ee062bad323ac9646a016fda57bc8d5a9c0a43f3ade30150b29b1277"
+  },
+  "settings": {
+    "thinking": "medium",
+    "summary_thinking": "none",
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "penalty_last_n": 64
+  }
+}

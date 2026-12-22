@@ -420,9 +420,10 @@ impl Workspace {
     }
 }
 
-/// Model-chosen values the helper would refuse. Refusing them here dispatches
-/// nothing, so the model gets an error result and no fence is written.
-fn argument_error(arguments: &Value) -> Option<&'static str> {
+/// Model-chosen values the helper would refuse, which in-place tools refuse
+/// too. Refusing them here dispatches nothing, so the model gets an error
+/// result and no fence is written.
+pub(crate) fn argument_error(arguments: &Value) -> Option<&'static str> {
     if ["command", "cwd", "path"].iter().any(|field| {
         arguments[field]
             .as_str()

@@ -25,6 +25,7 @@ const CHECKPOINT_MS: u64 = 80000;
 pub const LIFECYCLE_MS: u64 = 20000;
 const MODEL_BYTES: u64 = 4 * 1024 * 1024;
 const CHUNK_BYTES: u64 = 512 * 1024;
+const MAX_LENGTH_RECOVERY_NUDGES: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -104,6 +105,12 @@ pub struct Controller<I: IdSource> {
     /// Time inside dispatched model requests, for the policy's pace estimates.
     model_ms: u64,
     request_started_ms: Option<u64>,
+    request_first_chunk_ms: Option<u64>,
+    prefill_ms: u64,
+    prefill_tokens: u64,
+    decode_ms: u64,
+    decode_tokens: u64,
+    last_prompt_tokens: u64,
     turns: u32,
     handoff_attempts: u32,
     current_handoff: bool,
@@ -113,6 +120,9 @@ pub struct Controller<I: IdSource> {
     commands: Vec<CommandObservation>,
     ended: bool,
     finished: bool,
+    active_helpers: BTreeSet<String>,
+    active_helper_nudges: u8,
+    length_recovery_nudges: u8,
     reason: Option<StopReason>,
     diagnostics: Vec<String>,
     result: Option<RunResult>,
@@ -230,6 +240,7 @@ impl<I: IdSource> Controller<I> {
             runtime.compaction.as_ref().unwrap(),
             turn.previous.as_ref().map(|s| &s.history),
             &turn.input,
+            turn.summary_override.as_deref(),
         )?;
         Self::configured(
             runtime,
@@ -240,6 +251,20 @@ impl<I: IdSource> Controller<I> {
             now_ms,
             config.execution.tool_policy,
         )
+    }
+
+    /// Clamp this turn's runtime wall deadline without modifying the frozen
+    /// session configuration fingerprint, so resumed turns stay compatible.
+    pub fn cap_wall_seconds(&mut self, max_wall_seconds: u64) {
+        if max_wall_seconds == 0 {
+            return;
+        }
+        let capped = self
+            .started_ms
+            .saturating_add(max_wall_seconds.saturating_mul(1000));
+        if capped < self.deadline_ms {
+            self.deadline_ms = capped;
+        }
     }
 
     /// In-flight, interrupted and cleanup-uncertain turns have no resumable
@@ -333,6 +358,12 @@ impl<I: IdSource> Controller<I> {
             context: ContextWindow::default(),
             model_ms: 0,
             request_started_ms: None,
+            request_first_chunk_ms: None,
+            prefill_ms: 0,
+            prefill_tokens: 0,
+            decode_ms: 0,
+            decode_tokens: 0,
+            last_prompt_tokens: 0,
             turns: 0,
             handoff_attempts: 0,
             current_handoff: false,
@@ -342,6 +373,9 @@ impl<I: IdSource> Controller<I> {
             commands: Vec::new(),
             ended: false,
             finished: false,
+            active_helpers: BTreeSet::new(),
+            active_helper_nudges: 0,
+            length_recovery_nudges: 0,
             reason: None,
             diagnostics: Vec::new(),
             result: None,
@@ -361,11 +395,28 @@ impl<I: IdSource> Controller<I> {
                 "safety_margin":crate::compaction::CompactionSettings::safety_margin(config.parameters.limits.context_tokens.get()),
                 "work_context_reserve":config.work_reserve()
             }));
+            if let Some(long_work) = controller.policy.long_work_state() {
+                controller.emit(
+                    "long_work_context",
+                    json!({
+                        "in_force": long_work.in_force(),
+                        "mission_bytes": long_work.mission.len(),
+                        "rules_bytes": long_work.rules.len(),
+                        "ledger_items": long_work.ledger.items.len(),
+                    }),
+                );
+            }
         }
         controller.pump();
         Ok(controller)
     }
 
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.policy.long_work_state()
+    }
+    pub fn compaction_count(&self) -> u64 {
+        self.policy.compaction_count()
+    }
     pub fn pending(&self) -> Option<&Effect> {
         self.pending.as_ref()
     }
@@ -503,6 +554,7 @@ impl<I: IdSource> Controller<I> {
                     })
                 ) {
                     self.request_started_ms = Some(self.now_ms);
+                    self.request_first_chunk_ms = None;
                 }
                 if let Some((id, _, started)) = &mut self.publication
                     && *id == effect_id
@@ -522,6 +574,9 @@ impl<I: IdSource> Controller<I> {
                     .as_ref()
                     .is_some_and(|effect| effect.id == effect_id) =>
             {
+                if self.request_first_chunk_ms.is_none() {
+                    self.request_first_chunk_ms = Some(self.now_ms);
+                }
                 let bytes = encoded_size(&chunk);
                 self.response_bytes = self.response_bytes.saturating_add(bytes);
                 if bytes > CHUNK_BYTES || self.response_bytes > MODEL_BYTES {
@@ -780,6 +835,7 @@ impl<I: IdSource> Controller<I> {
         // Unknown usage has no tokens to pace against, so its time stays out
         // of the generation pace instead of slowing it.
         self.request_started_ms = None;
+        self.request_first_chunk_ms = None;
         if let Some(reserved_tokens) = self.reservation.take() {
             let request = self
                 .request_context
@@ -1106,8 +1162,42 @@ impl<I: IdSource> Controller<I> {
             self.model_error(ModelFailure::Parse("invalid assistant message".into()));
             return;
         }
+        let started_ms = self.request_started_ms;
+        let first_chunk_ms = self.request_first_chunk_ms.take();
         if !self.settle_known(tokens) {
             return;
+        }
+        if let (Some(started), Some(first_chunk)) = (started_ms, first_chunk_ms) {
+            let prefill = first_chunk.saturating_sub(started);
+            let decode = self.now_ms.saturating_sub(first_chunk);
+            if tokens > 0 && decode > 0 {
+                self.decode_ms = self.decode_ms.saturating_add(decode);
+                self.decode_tokens = self.decode_tokens.saturating_add(tokens);
+            }
+            if let Some(prompt_tokens) = response.prompt_tokens {
+                let uncached = if request.purpose == RequestPurpose::Compaction {
+                    prompt_tokens
+                } else {
+                    prompt_tokens.saturating_sub(self.last_prompt_tokens)
+                };
+                // Only calibrate bulk prefill pace from compaction prompts or
+                // large uncached work prefills (>= 16K tokens). Small
+                // incremental turns carry fixed per-request overhead that
+                // severely understates bulk prompt throughput when extrapolated
+                // across a full summary transcript.
+                if (request.purpose == RequestPurpose::Compaction || uncached >= 16_384)
+                    && uncached > 0
+                    && prefill > 0
+                {
+                    self.prefill_ms = self.prefill_ms.saturating_add(prefill);
+                    self.prefill_tokens = self.prefill_tokens.saturating_add(uncached);
+                }
+            }
+        }
+        if request.purpose == RequestPurpose::Compaction {
+            self.last_prompt_tokens = 0;
+        } else if let Some(prompt_tokens) = response.prompt_tokens {
+            self.last_prompt_tokens = prompt_tokens;
         }
         let batch = self.config.compaction.as_ref().map(|config| {
             crate::compaction::validate_tools(
@@ -1147,11 +1237,14 @@ impl<I: IdSource> Controller<I> {
             && response.message["tool_calls"]
                 .as_array()
                 .is_some_and(|calls| !calls.is_empty());
+        let summary_truncated = self.config.compaction.is_some()
+            && request.purpose == RequestPurpose::Compaction
+            && finish_reason == Some("length");
         // The prompt count measures the exact input, whatever the policy does
         // with the prefix afterwards, so it always calibrates the byte estimates.
         self.context
             .calibrate(&request.messages, &request.tools, response.prompt_tokens);
-        if !summary_tools && !oversized_batch {
+        if !summary_tools && !summary_truncated && !oversized_batch {
             let mut observed_messages = request.messages;
             observed_messages.push(response.message.clone());
             self.context.observe(
@@ -1172,18 +1265,32 @@ impl<I: IdSource> Controller<I> {
                 self.stop(StopReason::TokenLimitExceededByServer);
                 return;
             }
-            if request.purpose == RequestPurpose::Compaction && finish_reason != Some("stop") {
-                self.diagnostic("summary requires explicit normal completion");
-                self.stop(StopReason::CompactionFailed);
-                return;
-            }
-            if summary_tools {
+            if summary_tools && matches!(finish_reason, Some("stop" | "tool_calls")) {
                 // The attempt's known usage is already charged and nothing is
                 // reserved, so this records the failure and asks the policy
                 // whether to plan the compaction again.
                 self.model_error(ModelFailure::SummaryTools(
                     "summary returned tools despite its tool-free contract".into(),
                 ));
+                return;
+            }
+            if summary_truncated {
+                // Allow the compaction policy to retry once with a stricter
+                // conciseness directive if budget remains; if recovery is
+                // refused, recover_model_error records the diagnostic and stops.
+                self.recover_model_error(
+                    ModelFailure::SummaryTruncated(
+                        "summary requires explicit normal completion".into(),
+                    ),
+                    tokens,
+                    Some(tokens),
+                    false,
+                );
+                return;
+            }
+            if request.purpose == RequestPurpose::Compaction && finish_reason != Some("stop") {
+                self.diagnostic("summary requires explicit normal completion");
+                self.stop(StopReason::CompactionFailed);
                 return;
             }
             if request.purpose == RequestPurpose::Compaction {
@@ -1243,6 +1350,34 @@ impl<I: IdSource> Controller<I> {
             && (!matches!(finish_reason, Some("stop" | "tool_calls"))
                 || (chat_final && finish_reason != Some("stop")))
         {
+            if finish_reason == Some("length") && self.remaining_tokens() == 0 {
+                self.diagnostic("turn generated-token budget exhausted before normal completion; partial output is retained in observations");
+                self.stop(StopReason::TokenLimit);
+                return;
+            }
+            if finish_reason == Some("length")
+                && self.remaining_tokens() > 0
+                && !self.log_exhausted
+                && self.length_recovery_nudges < MAX_LENGTH_RECOVERY_NUDGES
+            {
+                self.length_recovery_nudges += 1;
+                let had_tool_calls = response.message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty());
+                self.emit(
+                    "incomplete_response_nudge",
+                    json!({
+                        "call": request.call,
+                        "nudge": self.length_recovery_nudges,
+                        "had_tool_calls": had_tool_calls,
+                    }),
+                );
+                self.policy.push_user_notice(
+                    "Harness notice: your previous response hit the per-call token limit (`length`) and was discarded without executing any partial tool call. \
+Keep your thinking concise and either split the action into a smaller tool call (for example, write large content in smaller steps or via a concise script) or return a compact final JSON report.",
+                );
+                return;
+            }
             self.diagnostic("chat requires explicit normal completion; partial output is retained in observations");
             self.stop(StopReason::IncompleteModelResponse);
             return;
@@ -1282,14 +1417,38 @@ impl<I: IdSource> Controller<I> {
                 response,
             );
             if chat_final {
-                self.after_response(true);
-                self.finished = true;
-                self.ended = true;
-                self.stop(if self.log_exhausted {
-                    StopReason::LogLimit
+                if self.is_lead_profile()
+                    && !self.active_helpers.is_empty()
+                    && !self.log_exhausted
+                    && self.active_helper_nudges < 3
+                {
+                    self.active_helper_nudges += 1;
+                    let running: Vec<String> = self.active_helpers.iter().cloned().collect();
+                    self.emit(
+                        "lead_active_helpers_nudge",
+                        json!({
+                            "active_helpers": running,
+                            "nudge": self.active_helper_nudges,
+                        }),
+                    );
+                    self.after_response(false);
+                    self.policy.push_user_notice(format!(
+                        "Harness notice: {} active helper(s) are still running ({}). \
+Do not reply with plain text to wait — a message without a tool call ends the turn and cancels running helpers. \
+Call wait_events now to sleep at zero inference tokens until your helper(s) finish, or cancel_helper to stop them.",
+                        running.len(),
+                        running.join(", "),
+                    ));
                 } else {
-                    StopReason::AgentFinished
-                });
+                    self.after_response(true);
+                    self.finished = true;
+                    self.ended = true;
+                    self.stop(if self.log_exhausted {
+                        StopReason::LogLimit
+                    } else {
+                        StopReason::AgentFinished
+                    });
+                }
             }
         }
     }
@@ -1362,6 +1521,7 @@ impl<I: IdSource> Controller<I> {
             error,
             ModelFailure::Parse(_)
                 | ModelFailure::SummaryTools(_)
+                | ModelFailure::SummaryTruncated(_)
                 | ModelFailure::ToolBatchLimit(_)
         ) {
             self.parse_streak += 1;
@@ -1478,6 +1638,18 @@ impl<I: IdSource> Controller<I> {
             self.tool_result(json!({"error": error}));
             return;
         }
+        if name == "update_ledger"
+            && self
+                .config
+                .compaction
+                .as_ref()
+                .is_some_and(|c| c.settings.long_work.is_some())
+        {
+            let outcome = self.policy.apply_ledger_update(&proposed.arguments);
+            self.tool = Some(active);
+            self.tool_result(outcome);
+            return;
+        }
         let mut identity = self.request_identity();
         identity.effect_id = NonZeroU64::new(self.next_effect);
         identity.tool_request_sequence = NonZeroU64::new(sequence);
@@ -1513,21 +1685,77 @@ impl<I: IdSource> Controller<I> {
             active.request.clone()
         };
         let mut timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
-        if let Some(seconds) = arguments["timeout_seconds"]
-            .as_f64()
-            .filter(|value| *value > 0.0)
-        {
-            timeout_ms = timeout_ms.min((seconds * 1000.0).ceil() as u64).max(1);
-        }
-        if matches!(self.tool_policy, ToolPolicy::ConfirmedExternal { .. }) {
-            // timeout_seconds limits the command INSIDE the bridge. Transport
-            // and return use the frozen command cap, still clipped by the work
-            // deadline. A 100ms request must not consume its return allowance
-            // while the committed intent is being published.
-            timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
+        let is_lead_wait =
+            name == "wait_events"
+                && self.config.compaction.as_ref().is_some_and(|c| {
+                    c.tool_profile == crate::execution::ToolProfile::InPlaceLeadV1
+                });
+        if is_lead_wait {
+            // Event-driven helper waits sleep at zero inference tokens and may
+            // span multiple minutes. Pass the full remaining turn wall budget
+            // so lead.rs can honor timeout_seconds for dedicated-seat helpers
+            // without prematurely cancelling a shared-endpoint helper that must
+            // finish before the Lead resumes.
+            timeout_ms = self.deadline_ms.saturating_sub(self.now_ms).max(1);
+        } else {
+            if let Some(seconds) = arguments["timeout_seconds"]
+                .as_f64()
+                .filter(|value| *value > 0.0)
+            {
+                timeout_ms = timeout_ms.min((seconds * 1000.0).ceil() as u64).max(1);
+            }
+            if matches!(self.tool_policy, ToolPolicy::ConfirmedExternal { .. }) {
+                // timeout_seconds limits the command INSIDE the bridge. Transport
+                // and return use the frozen command cap, still clipped by the work
+                // deadline. A 100ms request must not consume its return allowance
+                // while the committed intent is being published.
+                timeout_ms = self.config.parameters.limits.command_seconds.get() * 1000;
+            }
         }
         self.tool = Some(active);
         self.effect(EffectKind::Tool(request), timeout_ms, true);
+    }
+
+    fn is_lead_profile(&self) -> bool {
+        self.config
+            .compaction
+            .as_ref()
+            .is_some_and(|c| c.tool_profile == crate::execution::ToolProfile::InPlaceLeadV1)
+    }
+
+    fn track_lead_helpers(&mut self, tool_name: &str, result: &Value) {
+        match tool_name {
+            "assign_helper" => {
+                if matches!(result["status"].as_str(), Some("running" | "queued"))
+                    && let Some(id) = result["helper_id"].as_str()
+                {
+                    self.active_helpers.insert(id.to_owned());
+                }
+            }
+            "wait_events" => {
+                if let Some(arr) = result["still_running"].as_array() {
+                    self.active_helpers = arr
+                        .iter()
+                        .filter_map(|item| item["helper_id"].as_str().map(str::to_owned))
+                        .collect();
+                }
+            }
+            "cancel_helper" => {
+                if let Some(id) = result["helper_id"].as_str() {
+                    self.active_helpers.remove(id);
+                }
+            }
+            "read_helper_report" => {
+                if let Some(id) = result["helper_id"].as_str()
+                    && result["state"]
+                        .as_str()
+                        .is_some_and(|s| !matches!(s, "running" | "queued"))
+                {
+                    self.active_helpers.remove(id);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn tool_result(&mut self, original: Value) {
@@ -1536,6 +1764,9 @@ impl<I: IdSource> Controller<I> {
             self.diagnostic("workshop returned a non-object tool result");
             self.stop(StopReason::InfrastructureFailure);
             return;
+        }
+        if self.is_lead_profile() {
+            self.track_lead_helpers(&tool.request.name, &original);
         }
         if tool.request.name == "exec"
             && self.pending_started

@@ -41,13 +41,17 @@ impl Drop for Root {
 
 enum Step {
     Exec(&'static str),
+    Read(&'static str),
     /// The final text, given the newest evidence reference this model has seen.
     Reply(fn(&str) -> String),
+    /// The final text, given every evidence reference this model has seen in order.
+    ReplyAll(fn(&[String]) -> String),
 }
 #[derive(Default)]
 struct Scripted {
     steps: VecDeque<Step>,
     reference: String,
+    references: Vec<String>,
     exit_code: i64,
 }
 #[async_trait::async_trait]
@@ -61,6 +65,9 @@ impl Effects for Scripted {
     ) -> Outcome {
         match &effect.kind {
             EffectKind::StartWorkspace => Outcome::WorkspaceStarted,
+            EffectKind::Tool(request) if request.name == "read_file" => {
+                Outcome::Tool(json!({"content":"contents"}))
+            }
             EffectKind::Tool(_) => Outcome::Tool(
                 json!({"stdout":"ok","stderr":"","exit_code":self.exit_code,"timed_out":false,"duration_seconds":0.01}),
             ),
@@ -68,13 +75,21 @@ impl Effects for Scripted {
                 if let Some(tool) = request.messages.last().filter(|m| m["role"] == "tool") {
                     let result: Value =
                         serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
-                    self.reference = result["evidence_log_path"].as_str().unwrap().into();
+                    if let Some(path) = result["evidence_log_path"].as_str() {
+                        self.reference = path.into();
+                        self.references.push(path.into());
+                    }
                 }
                 let message = match self.steps.pop_front().expect("scripted model step") {
                     Step::Exec(command) => json!({"role":"assistant","content":"","tool_calls":[
                         {"id":"check","function":{"name":"exec","arguments":{"command":command}}}]}),
+                    Step::Read(path) => json!({"role":"assistant","content":"","tool_calls":[
+                        {"id":"inspect","function":{"name":"read_file","arguments":{"path":path}}}]}),
                     Step::Reply(reply) => {
                         json!({"role":"assistant","content":reply(&self.reference)})
+                    }
+                    Step::ReplyAll(reply) => {
+                        json!({"role":"assistant","content":reply(&self.references)})
                     }
                 };
                 Outcome::ModelCompleted {
@@ -375,6 +390,124 @@ async fn a_read_only_repair_turn_answers_in_the_same_fresh_conversation() {
 }
 
 #[tokio::test]
+async fn repair_turn_tools_do_not_collide_with_first_turn_evidence() {
+    let root = Root::new();
+    let records = PrivateDirectory::open(&root.0.join("run"), true).unwrap();
+    let artifacts = root.0.join("run/artifacts");
+    let spec = spec(&schema(), Some("verification"));
+    let config = contract::configure(worker_config(), None, &spec).unwrap();
+    let fenced = |reference: &str| format!("Done.\n```json\n{}\n```", cite(reference));
+    let cite_both = |references: &[String]| {
+        json!({
+            "status": "completed",
+            "verification": references
+                .iter()
+                .map(|reference| json!({"evidence_ref": reference}))
+                .collect::<Vec<_>>()
+        })
+        .to_string()
+    };
+    let effects = invocation(
+        &artifacts,
+        vec![
+            Step::Exec("first check"),
+            Step::Reply(fenced),
+            Step::Exec("second check"),
+            Step::ReplyAll(cite_both),
+        ],
+        0,
+    );
+    let session = Session::create(&root.0.join("session"), config).unwrap();
+    let (session, response) = turn(session, "Run the check", &effects).await;
+    let dir = PrivateDirectory::open(&artifacts, false).unwrap();
+    let rejection = contract::save_response(
+        &response,
+        &records,
+        "response.raw.txt",
+        &spec,
+        &dir,
+        effects.lock().await.evidence(),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(rejection.reason, "invalid_output");
+
+    // The repair turn starts a fresh controller whose effect IDs reset to 1,
+    // so its tool call reuses the first turn's effect ID and must still commit
+    // a distinct artifact while keeping the first turn's reference citable.
+    let (_session, repaired) = turn(session, &contract::repair_request(&rejection), &effects).await;
+    let references = effects.lock().await.inner.references.clone();
+    assert_eq!(references.len(), 2);
+    assert_ne!(references[0], references[1]);
+    assert!(references[1].contains("-repair-1-"));
+    contract::save_response(
+        &repaired,
+        &records,
+        "response.repair-1.raw.txt",
+        &spec,
+        &dir,
+        effects.lock().await.evidence(),
+    )
+    .unwrap()
+    .unwrap();
+    let written: Value =
+        serde_json::from_slice(&records.read("response.json", 65536).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        json!({"status":"completed","verification":[
+            {"command":"first check","exit_code":0,"log_path":references[0]},
+            {"command":"second check","exit_code":0,"log_path":references[1]}]})
+    );
+}
+
+#[tokio::test]
+async fn read_only_repair_turn_tools_commit_distinct_artifacts() {
+    let root = Root::new();
+    let records = PrivateDirectory::open(&root.0.join("run"), true).unwrap();
+    let artifacts = root.0.join("run/artifacts");
+    let bytes = serde_json::to_vec(&json!({"type":"object","additionalProperties":false,
+        "required":["decision"],"properties":{"decision":{"type":"string","enum":["ready","blocked"]}}}))
+    .unwrap();
+    let contract = Contract::parse(bytes.clone(), &digest(&bytes)).unwrap();
+    let config = readonly::configure(worker_config(), Role::Reviewer, &contract).unwrap();
+    PrivateDirectory::open(&artifacts, true).unwrap();
+    let effects = Arc::new(Mutex::new(
+        worker::EvidenceEffects::new(
+            Scripted {
+                steps: vec![
+                    Step::Read("packet.md"),
+                    Step::Exec("wc -c packet.md"),
+                    Step::Reply(|_| r#"{"decision":"ready""#.into()),
+                    Step::Read("packet.md"),
+                    Step::Exec("wc -c packet.md"),
+                    Step::Reply(|_| r#"{"decision":"ready"}"#.into()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+            artifacts.clone(),
+            65536,
+        )
+        .unwrap()
+        .with_all_tools(),
+    ));
+    let session = Session::create(&root.0.join("session"), config).unwrap();
+    let (session, response) = turn(session, "Review the change", &effects).await;
+    let rejection = readonly::save_response(&response, &records, "response.raw.txt", &contract)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(rejection.reason, "invalid_output");
+    let (_session, repaired) = turn(session, &readonly::repair_request(&rejection), &effects).await;
+    readonly::save_response(&repaired, &records, "response.repair-1.raw.txt", &contract)
+        .unwrap()
+        .unwrap();
+    let references = effects.lock().await.inner.references.clone();
+    assert_eq!(references.len(), 4);
+    let unique: std::collections::BTreeSet<_> = references.iter().collect();
+    assert_eq!(unique.len(), 4);
+}
+
+#[tokio::test]
 async fn shape_and_evidence_failures_are_typed_rejections() {
     let root = Root::new();
     let artifacts = root.0.join("run/artifacts");
@@ -519,7 +652,7 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
             "report":"structured-result-v1","output_contract":"json-schema-subset-v1",
             "evidence":"evidence-ref-v1","continuation":"completed-session-only","repair_turns":1,
             "caller_deadline":"unix-ms-v1","transport":"strata-responses-v1",
-            "tool_backends":{"docker":"project-docker-v1","native":"project-native-v1"}})
+            "tool_backends":{"docker":"project-docker-v1","in-place":"project-inplace-v1","native":"project-native-v1"}})
     );
     let helper = worker["native_helper_sha256"].clone();
     let readonly = worker
@@ -531,9 +664,10 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
         worker,
         json!({"protocol":"playtime-worker","version":1,"roles":["worker"],
             "tools":"project-native-v1",
-            "tool_backends":{"docker":"project-docker-v1","native":"project-native-v1"},
+            "tool_backends":{"docker":"project-docker-v1","in-place":"project-inplace-v1","native":"project-native-v1"},
             "native_policy_schema":1,"native_helper_sha256":helper,
-            "report":"worker-report-v1","continuation":"completed-session-only"})
+            "report":"worker-report-v1","continuation":"completed-session-only",
+            "caller_deadline":"unix-ms-v1"})
     );
     assert_eq!(
         readonly["roles"],
@@ -548,7 +682,7 @@ fn version_one_worker_and_read_only_probes_keep_their_pinned_values() {
             "output_contract":"json-schema-subset-v1","continuation":"none",
             "repair_turns":1,"caller_deadline":"unix-ms-v1",
             "transport":"strata-responses-v1","tools":"project-native-v1",
-            "tool_backends":{"native":"project-native-v1"},
+            "tool_backends":{"in-place":"project-inplace-v1","native":"project-native-v1"},
             "native_policy_schema":1,"native_helper_sha256":helper})
     );
 }
@@ -715,14 +849,17 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
             "evidence without a contract",
             check(&["--evidence-property", "verification"]),
         ),
-        ("repair without a contract", check(&["--repair-turns", "1"])),
+        (
+            "too many repair turns without a contract",
+            check(&["--repair-turns", "2"]),
+        ),
         (
             "passed caller deadline",
             with(&["--caller-deadline-unix-ms", "1"]),
         ),
         (
-            "caller deadline without a contract",
-            check(&["--caller-deadline-unix-ms", deadline.as_str()]),
+            "passed caller deadline without a contract",
+            check(&["--caller-deadline-unix-ms", "1"]),
         ),
         (
             "hash without a contract",
@@ -731,6 +868,12 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
     ] {
         assert!(!rejected.status.success(), "{name}");
     }
+    // Plain worker accepts a valid future caller deadline to wind down before caller timeout.
+    assert!(
+        check(&["--caller-deadline-unix-ms", deadline.as_str()])
+            .status
+            .success()
+    );
     // The version-one worker still checks the same inputs without any of this.
     let plain = check(&[]);
     assert!(plain.status.success());
@@ -739,4 +882,122 @@ fn contract_input_check_binds_request_contract_and_evidence_without_an_endpoint(
         json!({"protocol":"playtime-worker","version":1,"inputs_valid":true,
             "execution":{"capability":"project-docker-v1"}})
     );
+    // Turn and call limits are configurable and validated before inference.
+    let raised = check(&[
+        "--generated-tokens",
+        "65536",
+        "--tokens-per-call",
+        "16384",
+        "--model-seconds",
+        "600",
+    ]);
+    assert!(
+        raised.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raised.stderr)
+    );
+    for bad in [
+        &["--generated-tokens", "0"][..],
+        &["--tokens-per-call", "2048"][..],
+        &["--tokens-per-call", "200000"][..],
+        &["--model-seconds", "0"][..],
+    ] {
+        assert!(!check(bad).status.success(), "{bad:?}");
+    }
+}
+
+#[test]
+fn playtime_task_accepts_long_work_flags_and_validates_ledger_and_readonly() {
+    let root = Root::new();
+    let workspace = root.0.join("workspace");
+    let run = root.0.join("run");
+    PrivateDirectory::open(&workspace, true).unwrap();
+    let records = PrivateDirectory::open(&run, true).unwrap();
+    records.write_new("prompt.txt", b"Work on L1.").unwrap();
+    records
+        .write_new("mission.md", b"Deliver telemetry fix.")
+        .unwrap();
+    records
+        .write_new("rules.md", b"SR1: Do not touch frozen tests.")
+        .unwrap();
+    records
+        .write_new(
+            "ledger.json",
+            br#"{"schema_version":1,"items":[{"id":"L1","title":"Fix ingest","status":"open"}]}"#,
+        )
+        .unwrap();
+    records.write_new("bad-ledger.json", b"{not json").unwrap();
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let check = |extra: &[&str]| {
+        task()
+            .arg("--check-inputs")
+            .arg("--state-dir")
+            .arg(root.0.join("state"))
+            .arg("--model-lock")
+            .arg(repository.join("models/framework-strata-gyro-m-fast-v2.lock.json"))
+            .arg("--image-lock")
+            .arg(repository.join("environments/general.lock.json"))
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--run-dir")
+            .arg(&run)
+            .arg("--request")
+            .arg(run.join("prompt.txt"))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mission = run.join("mission.md").display().to_string();
+    let rules = run.join("rules.md").display().to_string();
+    let ledger = run.join("ledger.json").display().to_string();
+    let bad_ledger = run.join("bad-ledger.json").display().to_string();
+
+    let ok = check(&[
+        "--mission",
+        &mission,
+        "--rules",
+        &rules,
+        "--ledger",
+        &ledger,
+        "--structured-summary",
+        "--trigger-percent",
+        "70",
+        "--recent-exchanges",
+        "2",
+    ]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Malformed ledger JSON fails preflight before contacting Docker or model.
+    assert!(!check(&["--ledger", &bad_ledger]).status.success());
+
+    // Read-only role rejects pinned ledger/update_ledger flags.
+    let ro = task()
+        .args([
+            "--check-inputs",
+            "--role",
+            "reviewer",
+            "--tool-backend",
+            "native",
+            "--mission",
+            &mission,
+            "--workspace",
+        ])
+        .arg(&workspace)
+        .arg("--run-dir")
+        .arg(&run)
+        .arg("--request")
+        .arg(run.join("prompt.txt"))
+        .arg("--model-lock")
+        .arg(repository.join("models/framework-strata-gyro-m-fast-v2.lock.json"))
+        .output()
+        .unwrap();
+    assert!(!ro.status.success());
 }

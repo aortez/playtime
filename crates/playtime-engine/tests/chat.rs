@@ -49,10 +49,7 @@ impl Chat {
         let run_id = RunId::new(format!("turn-{now}")).unwrap();
         let controller = Controller::chat(
             config,
-            ConversationTurn {
-                input: input.into(),
-                previous,
-            },
+            ConversationTurn::new(input.into(), previous),
             run_id,
             SequentialIds,
             now,
@@ -226,25 +223,46 @@ fn earlier_follow_up_constraints_are_included_when_they_eventually_compact() {
 
 #[test]
 fn partial_or_empty_replies_and_uncertain_cleanup_are_not_resumable() {
-    for (message, finish, reason) in [
+    for (message, finish, reason, repeat) in [
         (
             json!({"role":"assistant", "content":"partial"}),
             "length",
             StopReason::IncompleteModelResponse,
+            3,
         ),
         (
             json!({"role":"assistant", "content":""}),
             "stop",
             StopReason::InvalidCompletion,
+            1,
         ),
         (
             json!({"role":"assistant", "tool_calls":[{"function":{"name":"exec", "arguments":{"command":"must-not-run"}}}]}),
             "length",
             StopReason::IncompleteModelResponse,
+            3,
         ),
     ] {
         let mut chat = Chat::new(config(), None, "Fix it.", 0);
-        chat.response(message, finish);
+        for attempt in 0..repeat {
+            chat.response(message.clone(), finish);
+            if attempt + 1 < repeat {
+                // Bounded length-truncation recovery never executes partial tool calls
+                // and asks the model for a smaller/concise response.
+                assert_eq!(chat.controller.terminal_decision(), None);
+                assert!(matches!(
+                    chat.controller.pending().unwrap().kind,
+                    EffectKind::Model(_)
+                ));
+                let last_user = chat
+                    .request()
+                    .messages
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                assert!(last_user.contains("per-call token limit (`length`)"));
+            }
+        }
         assert_eq!(chat.controller.terminal_decision(), Some(reason));
         assert!(matches!(
             chat.controller.pending().unwrap().kind,
@@ -252,12 +270,37 @@ fn partial_or_empty_replies_and_uncertain_cleanup_are_not_resumable() {
         ));
         chat.complete(Outcome::Cleaned(vec![]));
         assert!(chat.controller.conversation_checkpoint().is_none());
-        assert_eq!(chat.controller.usage().known_generated_tokens(), 10);
+        assert_eq!(
+            chat.controller.usage().known_generated_tokens(),
+            10 * repeat as u64
+        );
     }
     let mut chat = Chat::new(config(), None, "Fix it.", 0);
     chat.response(json!({"role":"assistant", "content":"Done."}), "stop");
     chat.complete(Outcome::Cleaned(vec!["process still running".into()]));
     assert!(chat.controller.conversation_checkpoint().is_none());
+}
+
+#[test]
+fn length_truncated_response_recovers_via_bounded_nudge_without_running_partial_tools() {
+    let mut chat = Chat::new(config(), None, "Write report.", 0);
+    // Truncated tool call must be discarded, never executed.
+    chat.response(
+        json!({"role":"assistant", "tool_calls":[{"id":"t1","function":{"name":"exec", "arguments":{"command":"must-not-run"}}}]}),
+        "length",
+    );
+    assert_eq!(chat.controller.terminal_decision(), None);
+    assert!(matches!(
+        chat.controller.pending().unwrap().kind,
+        EffectKind::Model(_)
+    ));
+    assert!(
+        chat.records
+            .iter()
+            .any(|r| r.kind == "incomplete_response_nudge")
+    );
+    let checkpoint = chat.final_reply("Recovered with a concise answer.");
+    config().validate_checkpoint(&checkpoint).unwrap();
 }
 
 #[test]
@@ -316,12 +359,16 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
         ToolProfile::Workshop,
         ToolProfile::HostV1,
         ToolProfile::NativeV1,
+        ToolProfile::InPlaceV1,
+        ToolProfile::InPlaceLeadV1,
     ] {
         cfg.execution.tool_profile = profile;
         let suffix = match profile {
             ToolProfile::Workshop => "",
             ToolProfile::HostV1 => ",\"tool_profile\":\"host_v1\"",
             ToolProfile::NativeV1 => ",\"tool_profile\":\"native_v1\"",
+            ToolProfile::InPlaceV1 => ",\"tool_profile\":\"in_place_v1\"",
+            ToolProfile::InPlaceLeadV1 => ",\"tool_profile\":\"in_place_lead_v1\"",
         };
         let expected = format!(
             "{{\"schema_version\":1,\"model\":{},\"workspace\":{},\"instructions\":{},\"inventory\":{},\"mode\":\"simulation\",\"tool_policy\":{},\"parameters\":{},\"compaction\":{{\"schema_version\":1,\"trigger_percent\":75,\"recent_exchanges\":2,\"summary_tokens\":256,\"instructions\":{},\"allow_finish_run\":false{suffix}}}}}",
@@ -339,7 +386,11 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
         assert_eq!(loaded.fingerprint().unwrap(), cfg.fingerprint().unwrap());
         assert_eq!(
             loaded.tools().len(),
-            if profile == ToolProfile::HostV1 { 7 } else { 3 }
+            match profile {
+                ToolProfile::HostV1 => 7,
+                ToolProfile::InPlaceLeadV1 => 8,
+                _ => 3,
+            }
         );
     }
 }
@@ -361,6 +412,25 @@ fn native_tools_describe_the_sandbox_with_the_workshop_vocabulary() {
     let text = serde_json::to_string(&native).unwrap();
     assert!(!text.contains("/work") && !text.contains("workshop"));
     assert!(text.contains("background processes stop when it returns"));
+}
+
+#[test]
+fn in_place_tools_promise_no_sandbox_with_the_workshop_vocabulary() {
+    use playtime_engine::execution::ToolProfile;
+    let workshop = ToolProfile::Workshop.tools(false);
+    let in_place = ToolProfile::InPlaceV1.tools(false);
+    for (workshop, in_place) in workshop.iter().zip(&in_place) {
+        assert_eq!(workshop["function"]["name"], in_place["function"]["name"]);
+        assert_eq!(
+            workshop["function"]["parameters"],
+            in_place["function"]["parameters"]
+        );
+    }
+    assert_eq!(workshop.len(), in_place.len());
+    let text = serde_json::to_string(&in_place).unwrap();
+    assert!(!text.contains("/work") && !text.contains("workshop"));
+    assert!(text.contains("no sandbox") && !text.contains("namespace"));
+    assert!(text.contains("keep running until this turn ends"));
 }
 
 #[test]
@@ -387,4 +457,765 @@ fn host_execution_is_separate_from_compaction_and_workshop_allocations() {
             .iter()
             .any(|tool| tool["function"]["name"] == "start_process")
     );
+}
+
+#[test]
+fn low_token_budget_notice_warns_once_and_allows_clean_final_reply() {
+    let mut cfg = config();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 900.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Inspect the logs.", 0);
+    assert_eq!(chat.request().maximum_tokens, 512);
+    // Spend 450 tokens on a tool call, leaving 450 (< 512 per-call allowance).
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(450),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let second = chat.request();
+    assert_eq!(second.maximum_tokens, 450);
+    let notice = second.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("450 of 900 generated tokens remain"),
+        "{text}"
+    );
+    // One more tool call stays below the per-call allowance, but the notice is
+    // sent only once per turn.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c2","function":{"name":"read_file","arguments":{"path":"b.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(100),
+            prompt_tokens: Some(260),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"done"})));
+    let third = chat.request();
+    assert_eq!(third.maximum_tokens, 350);
+    assert_eq!(third.messages.last().unwrap()["role"], "tool");
+    let warnings = third
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn token budget notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("Wrapped up cleanly.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn exhausted_turn_token_budget_reports_token_limit_instead_of_incomplete() {
+    let mut cfg = config();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 600.try_into().unwrap();
+    let mut chat = Chat::new(cfg, None, "Inspect the logs.", 0);
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            done: true,
+            generated_tokens: Some(500),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    assert_eq!(chat.request().maximum_tokens, 100);
+    // Truncating after consuming the last 100 tokens exhausts the turn budget.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"partial"}),
+            done: true,
+            generated_tokens: Some(100),
+            prompt_tokens: Some(260),
+        },
+        finish_reason: "length".into(),
+    });
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::TokenLimit)
+    );
+    assert!(matches!(
+        chat.controller.pending().unwrap().kind,
+        EffectKind::Cleanup
+    ));
+    chat.complete(Outcome::Cleaned(vec![]));
+    assert!(chat.controller.conversation_checkpoint().is_none());
+    assert_eq!(chat.controller.usage().known_generated_tokens(), 600);
+}
+
+#[test]
+fn lead_wait_events_uses_remaining_turn_wall_deadline_not_command_cap() {
+    let mut cfg = config();
+    cfg.execution.tool_profile = playtime_engine::execution::ToolProfile::InPlaceLeadV1;
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.command_seconds = 90.try_into().unwrap();
+    let mut chat = Chat::new(cfg, None, "Wait for helpers.", 0);
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"w1","function":{"name":"wait_events","arguments":{"timeout_seconds":300}}}]}),
+            done: true,
+            generated_tokens: Some(20),
+            prompt_tokens: Some(200),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    let pending = chat.controller.pending().expect("wait_events effect");
+    assert!(matches!(pending.kind, EffectKind::Tool(ref r) if r.name == "wait_events"));
+    // wait_events gets the full remaining turn wall deadline (600s) rather than
+    // the 90s command cap or a shorter timeout_seconds hint, so lead.rs can
+    // still honor timeout_seconds for dedicated helpers without prematurely
+    // cancelling a shared-endpoint helper that must finish before Lead resumes.
+    assert!(
+        (599_000..=600_500).contains(&pending.deadline_ms),
+        "unexpected wait_events deadline_ms: {}",
+        pending.deadline_ms
+    );
+    // Pair-record polling detector must not flag event-driven wait_events as busy polling.
+    assert!(
+        playtime_protocol::pair_record::wait_ms("wait_events", &json!({"timeout_seconds": 300}))
+            .is_none()
+    );
+}
+
+#[test]
+fn low_wall_budget_notice_warns_once_and_skips_short_turns() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Run bounded investigation.", 0);
+    // Advance in normal exchanges so no individual model call exceeds model_seconds.
+    for (idx, at_ms) in [(1, 200_000), (2, 400_000)] {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("p{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        assert_eq!(chat.request().messages.last().unwrap()["role"], "tool");
+    }
+    // Enter the 60s wind-down window (50s left out of 600s).
+    chat.now = 550_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"c1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let second = chat.request();
+    let notice = second.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("of 600s remain"),
+        "{text}"
+    );
+    // One more tool call still inside the wind-down window does not repeat the notice.
+    chat.now = 560_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"c2","function":{"name":"read_file","arguments":{"path":"b.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"done"})));
+    let third = chat.request();
+    assert_eq!(third.messages.last().unwrap()["role"], "tool");
+    let warnings = third
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn wall-time notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("Final verified report.");
+    cfg.validate_checkpoint(&saved).unwrap();
+
+    // Short turns (< 120s) do not emit wall-time wind-down notices.
+    let mut short_cfg = config();
+    short_cfg.execution.limits.wall_seconds = 60.try_into().unwrap();
+    short_cfg.execution.limits.model_seconds = 60.try_into().unwrap();
+    let mut short_chat = Chat::new(short_cfg, None, "Quick check.", 0);
+    short_chat.now = 45_000;
+    short_chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"s1","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    short_chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    assert_eq!(
+        short_chat.request().messages.last().unwrap()["role"],
+        "tool"
+    );
+}
+
+#[test]
+fn runtime_wall_cap_triggers_wind_down_and_preserves_checkpoint_fingerprint() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 2400.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Continue from checkpoint.", 0);
+    // Clamp runtime wall budget to 600s without changing config.execution.limits.wall_seconds.
+    chat.controller.cap_wall_seconds(600);
+    for (idx, at_ms) in [(1, 200_000), (2, 400_000)] {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    }
+    chat.now = 550_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"r3","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let notice = chat.request().messages.last().unwrap().clone();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("of 600s remain"),
+        "expected capped 600s wind-down notice, got: {text}"
+    );
+    let saved = chat.final_reply("Clean checkpoint before window expiry.");
+    // Saved checkpoint must remain 100% compatible with the original 2400s session config.
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn long_turn_wall_wind_down_scales_up_to_240s() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 2400.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    let mut chat = Chat::new(cfg.clone(), None, "Run long work.", 0);
+    // Advance without tripping model_seconds, stopping at 300s remaining (outside 240s window).
+    for (idx, at_ms) in (1..=10).map(|i| (i, i * 210_000)) {
+        chat.now = at_ms;
+        chat.response(
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":format!("l{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+            "tool_calls",
+        );
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        assert_eq!(chat.request().messages.last().unwrap()["role"], "tool");
+    }
+    // At 220s remaining (inside the 240s wind-down window for 2400s), the notice fires once.
+    chat.now = 2_180_000;
+    chat.response(
+        json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"l11","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+        "tool_calls",
+    );
+    chat.complete(Outcome::Tool(json!({"content":"ok"})));
+    let notice = chat.request().messages.last().unwrap().clone();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn wall-time notice:") && text.contains("220s of 2400s remain"),
+        "expected 240s wind-down notice at 220s remaining, got: {text}"
+    );
+    let saved = chat.final_reply("Wrapped up with 220s left.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 16_384.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 75,
+        recent_exchanges: 1,
+        summary_tokens: 512.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    // Turn 1 builds 8 calibrated exchanges (~22 KiB raw JSON, ~5.5K real tokens),
+    // staying below the 75% threshold (12,288) so Turn 1 finishes without compacting.
+    let mut turn1 = Chat::new(cfg.clone(), None, "Inspect the candidate.", 0);
+    for idx in 0..8 {
+        turn1.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                done: true,
+                generated_tokens: Some(40),
+                prompt_tokens: Some(700 + idx * 650),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        turn1.complete(Outcome::Tool(json!({"content":"y".repeat(2500)})));
+        assert_eq!(turn1.request().purpose, RequestPurpose::Work);
+    }
+    let checkpoint = turn1.final_reply("Prose answer needing JSON repair.");
+    cfg.validate_checkpoint(&checkpoint).unwrap();
+
+    // Turn 2 (e.g. a contract repair turn) starts uncalibrated (1 byte = 1 token):
+    // full summary_messages(7) exceeds summary_fits (~14,234), so Turn 2 must
+    // compact a fitting prefix, acquire server calibration, and complete cleanly.
+    let mut turn2 = Chat::new(
+        cfg.clone(),
+        Some(checkpoint),
+        "Reformat your answer as JSON matching the schema.",
+        10,
+    );
+    let first = turn2.request();
+    assert_eq!(first.purpose, RequestPurpose::Compaction);
+    // Return a concise summary with realistic prompt_tokens (~4 bytes/token).
+    turn2.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"Inspected f0..f4; verified files."}),
+            done: true,
+            generated_tokens: Some(30),
+            prompt_tokens: Some(3_000),
+        },
+        finish_reason: "stop".into(),
+    });
+    // With calibration acquired and prefix compacted, the remaining history now fits Work.
+    assert_eq!(turn2.request().purpose, RequestPurpose::Work);
+    let saved = turn2.final_reply("{\"decision\":\"verify\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        turn2.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}
+
+#[test]
+fn token_wind_down_warns_before_compaction_cliff_and_allows_checkpoint() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 50,
+        recent_exchanges: 2,
+        summary_tokens: 4_096.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Run long bounded investigation.", 0);
+    // Spend 136,000 tokens over 17 calls (remaining 27,840 > wind-down 20,480),
+    // then 8,000 more on call 18 -> remaining 19,840 (above compaction cliff
+    // 12,288, below wind-down threshold 20,480).
+    for idx in 0..18 {
+        chat.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("c{idx}"),"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}),
+                done: true,
+                generated_tokens: Some(8_000),
+                prompt_tokens: Some(4_000 + idx * 400),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        chat.complete(Outcome::Tool(json!({"content":"ok"})));
+        if idx < 17 {
+            let next = chat.request();
+            assert_eq!(next.messages.last().unwrap()["role"], "tool");
+        }
+    }
+    let warned = chat.request();
+    assert_eq!(warned.purpose, RequestPurpose::Work);
+    assert_eq!(warned.maximum_tokens, 8_192);
+    let notice = warned.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("Turn token budget notice: 19840 of 163840 generated tokens remain")
+            && text.contains("Stop starting new exploratory checks"),
+        "{text}"
+    );
+    // One wrap-up tool call (e.g. update_ledger) does not duplicate the notice.
+    chat.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"wrap","function":{"name":"read_file","arguments":{"path":"ledger.json"}}}]}),
+            done: true,
+            generated_tokens: Some(1_000),
+            prompt_tokens: Some(14_000),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    chat.complete(Outcome::Tool(json!({"content":"saved"})));
+    let after_wrap = chat.request();
+    assert_eq!(after_wrap.messages.last().unwrap()["role"], "tool");
+    let warnings = after_wrap
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Turn token budget notice:"))
+        })
+        .count();
+    assert_eq!(warnings, 1);
+    let saved = chat.final_reply("{\"status\":\"checkpoint\",\"summary\":\"Clean wind-down.\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}
+
+#[test]
+fn preference_compaction_defers_past_trigger_when_token_budget_is_tight() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 20,
+        recent_exchanges: 1,
+        summary_tokens: 4_096.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(
+        cfg.clone(),
+        None,
+        "Investigate with tight remaining budget.",
+        0,
+    );
+    // Spend 153,232 tokens over 20 calls while staying below the 20% trigger
+    // (32,768) until the final call pushes projected context past 32,768 with
+    // exactly 10,608 tokens remaining (< summary_tokens 4,096 + tokens_per_call 8,192).
+    for idx in 0..20 {
+        let spent = if idx < 19 { 8_000 } else { 1_232 };
+        let prompt = if idx < 19 { 4_000 + idx * 500 } else { 26_000 };
+        chat.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("t{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                done: true,
+                generated_tokens: Some(spent),
+                prompt_tokens: Some(prompt),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        let payload = if idx < 19 {
+            "ok".into()
+        } else {
+            "z".repeat(8_000)
+        };
+        chat.complete(Outcome::Tool(json!({"content": payload})));
+    }
+    // Must defer preference compaction instead of stopping on TokenLimit.
+    let next = chat.request();
+    assert_eq!(next.purpose, RequestPurpose::Work);
+    assert_eq!(chat.controller.terminal_decision(), None);
+    let deferred = chat
+        .records
+        .iter()
+        .find(|r| r.kind == "compaction_deferred")
+        .expect("expected token_budget compaction deferral");
+    assert_eq!(deferred.data["reason"], "token_budget");
+    assert_eq!(deferred.data["remaining_tokens"], 10_608);
+    let saved = chat
+        .final_reply("{\"status\":\"checkpoint\",\"summary\":\"Deferred compaction cleanly.\"}");
+    cfg.validate_checkpoint(&saved).unwrap();
+    assert_eq!(
+        chat.controller.terminal_decision(),
+        Some(StopReason::AgentFinished)
+    );
+}
+
+#[test]
+fn wall_budget_deferral_sends_wrap_up_notice_once_while_keeping_tools() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 600.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 16_384.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 50,
+        recent_exchanges: 1,
+        summary_tokens: 256.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Review the candidate.", 0);
+    // Run 3 slow tool exchanges (~100s model_ms each for 100 generated tokens -> ~1000 ms/tok),
+    // leaving 300s of 600s (> 60s wind-down threshold) while pushing context past the 50% trigger
+    // so summary_cannot_finish (~256s decode + prefill > 300s) defers on WallBudget.
+    for idx in 0..3 {
+        let effect_id = chat.controller.pending().unwrap().id;
+        chat.input(Input::Dispatched { effect_id });
+        chat.now += 100_000;
+        chat.input(Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"","tool_calls":[
+                        {"id":format!("w{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                    done: true,
+                    generated_tokens: Some(100),
+                    prompt_tokens: None,
+                },
+                finish_reason: "tool_calls".into(),
+            },
+        });
+        chat.complete(Outcome::Tool(json!({"content":"x".repeat(2800)})));
+    }
+    let next = chat.request();
+    assert_eq!(next.purpose, RequestPurpose::Work);
+    // Tools remain available so the model can finish or update its ledger cleanly.
+    assert!(!next.tools.is_empty());
+    let notice = next.messages.last().unwrap();
+    assert_eq!(notice["role"], "user");
+    let text = notice["content"].as_str().unwrap();
+    assert!(
+        text.contains("too short to afford another context compaction")
+            && text.contains("return your final response now"),
+        "{text}"
+    );
+    assert!(
+        chat.records
+            .iter()
+            .any(|r| { r.kind == "compaction_deferred" && r.data["reason"] == "wall_budget" })
+    );
+    // One more quick tool call keeps the wrap-up notice deduplicated (only emitted once).
+    let effect_id = chat.controller.pending().unwrap().id;
+    chat.input(Input::Dispatched { effect_id });
+    chat.now += 1_000;
+    chat.input(Input::Complete {
+        effect_id,
+        outcome: Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":"w3","function":{"name":"read_file","arguments":{"path":"ledger.json"}}}]}),
+                done: true,
+                generated_tokens: Some(50),
+                prompt_tokens: None,
+            },
+            finish_reason: "tool_calls".into(),
+        },
+    });
+    chat.complete(Outcome::Tool(json!({"content":"saved"})));
+    let after = chat.request();
+    assert_eq!(after.purpose, RequestPurpose::Work);
+    assert_eq!(after.messages.last().unwrap()["role"], "tool");
+    let count = after
+        .messages
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("too short to afford another context compaction"))
+        })
+        .count();
+    assert_eq!(count, 1);
+    let saved = chat.final_reply("Wrapped up cleanly before mandatory compaction.");
+    cfg.validate_checkpoint(&saved).unwrap();
+}
+
+#[test]
+fn summary_length_truncation_retries_once_concisely_then_fails_if_still_truncated() {
+    let mut cfg = config();
+    cfg.compaction.trigger_percent = 60;
+    cfg.compaction.recent_exchanges = 0;
+    cfg.compaction.summary_tokens = 256.try_into().unwrap();
+    let mut first = Chat::new(cfg.clone(), None, "Investigate the parser.", 0);
+    let saved = first.final_reply(&"checked details ".repeat(600));
+
+    // Case 1: first summary hits `length`, retries once with terse retry directive, then succeeds.
+    let mut recovered = Chat::new(
+        cfg.clone(),
+        Some(saved.clone()),
+        "Now fix the bug.",
+        1_000_000,
+    );
+    assert_eq!(recovered.request().purpose, RequestPurpose::Compaction);
+    assert!(
+        !recovered.request().messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREVIOUS SUMMARY TRUNCATED")
+    );
+    recovered.response(
+        json!({"role":"assistant","content":"truncated verbose summary..."}),
+        "length",
+    );
+    assert_eq!(recovered.controller.terminal_decision(), None);
+    let retry_req = recovered.request();
+    assert_eq!(retry_req.purpose, RequestPurpose::Compaction);
+    assert!(
+        retry_req.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREVIOUS SUMMARY TRUNCATED")
+    );
+    recovered.response(
+        json!({"role":"assistant","content":"Terse summary: delimiter missing in parser.rs:12."}),
+        "stop",
+    );
+    assert_eq!(recovered.request().purpose, RequestPurpose::Work);
+    let done = recovered.final_reply("Fixed concisely.");
+    cfg.validate_checkpoint(&done).unwrap();
+
+    // Case 2: if the single concise retry ALSO hits `length`, fail cleanly with CompactionFailed.
+    let mut failed = Chat::new(cfg.clone(), Some(saved), "Now fix the bug.", 2_000_000);
+    assert_eq!(failed.request().purpose, RequestPurpose::Compaction);
+    failed.response(
+        json!({"role":"assistant","content":"first truncation"}),
+        "length",
+    );
+    assert_eq!(failed.request().purpose, RequestPurpose::Compaction);
+    failed.response(
+        json!({"role":"assistant","content":"second truncation"}),
+        "length",
+    );
+    assert_eq!(
+        failed.controller.terminal_decision(),
+        Some(StopReason::CompactionFailed)
+    );
+    failed.complete(Outcome::Cleaned(vec![]));
+    assert!(failed.controller.conversation_checkpoint().is_none());
+    let result = failed.controller.result().unwrap();
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("summary requires explicit normal completion")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn incremental_turn_ttft_overhead_does_not_corrupt_compaction_prefill_estimate() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 1200.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 300.try_into().unwrap();
+    cfg.execution.limits.context_tokens = 262_144.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 8_192.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 163_840.try_into().unwrap();
+    cfg.execution.limits.output_bytes = 4_096.try_into().unwrap();
+    cfg.execution.limits.log_bytes = (16 * 1024 * 1024).try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 75,
+        recent_exchanges: 1,
+        summary_tokens: 8_192.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    let mut chat = Chat::new(cfg.clone(), None, "Review the candidate.", 0);
+    // Drive 60 incremental streamed turns modeled directly on Review 3:
+    // ~3,200 uncached prompt tokens each with 5,000 ms TTFT (~640 tok/s
+    // apparent rate from fixed per-call overhead) and 600 generated tokens
+    // decoded in 8,000 ms (75 tok/s). Total elapsed ~780 s -> ~420 s remaining.
+    // Under the old incremental-TTFT prefill calibration, ~200K / 640 ≈ 312 s
+    // + 109 s decode ≈ 421 s+ falsely deferred compaction. Ignoring small
+    // incremental turns (< 16K) keeps pure decode pace (75 tok/s -> 20x = 1500
+    // tok/s bulk prefill -> ~242 s total < 420 s), so compaction starts!
+    let mut prompt_tokens = 3_200u64;
+    for idx in 0..60 {
+        let effect_id = chat.controller.pending().unwrap().id;
+        chat.input(Input::Dispatched { effect_id });
+        chat.now += 5_000;
+        chat.input(Input::Chunk {
+            effect_id,
+            chunk: json!({"content": "a"}),
+        });
+        chat.now += 8_000;
+        chat.input(Input::Complete {
+            effect_id,
+            outcome: Outcome::ModelCompleted {
+                response: ModelResponse {
+                    message: json!({"role":"assistant","content":"","tool_calls":[
+                        {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.rs")}}}]}),
+                    done: true,
+                    generated_tokens: Some(600),
+                    prompt_tokens: Some(prompt_tokens),
+                },
+                finish_reason: "tool_calls".into(),
+            },
+        });
+        chat.complete(Outcome::Tool(json!({"content": "x".repeat(3_500)})));
+        prompt_tokens += 3_250;
+        if chat.request().purpose == RequestPurpose::Compaction {
+            break;
+        }
+    }
+    assert_eq!(
+        chat.request().purpose,
+        RequestPurpose::Compaction,
+        "expected compaction to start instead of falsely deferring on incremental TTFT overhead"
+    );
+    assert!(
+        !chat.records.iter().any(|r| r.kind == "compaction_deferred"),
+        "should not have deferred compaction on incremental TTFT"
+    );
+}
+
+#[test]
+fn summary_length_retry_refused_when_wall_budget_cannot_cover_prefill_and_followup() {
+    let mut cfg = config();
+    cfg.execution.limits.wall_seconds = 60.try_into().unwrap();
+    cfg.execution.limits.model_seconds = 60.try_into().unwrap();
+    cfg.compaction.trigger_percent = 60;
+    cfg.compaction.recent_exchanges = 0;
+    cfg.compaction.summary_tokens = 256.try_into().unwrap();
+    let mut first = Chat::new(cfg.clone(), None, "Investigate the parser.", 0);
+    let saved = first.final_reply(&"checked details ".repeat(600));
+
+    // Turn 2 starts mandatory/first-call compaction with 60s wall budget.
+    // The summary request takes 36s TTFT + 10s decode = 46s total and hits
+    // `length`, leaving only 14s remaining (< 36s prefill + 10s decode +
+    // follow-up margin). Retry must be refused cleanly -> CompactionFailed.
+    let mut turn2 = Chat::new(cfg, Some(saved), "Now fix the bug.", 1_000_000);
+    assert_eq!(turn2.request().purpose, RequestPurpose::Compaction);
+    let effect_id = turn2.controller.pending().unwrap().id;
+    turn2.input(Input::Dispatched { effect_id });
+    turn2.now += 36_000;
+    turn2.input(Input::Chunk {
+        effect_id,
+        chunk: json!({"content": "verbose..."}),
+    });
+    turn2.now += 10_000;
+    turn2.input(Input::Complete {
+        effect_id,
+        outcome: Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"truncated verbose summary"}),
+                done: true,
+                generated_tokens: Some(256),
+                prompt_tokens: Some(10_000),
+            },
+            finish_reason: "length".into(),
+        },
+    });
+    assert_eq!(
+        turn2.controller.terminal_decision(),
+        Some(StopReason::CompactionFailed)
+    );
+    assert!(matches!(
+        turn2.controller.pending().unwrap().kind,
+        EffectKind::Cleanup
+    ));
+    turn2.complete(Outcome::Cleaned(vec![]));
+    assert!(turn2.controller.conversation_checkpoint().is_none());
 }

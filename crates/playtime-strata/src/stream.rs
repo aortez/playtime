@@ -420,6 +420,37 @@ impl Decoder {
                     return Err(protocol("invalid content part"));
                 }
             }
+            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+                let item = &self.items[self.index(event)?];
+                let expected = if kind.ends_with("added") {
+                    ""
+                } else {
+                    &item.text
+                };
+                if item.kind != "reasoning"
+                    || event["summary_index"] != 0
+                    || event["part"]["type"] != "summary_text"
+                    || event["part"]["text"] != expected
+                {
+                    return Err(protocol("invalid reasoning summary part"));
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                let item = &self.items[self.index(event)?];
+                if item.kind != "reasoning" || event["summary_index"] != 0 {
+                    return Err(protocol("invalid reasoning summary delta"));
+                }
+                let _ = text(&event["delta"])?;
+            }
+            "response.reasoning_summary_text.done" => {
+                let item = &self.items[self.index(event)?];
+                if item.kind != "reasoning"
+                    || event["summary_index"] != 0
+                    || event["text"] != item.text
+                {
+                    return Err(protocol("reasoning summary done text contradicts deltas"));
+                }
+            }
             "response.completed" | "response.incomplete" | "response.failed" => {
                 self.response(&event["response"])?;
                 self.terminal = true;

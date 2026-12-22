@@ -1,4 +1,8 @@
-use std::{future::Future, net::IpAddr, time::Duration};
+use std::{
+    future::Future,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -15,9 +19,25 @@ use crate::{
 pub struct Endpoint(reqwest::Url);
 impl Endpoint {
     pub fn parse(value: &str) -> Result<Self> {
+        Self::parse_with(value, None)
+    }
+    /// Like `parse`, but also accepting `private`, one explicitly configured
+    /// private IPv4 address. A client in a container reaches its host's forward
+    /// through such an address, its network's gateway, because the host's
+    /// loopback isn't reachable from there.
+    pub fn parse_private(value: &str, private: Ipv4Addr) -> Result<Self> {
+        if !private.is_private() {
+            return Err(Failure::new(
+                FailureKind::Request,
+                "a configured Strata endpoint address must be a private IPv4 address",
+            ));
+        }
+        Self::parse_with(value, Some(private))
+    }
+    fn parse_with(value: &str, private: Option<Ipv4Addr>) -> Result<Self> {
         let mut url =
             reqwest::Url::parse(value).map_err(|e| Failure::new(FailureKind::Request, e))?;
-        let loopback = url
+        let allowed = url
             .host_str()
             .and_then(|h| {
                 h.trim_start_matches('[')
@@ -25,9 +45,9 @@ impl Endpoint {
                     .parse::<IpAddr>()
                     .ok()
             })
-            .is_some_and(|ip| ip.is_loopback());
+            .is_some_and(|ip| ip.is_loopback() || private.is_some_and(|p| ip == IpAddr::V4(p)));
         if url.scheme() != "http"
-            || !loopback
+            || !allowed
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -36,7 +56,11 @@ impl Endpoint {
         {
             return Err(Failure::new(
                 FailureKind::Request,
-                "Strata requires a loopback HTTP endpoint, optionally ending in /v1",
+                if private.is_some() {
+                    "Strata requires a loopback HTTP endpoint or the configured private address, optionally ending in /v1"
+                } else {
+                    "Strata requires a loopback HTTP endpoint, optionally ending in /v1"
+                },
             ));
         }
         url.set_path("/");

@@ -57,9 +57,16 @@ pub(crate) struct Facts {
     pub remaining_tokens: u64,
     /// Wall time left before the run's deadline.
     pub remaining_ms: u64,
+    /// Total runtime wall budget for this turn (may be tighter than `limits.wall_seconds`
+    /// when clamped to a caller deadline without altering the session fingerprint).
+    pub wall_budget_ms: u64,
     /// Time spent inside dispatched model requests, settled known or unknown.
     pub model_ms: u64,
     pub known_generated_tokens: u64,
+    pub prefill_ms: u64,
+    pub prefill_tokens: u64,
+    pub decode_ms: u64,
+    pub decode_tokens: u64,
     /// The densest server prompt measurement so far, if any.
     pub calibration: Option<Calibration>,
     pub session: u32,
@@ -209,10 +216,20 @@ impl Policy {
         config: &crate::compaction::PolicyConfig,
         saved: Option<&playtime_protocol::conversation::History>,
         input: &str,
+        summary_override: Option<&str>,
     ) -> Result<Self, playtime_core::InvalidValue> {
         let mut policy = Self::compaction(config)?;
-        if let (Self::Compaction(p), Some(saved)) = (&mut policy, saved) {
-            p.resume(saved, input)?;
+        if let Self::Compaction(p) = &mut policy {
+            if let Some(saved) = saved {
+                p.resume(saved, input)?;
+            }
+            if let Some(override_text) = summary_override {
+                p.apply_summary_override(
+                    override_text,
+                    saved.is_none(),
+                    config.settings.is_structured_summary(),
+                )?;
+            }
         }
         Ok(policy)
     }
@@ -316,7 +333,9 @@ impl Policy {
             }
             _ => Recovery::Stop(match error {
                 ModelFailure::Parse(_) => StopReason::ToolParseRetryLimit,
-                ModelFailure::SummaryTools(_) => StopReason::CompactionFailed,
+                ModelFailure::SummaryTools(_) | ModelFailure::SummaryTruncated(_) => {
+                    StopReason::CompactionFailed
+                }
                 ModelFailure::ToolBatchLimit(_) => StopReason::TooManyToolsInOneResponse,
                 ModelFailure::Connection(_) => StopReason::ModelConnectionError,
                 ModelFailure::Incomplete(_) => StopReason::IncompleteModelResponse,
@@ -403,6 +422,31 @@ impl Policy {
         match self {
             Self::Compaction(policy) => policy.take_observations(),
             _ => Vec::new(),
+        }
+    }
+    pub fn apply_ledger_update(&mut self, arguments: &Value) -> Value {
+        match self {
+            Self::Compaction(policy) => policy.apply_ledger_update(arguments),
+            _ => {
+                serde_json::json!({"ok": false, "error": "long-work ledger is unavailable for this policy"})
+            }
+        }
+    }
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        match self {
+            Self::Compaction(policy) => policy.long_work_state(),
+            _ => None,
+        }
+    }
+    pub fn compaction_count(&self) -> u64 {
+        match self {
+            Self::Compaction(policy) => policy.compaction_count(),
+            _ => 0,
+        }
+    }
+    pub fn push_user_notice(&mut self, text: impl Into<String>) {
+        if let Self::Compaction(policy) = self {
+            policy.push_user_notice(text);
         }
     }
     pub fn stopped(&mut self) {

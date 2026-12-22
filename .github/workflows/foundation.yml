@@ -103,7 +103,14 @@ jobs:
       - name: Install the exact reviewed software Vulkan renderer
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config libxkbcommon-dev libwayland-dev libudev-dev mesa-vulkan-drivers=26.0.8-1ubuntu0.3 libllvm21=1:21.1.8-6ubuntu1 libvulkan1=1.4.341.0-1
+          apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config libxkbcommon-dev libwayland-dev libudev-dev libllvm21=1:21.1.8-6ubuntu1 libvulkan1=1.4.341.0-1
+          # The rolling mirror retired this build. Use the SHA256 from Ubuntu's
+          # signed resolute-updates/main amd64 index at the last green build.
+          curl --fail --location --silent --show-error --retry 3 --max-time 180 \
+            https://snapshot.ubuntu.com/ubuntu/20261127T210000Z/pool/main/m/mesa/mesa-vulkan-drivers_26.0.8-1ubuntu0.3_amd64.deb \
+            -o /tmp/mesa-vulkan-drivers.deb
+          echo '27db5fa34d50d208b58cc94317b573065329740bb98d0e12b7947b06a9d02a4e  /tmp/mesa-vulkan-drivers.deb' | sha256sum -c -
+          apt-get install -y --no-install-recommends /tmp/mesa-vulkan-drivers.deb
           install -d -m 700 "$XDG_RUNTIME_DIR"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned Rust toolchain

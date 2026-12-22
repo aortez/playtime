@@ -13,7 +13,9 @@ path = "src/main.rs"
 clap.workspace = true
 playtime-client.workspace = true
 playtime-core.workspace = true
+playtime-harness.workspace = true
 playtime-protocol.workspace = true
+playtime-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }

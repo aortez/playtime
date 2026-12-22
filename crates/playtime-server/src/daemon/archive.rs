@@ -738,10 +738,7 @@ impl Archive {
         id: &str,
     ) -> life::Result<playtime_runner::docker::NativeProfile> {
         if let Some(strata) = &self.strata {
-            return self
-                .strata_recipe_profile(id, strata)
-                .await
-                .map(|p| playtime_runner::docker::NativeProfile::Memento(Box::new(p)));
+            return self.strata_recipe_profile(id, strata).await;
         }
         if !id.starts_with("saved-") {
             return self
@@ -796,14 +793,15 @@ impl Archive {
             })?;
         Ok(definition)
     }
-    /// A memento recipe on a Strata target: its sampling over the lock's other
-    /// settings, on the template host that a hold fills in. That host isn't
-    /// valid yet, so the profile is validated once the hold has lent one.
+    /// A catalog or saved recipe on a Strata target: its sampling over the
+    /// lock's other settings, on the template host that a hold fills in. That
+    /// host isn't valid yet, so the profile is validated once the hold has lent
+    /// one.
     async fn strata_recipe_profile(
         &self,
         id: &str,
         strata: &super::strata::StrataTarget,
-    ) -> life::Result<playtime_runner::docker::Profile> {
+    ) -> life::Result<playtime_runner::docker::NativeProfile> {
         let docker = self
             .docker
             .as_ref()
@@ -822,15 +820,16 @@ impl Archive {
                 lock,
                 host,
             )
+            .map(|p| playtime_runner::docker::NativeProfile::Memento(Box::new(p)))
             .map_err(|_| Error::Invalid("selected model unsupported"));
         }
         let definition = self.saved_definition(id).await?;
         definition
             .executable()
             .map_err(|_| Error::Invalid("execution unavailable"))?;
-        // Strata runs neither a registered Ollama model nor the continuous
-        // harness, and refuses sampling that it doesn't take.
-        playtime_runner::docker::Profile::freeze_strata_definition(
+        // Strata refuses registered Ollama models and sampling it doesn't take,
+        // and accepts both memento and continuous saved recipes.
+        playtime_runner::docker::NativeProfile::freeze_strata_definition(
             definition, selection, daemon, lock, host,
         )
         .map_err(|_| Error::Invalid("selected model unsupported"))
@@ -894,18 +893,38 @@ impl Archive {
         preview.parameters = profile.definition.as_ref()?.recipe.parameters.clone();
         preview.prompt = profile.config.prompt.clone();
         preview.protocol = profile.config.protocol.clone();
-        // Continuous profiles don't run Strata models yet.
-        let model = profile.model.as_ref()?.ollama()?;
-        preview.target = model.host.target.clone();
-        preview.model_identity = serde_json::json!({"adapter":"ollama","name":model.lock["name"],
-            "digest":model.lock["digest"],"ollama_version":model.lock["ollama_version"],
-            "settings":model.settings,"endpoint":model.host.endpoint,"addresses":model.host.addresses});
-        if let Some(registration) = &model.registration {
-            preview.model_identity["registration"] = serde_json::to_value(registration).ok()?;
-            preview.model_identity["definition_sha256"] = model.lock["definition_sha256"].clone();
-        }
+        let (target, model_identity, live_msg) = match profile.model.as_ref()? {
+            playtime_runner::docker::LiveModel::Ollama(model) => {
+                let mut identity = serde_json::json!({"adapter":"ollama","name":model.lock["name"],
+                    "digest":model.lock["digest"],"ollama_version":model.lock["ollama_version"],
+                    "settings":model.settings,"endpoint":model.host.endpoint,"addresses":model.host.addresses});
+                if let Some(registration) = &model.registration {
+                    identity["registration"] = serde_json::to_value(registration).ok()?;
+                    identity["definition_sha256"] = model.lock["definition_sha256"].clone();
+                }
+                (
+                    model.host.target.clone(),
+                    identity,
+                    live_warning(model.registration.is_some()),
+                )
+            }
+            playtime_runner::docker::LiveModel::Strata(model) => {
+                let identity = &model.lock.identity;
+                let info = serde_json::json!({"adapter":"strata",
+                    "lock":model.lock_name,"model":identity.model,"engine":identity.engine,
+                    "context_tokens":identity.context_tokens,"settings":model.settings,
+                    "host":model.lock.host,"launcher_profile":model.host.profile});
+                (
+                    model.host.target.as_deref().cloned(),
+                    info,
+                    "Live model: real inference on a reviewed Strata host, which the daemon holds through the chat launcher for this run only and then parks or stops. Tools execute in the locked Docker workshop. One live run at a time across checkouts.".into(),
+                )
+            }
+        };
+        preview.target = target;
+        preview.model_identity = model_identity;
         preview.warnings = vec![
-            live_warning(model.registration.is_some()),
+            live_msg,
             "One continuous workshop. Compaction uses the same model and run budget. Only the final stopped workspace is captured; intermediate captures are unavailable.".into(),
         ];
         preview.backend = projection::live_backend();
@@ -1450,8 +1469,8 @@ impl Archive {
     async fn held_profile(
         &self,
         admission: &Admission,
-        mut profile: playtime_runner::docker::Profile,
-    ) -> life::Result<playtime_runner::docker::Profile> {
+        mut profile: playtime_runner::docker::NativeProfile,
+    ) -> life::Result<playtime_runner::docker::NativeProfile> {
         let strata = self
             .strata
             .clone()
@@ -1466,7 +1485,7 @@ impl Archive {
             .acquire(&admission.run_id, strata.clone(), &log)
             .await?;
         // The daemon ends the hold if anything after this fails.
-        match profile.model.as_mut() {
+        match profile.model_mut() {
             Some(playtime_runner::docker::LiveModel::Strata(model)) => model.host = host,
             _ => return Err(Error::Invalid("invalid Strata profile")),
         }
@@ -1488,21 +1507,21 @@ impl Archive {
                 let template = self
                     .live_profile()
                     .ok_or(Error::Invalid("execution unavailable"))?;
-                Some(Some(playtime_runner::docker::NativeProfile::Memento(
-                    Box::new(self.held_profile(admission, template).await?),
-                )))
+                Some(Some(
+                    self.held_profile(
+                        admission,
+                        playtime_runner::docker::NativeProfile::Memento(Box::new(template)),
+                    )
+                    .await?,
+                ))
             }
             Launch::LiveSmoke => Some(
                 self.live_profile()
                     .map(|p| playtime_runner::docker::NativeProfile::Memento(Box::new(p))),
             ),
             Launch::Catalog(id) => match self.authored_profile(id).await? {
-                playtime_runner::docker::NativeProfile::Memento(template)
-                    if self.strata.is_some() =>
-                {
-                    Some(Some(playtime_runner::docker::NativeProfile::Memento(
-                        Box::new(self.held_profile(admission, *template).await?),
-                    )))
+                template if self.strata.is_some() => {
+                    Some(Some(self.held_profile(admission, template).await?))
                 }
                 profile => Some(Some(profile)),
             },

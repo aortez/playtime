@@ -94,6 +94,19 @@ impl Stream {
     }
     /// The same item, but a function call is to `name`.
     pub fn named(&mut self, kind: &str, name: &str, content: &str, status: &str) {
+        self.named_with_delta_chars(kind, name, content, status, 1);
+    }
+    /// Transport fixtures split every character. Callers exercising other
+    /// behavior can stream the same item in larger text deltas.
+    pub fn named_with_delta_chars(
+        &mut self,
+        kind: &str,
+        name: &str,
+        content: &str,
+        status: &str,
+        chars_per_delta: usize,
+    ) {
+        assert!(chars_per_delta > 0);
         let index = self.output.len();
         let id = format!("item_{index}");
         let (delta, done) = match kind {
@@ -124,8 +137,10 @@ impl Stream {
         if kind == "message" {
             self.event(json!({"type":"response.content_part.added","item_id":id,"output_index":index,"content_index":0,"part":{"type":"output_text","text":""}}));
         }
-        for c in content.chars() {
-            self.event(json!({"type":delta,"item_id":id,"output_index":index,"content_index":0,"delta":c.to_string()}));
+        let mut chars = content.chars();
+        while !chars.as_str().is_empty() {
+            let text: String = chars.by_ref().take(chars_per_delta).collect();
+            self.event(json!({"type":delta,"item_id":id,"output_index":index,"content_index":0,"delta":text}));
         }
         let mut finished = json!({"type":done,"item_id":id,"output_index":index,"content_index":0});
         if kind == "function_call" {

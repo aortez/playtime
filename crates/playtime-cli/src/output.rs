@@ -414,6 +414,14 @@ fn text(value: &Value) -> String {
         "result" if data.get("workspace").is_some() && data.get("not_saved").is_some() => {
             download_text(data)
         }
+        "result" if data.get("pairs_path").is_some() => format!(
+            "Wrote {} pair records ({} messages) from {} ({}) to {}",
+            word(&data["pairs_count"]),
+            word(&data["messages_count"]),
+            word(&data["source"]),
+            word(&data["source_kind"]),
+            word(&data["pairs_path"])
+        ),
         "result" if data.get("verified_bytes").is_some() => format!(
             "Verified {} bytes to {} (artifact {})",
             word(&data["verified_bytes"]),

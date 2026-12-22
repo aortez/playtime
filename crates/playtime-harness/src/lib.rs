@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod interruption;
 pub use interruption::{InterruptionReport, ToolObservation};
+pub mod pair_records;
 mod recovery;
 pub use recovery::RecoveredCompaction;
 
@@ -140,7 +141,34 @@ impl Session {
         self.checkpoint.as_ref()
     }
 
-    pub fn begin<I: IdSource>(mut self, input: String, ids: I, now_ms: u64) -> io::Result<Turn<I>> {
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.checkpoint
+            .as_ref()
+            .and_then(|saved| saved.history.long_work.as_ref())
+    }
+
+    pub fn begin<I: IdSource>(self, input: String, ids: I, now_ms: u64) -> io::Result<Turn<I>> {
+        self.begin_with_summary_override(input, None, ids, now_ms)
+    }
+
+    pub fn begin_with_summary_override<I: IdSource>(
+        self,
+        input: String,
+        summary_override: Option<String>,
+        ids: I,
+        now_ms: u64,
+    ) -> io::Result<Turn<I>> {
+        self.begin_with_wall_cap(input, summary_override, None, ids, now_ms)
+    }
+
+    pub fn begin_with_wall_cap<I: IdSource>(
+        mut self,
+        input: String,
+        summary_override: Option<String>,
+        wall_cap_seconds: Option<u64>,
+        ids: I,
+        now_ms: u64,
+    ) -> io::Result<Turn<I>> {
         let run_id =
             RunId::new(format!("turn-{}", Token::generate()?.expose())).map_err(invalid)?;
         let raw_input = input;
@@ -154,23 +182,38 @@ impl Session {
             || raw_input.clone(),
             |notice| format!("{notice}\n[New user message]\n{raw_input}"),
         );
-        let controller = Controller::chat(
+        let summary_override_sha256 = summary_override.as_deref().map(|text| {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
+        let mut controller = Controller::chat(
             self.config.clone(),
             ConversationTurn {
                 input: input.clone(),
                 previous: self.checkpoint.clone(),
+                summary_override,
             },
             run_id.clone(),
             ids,
             now_ms,
         )
         .map_err(invalid)?;
+        if let Some(cap) = wall_cap_seconds {
+            controller.cap_wall_seconds(cap);
+        }
+        let mut input_record = serde_json::json!({
+            "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
+            "raw_user_input":raw_input, "recovery_context":recovery_context,
+        });
+        if let Some(sha) = summary_override_sha256 {
+            input_record["summary_override_sha256"] = serde_json::json!(sha);
+        }
         self.directory.write_new(
             &format!("input-{run_id}.json"),
-            &serde_json::to_vec(&serde_json::json!({
-                "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
-                "raw_user_input":raw_input, "recovery_context":recovery_context,
-            }))?,
+            &serde_json::to_vec(&input_record)?,
         )?;
         self.head.active_turn = Some(run_id.clone());
         // Commit the fence before exposing even the workspace-start effect.
@@ -182,13 +225,22 @@ impl Session {
             controller,
             run_id,
             next_sequence,
+            pending_start: None,
+            pending_bytes: Vec::new(),
+            pending_since_ms: None,
             storage_failed: false,
             result_saved: false,
         };
-        turn.flush()?;
+        turn.buffer_records(now_ms)?;
+        turn.flush_pending()?;
         Ok(turn)
     }
 }
+
+/// Cap buffered in-flight streaming chunk records before flushing to disk so
+/// high-throughput model streams do not create one synced file per token.
+const STREAM_BATCH_BYTES: usize = 128 * 1024;
+const STREAM_BATCH_MS: u64 = 1000;
 
 /// The caller must dispatch only the current effect, record `Dispatched` before
 /// execution, and recheck it afterwards. A persistence error stops work, but the
@@ -199,6 +251,9 @@ pub struct Turn<I: IdSource> {
     controller: Controller<I>,
     run_id: RunId,
     next_sequence: u64,
+    pending_start: Option<u64>,
+    pending_bytes: Vec<u8>,
+    pending_since_ms: Option<u64>,
     storage_failed: bool,
     result_saved: bool,
 }
@@ -218,16 +273,53 @@ impl<I: IdSource> Turn<I> {
     pub fn id(&self) -> &RunId {
         &self.run_id
     }
+    pub fn long_work_state(&self) -> Option<&playtime_protocol::long_work::LongWorkState> {
+        self.controller.long_work_state()
+    }
+    pub fn compaction_count(&self) -> u64 {
+        self.controller.compaction_count()
+    }
+    pub fn usage(&self) -> playtime_core::UsageTotals {
+        self.controller.usage()
+    }
 
     pub fn advance(&mut self, now_ms: u64, input: Input) -> io::Result<()> {
+        let streaming_chunk_effect = match &input {
+            Input::Chunk { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        };
         self.controller.advance(now_ms, input).map_err(invalid)?;
         if self.storage_failed {
             self.controller.take_records();
             self.controller.take_control_updates();
             return Ok(());
         }
-        if let Err(error) = self.flush() {
+        // Only pure in-flight model stream chunks may stay buffered; dispatch,
+        // completion, cancellation, timeouts, and limit transitions flush at once.
+        let may_defer_flush = streaming_chunk_effect.is_some_and(|effect_id| {
+            self.controller.result().is_none()
+                && self.controller.pending().is_some_and(|effect| {
+                    effect.id == effect_id && matches!(effect.kind, EffectKind::Model(_))
+                })
+        });
+        let persist = (|| -> io::Result<()> {
+            self.buffer_records(now_ms)?;
+            let must_flush = !may_defer_flush
+                || self.pending_bytes.len() >= STREAM_BATCH_BYTES
+                || self
+                    .pending_since_ms
+                    .is_some_and(|since| now_ms.saturating_sub(since) >= STREAM_BATCH_MS)
+                || (self.controller.result().is_some() && !self.result_saved);
+            if must_flush {
+                self.flush_pending()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = persist {
             self.storage_failed = true;
+            self.pending_start = None;
+            self.pending_bytes.clear();
+            self.pending_since_ms = None;
             // No subsequent write can promote this turn, even if the failed
             // sync actually reached disk. The durable active marker stays set.
             self.controller
@@ -240,23 +332,33 @@ impl<I: IdSource> Turn<I> {
         Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn buffer_records(&mut self, now_ms: u64) -> io::Result<()> {
         let records = self.controller.take_records();
         self.controller.take_control_updates();
         if !records.is_empty() {
-            let start = self.next_sequence;
-            let mut bytes = Vec::new();
+            if self.pending_start.is_none() {
+                self.pending_start = Some(self.next_sequence);
+                self.pending_since_ms = Some(now_ms);
+            }
             for record in records {
                 if record.sequence != self.next_sequence {
                     return Err(invalid("conversation record sequence mismatch"));
                 }
-                serde_json::to_writer(&mut bytes, &record)?;
-                bytes.push(b'\n');
+                serde_json::to_writer(&mut self.pending_bytes, &record)?;
+                self.pending_bytes.push(b'\n');
                 self.next_sequence = self
                     .next_sequence
                     .checked_add(1)
                     .ok_or_else(|| invalid("conversation sequence overflow"))?;
             }
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) -> io::Result<()> {
+        if let Some(start) = self.pending_start.take() {
+            let bytes = std::mem::take(&mut self.pending_bytes);
+            self.pending_since_ms = None;
             self.session
                 .directory
                 .write_new(&format!("events-{}-{start:020}.jsonl", self.run_id), &bytes)?;
@@ -283,7 +385,7 @@ impl<I: IdSource> Turn<I> {
             .config
             .validate_checkpoint(&saved)
             .map_err(invalid)?;
-        if saved.next_sequence != self.next_sequence {
+        if !self.pending_bytes.is_empty() || saved.next_sequence != self.next_sequence {
             return Err(invalid("checkpoint has uncommitted observations"));
         }
         self.session.directory.write_new(

@@ -44,21 +44,70 @@ pub struct HostIdentity {
 }
 
 /// Each reviewed Strata server release, by the engine version its server reports,
-/// with the digest of its complete file manifest.
-const STRATA_RELEASES: [(&str, &str); 2] = [
+/// its `serve/responses.py` digest, and the digest of its complete file manifest.
+const STRATA_RELEASES: [(&str, &str, &str); 5] = [
     (
         "0.1.57",
+        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
         "0e18282520906d8c01153ea0f6cf14fc2746847d06bf9ed5b96ae63f1a294797",
     ),
     (
         "0.1.58",
+        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
         "f49826e2c75d33790f0bce86651e740c0b40fe34c9e63e31b1134155e79466b6",
+    ),
+    (
+        "0.1.73",
+        "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+        "a293c5e6ee062bad323ac9646a016fda57bc8d5a9c0a43f3ade30150b29b1277",
+    ),
+    (
+        "0.1.73",
+        "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+        "6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3",
+    ),
+    (
+        "0.1.79",
+        "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258",
+        "6a0a0491f659ad4bb75a68cc692ae3b23af7f47bed95780f74f496cce9c26dd3",
     ),
 ];
 
-/// Each reviewed llama.cpp release, by its tag and the commit it names.
-const LLAMA_SERVER_RELEASES: [(&str, &str); 1] =
-    [("v1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28")];
+/// Each reviewed Basalt server release, by the engine version it reports,
+/// its `bin/basalt` binary digest, and its `serve/api/responses.py` digest.
+const BASALT_RELEASES: [(&str, &str, &str); 5] = [
+    (
+        "0.4.1",
+        "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8",
+        "c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23",
+    ),
+    (
+        "0.7.3",
+        "f68650d11dade472a1214d088317205b3f1526a61160388fab43bdf06055e5ce",
+        "869bb3b514a2a61d8acc3555f3a6fb9d9ef3db5a41be0af4bdd6d94fbfad3a7d",
+    ),
+    (
+        "0.8.0",
+        "1fdb5f84289a67e703add4ab7c04630fc7b9697ef357ea162d9eea73a41d8e19",
+        "bf417297616e98fc66aa33ef2bea5bc6140f82495daa0142d5f4871880c0288c",
+    ),
+    (
+        "0.9.0",
+        "6e9f3faa09e02a6a82585713fab0e3370f6ace1e75219c24dd49dfcf05dfecd2",
+        "f63d3dabcbff6cec90c8c3a30a5fc3b21f9d60d2e9ae66217cf1fd83c2715cda",
+    ),
+    (
+        "0.10.0",
+        "9f9d68c2c240eda08e487700414e8cc1d847e246f4e3be6ff6a292a618785fc7",
+        "394598e2fb639fb743fa86d9b2b456922ef7ecafa8959c23ee19a941fb78b43e",
+    ),
+];
+
+/// Each reviewed llama.cpp release, by its tag, the commit it names, and its reviewed backend.
+const LLAMA_SERVER_RELEASES: [(&str, &str, &str); 2] = [
+    ("v1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28", "cpu"),
+    ("b13465", "42d85ab2dbb15e92b62028d8a2857da30c64ce54", "cuda"),
+];
 
 /// Stable fields of the server's metadata, excluding activity and process age.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -139,7 +188,7 @@ impl Identity {
             || props["default_generation_settings"]["n_ctx"] != context_tokens
             || status["context"]["max_positions"] != context_tokens
             || props["total_slots"] != parallel
-            || !(1..=2).contains(&parallel)
+            || !(1..=4).contains(&parallel)
             || (service == Service::Strata && parallel != 1)
             || !status["dialects"]
                 .as_array()
@@ -255,40 +304,40 @@ pub struct ModelLock {
 impl ModelLock {
     pub fn validate(&self) -> Result<()> {
         self.settings.validate()?;
-        let responses_source = |expected: &str| {
-            self.host
-                .responses_source_sha256
-                .as_ref()
-                .is_some_and(|digest| digest.as_str() == expected)
-        };
         let llama = self.identity.service == Service::LlamaServer;
         let reviewed_runtime = match self.identity.service {
             Service::Strata => {
                 self.schema_version == 1
                     && self.identity.parallel == 1
-                    && responses_source(
-                        "aba98b4aba933fe55cf699985add2e1014a66dacb55ed768ca9aa404c3fcb29b",
-                    )
                     && self
                         .host
-                        .server_release_manifest_sha256
+                        .responses_source_sha256
                         .as_ref()
-                        .is_some_and(|release| {
-                            STRATA_RELEASES
-                                .contains(&(self.identity.engine.as_str(), release.as_str()))
+                        .zip(self.host.server_release_manifest_sha256.as_ref())
+                        .is_some_and(|(responses, release)| {
+                            STRATA_RELEASES.contains(&(
+                                self.identity.engine.as_str(),
+                                responses.as_str(),
+                                release.as_str(),
+                            ))
                         })
             }
             Service::Basalt => {
                 self.schema_version == 2
-                    && self.identity.engine == "0.4.1"
-                    && (1..=2).contains(&self.identity.parallel)
+                    && (1..=4).contains(&self.identity.parallel)
                     && self.identity.shared_settings.is_null()
                     && self.host.backend == "cuda"
-                    && self.host.engine_sha256.as_str()
-                        == "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8"
-                    && responses_source(
-                        "c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23",
-                    )
+                    && self
+                        .host
+                        .responses_source_sha256
+                        .as_ref()
+                        .is_some_and(|responses| {
+                            BASALT_RELEASES.contains(&(
+                                self.identity.engine.as_str(),
+                                self.host.engine_sha256.as_str(),
+                                responses.as_str(),
+                            ))
+                        })
                     // Basalt's serving code is already in its artifact manifest.
                     && self.host.server_release_manifest_sha256.is_none()
             }
@@ -300,12 +349,14 @@ impl ModelLock {
                     && self.identity.parallel == 1
                     && self.identity.shared_settings.is_null()
                     && self.identity.server.is_object()
-                    && self.host.backend == "cpu"
+                    && matches!(self.host.backend.as_str(), "cpu" | "cuda")
                     && self.host.responses_source_sha256.is_none()
                     && self.host.server_release_manifest_sha256.is_none()
                     && self.host.build_manifest_sha256.is_some()
                     && self.host.source_commit.as_deref().is_some_and(|commit| {
-                        LLAMA_SERVER_RELEASES.iter().any(|(_, c)| *c == commit)
+                        LLAMA_SERVER_RELEASES
+                            .iter()
+                            .any(|(_, c, backend)| *c == commit && *backend == self.host.backend)
                             && self
                                 .identity
                                 .engine
@@ -314,10 +365,13 @@ impl ModelLock {
                                 .is_some_and(|(build, short)| {
                                     !build.is_empty()
                                         && build.bytes().all(|b| b.is_ascii_digit())
-                                        && short == &commit[..7]
+                                        && (7..=9).contains(&short.len())
+                                        && commit.starts_with(short)
                                 })
                     })
-                    && self.settings.llama_thinking()
+                    && self
+                        .settings
+                        .llama_thinking_for(&self.identity.template_capabilities)
             }
         };
         let strata_backend = matches!(self.host.backend.as_str(), "cuda" | "hip")

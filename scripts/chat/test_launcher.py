@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("playtime_chat_launcher", SOURCE / "run-strata.py")
@@ -32,7 +33,7 @@ class LauncherTests(unittest.TestCase):
                      "launch_protocol.py", "presets.json"):
             shutil.copyfile(SOURCE / name, self.package / name)
         self.lock = {"identity": {"model": "fixture", "context_tokens": 163840}, "host": {"digest": "reviewed"}}
-        (self.package / "framework-strata-gyro-m-fast-v2.lock.json").write_text(json.dumps(self.lock))
+        (self.package / "framework-strata-gyro-m-fast-v3.lock.json").write_text(json.dumps(self.lock))
         self.bird_lock = {"identity": {"model": "fixture", "context_tokens": 131072}, "host": {"digest": "bird-reviewed"}}
         (self.package / "bird-strata-gyro-m-fast-v2.lock.json").write_text(json.dumps(self.bird_lock))
         (self.package / "general.lock.json").write_text("{}")
@@ -210,7 +211,7 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         port = held["endpoint"].split(":")[2].split("/")[0]
         self.assertIn(f"127.0.0.1:{port}:127.0.0.1:8080", json.loads((self.root / "owner-args").read_text()))
         self.assertEqual(held["report"]["host"], self.lock["host"])
-        self.assertEqual(held["model_lock"], "framework-strata-gyro-m-fast-v2.lock.json")
+        self.assertEqual(held["model_lock"], "framework-strata-gyro-m-fast-v3.lock.json")
         self.assertEqual(held["model_lock_sha256"],
                          hashlib.sha256((self.package / held["model_lock"]).read_bytes()).hexdigest())
         self.assertEqual(held["ready"]["context"], 163840)
@@ -230,6 +231,43 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         self.assertEqual(process.wait(timeout=10), 0)
         self.assertIn("GYRO_RELEASE", self.owner_input())
         self.assertTrue((self.root / "restored").exists())
+
+    def test_hold_listens_on_the_chosen_address_of_this_host(self):
+        # 127.0.0.2 is on Linux's loopback interface, and differs from the default.
+        process = self.start_hold("", "--listen", "127.0.0.2", "--full-verify")
+        held = self.hold_event(process)
+        self.assertEqual(held["event"], "held")
+        self.assertRegex(held["endpoint"], r"^http://127\.0\.0\.2:\d+/v1$")
+        port = held["endpoint"].split(":")[2].split("/")[0]
+        self.assertIn(f"127.0.0.2:{port}:127.0.0.1:8080", json.loads((self.root / "owner-args").read_text()))
+        self.assertIn("--full-verify", json.loads((self.root / "verify-args").read_text()))
+        process.stdin.write(b"release\n")
+        process.stdin.close()
+        self.assertEqual(self.hold_event(process)["ending"], "released")
+        self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_hold_refuses_a_listen_address_that_is_public_or_not_this_hosts(self):
+        for args in (("--listen", "0.0.0.0"), ("--listen", "8.8.8.8"), ("--listen", "localhost"),
+                     ("--listen", "::1"), ("--listen", "172.32.0.1"), ("--listen",),
+                     ("--listen", "127.0.0.1", "--listen", "127.0.0.1")):
+            with self.subTest(args=args):
+                result = self.run_fixture("", "--hold", *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+        llama = subprocess.run(self.command("local-llama-qwen3-1.7b", "--hold", "--listen", "127.0.0.1"),
+                               env=self.env, cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual((llama.returncode, llama.stdout), (1, ""))
+        self.assertIn("listens only on loopback", llama.stderr)
+        # Each refusal came before the status check, so nothing was acquired.
+        self.assertFalse((self.root / "status").exists())
+        self.assertFalse((self.root / "started").exists())
+        # A private address must also belong to one of this host's interfaces.
+        with mock.patch.object(launcher.socket.socket, "bind", side_effect=OSError(99, "unassigned")):
+            with self.assertRaisesRegex(RuntimeError, "not an address of this host"):
+                launcher.listen_address("10.1.2.3")
+        for address in ("10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.7.8", "127.0.0.1"):
+            with self.subTest(address=address), mock.patch.object(launcher.socket.socket, "bind"):
+                self.assertEqual(launcher.listen_address(address), address)
 
     def test_hold_closed_or_misused_by_its_caller_stops_the_server(self):
         for mode, caller_input, ending, owner, code in (
@@ -282,7 +320,7 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
 
     def test_hold_reports_a_failure_before_the_helper_starts(self):
         # A UnicodeDecodeError has a `reason` attribute that is not a hold reason.
-        (self.package / "framework-strata-gyro-m-fast-v2.lock.json").write_bytes(b"\xff")
+        (self.package / "framework-strata-gyro-m-fast-v3.lock.json").write_bytes(b"\xff")
         process = self.start_hold()
         refused = self.hold_event(process)
         self.assertEqual((refused["event"], refused["reason"], refused["inference_owner"]),
@@ -354,8 +392,13 @@ if os.environ.get('FIXTURE_MODE') in ('interrupt', 'owner-loss'):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout),
                          {"schema_version": 1, "protocol": "hold_v1", "profile": "framework-gyro-m-fast",
-                          "model_lock": "framework-strata-gyro-m-fast-v2.lock.json", "startup_timeout": 930,
-                          "verify_timeout": 600, "cleanup_timeout": 160})
+                          "model_lock": "framework-strata-gyro-m-fast-v3.lock.json", "startup_timeout": 930,
+                          "verify_timeout": 600, "cleanup_timeout": 160, "listen": "loopback-or-private-ipv4"})
+        # A local llama-server listens only on loopback, so its holds don't offer --listen.
+        llama = subprocess.run(self.command("local-llama-qwen3-1.7b", "--describe-hold"), env=self.env,
+                               cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(llama.returncode, 0, llama.stderr)
+        self.assertNotIn("listen", json.loads(llama.stdout))
         for args in (("--describe-hold", "extra"), ("--hold", "--prompt", "hi")):
             with self.subTest(args=args):
                 result = self.run_fixture("", *args)
@@ -595,6 +638,17 @@ else:
         self.assertEqual(child_args[child_args.index('--caller-deadline-unix-ms') + 1], '1800000000000')
         self.assertNotIn('--image-lock', child_args)
         self.assertTrue((self.root / 'restored').exists())
+        # Turn and call limit overrides are forwarded cleanly.
+        for marker in ('client', 'started'):
+            (self.root / marker).unlink()
+        sized = [*args, '--generated-tokens', '65536', '--tokens-per-call', '16384', '--model-seconds', '600']
+        result = subprocess.run(self.command('framework-gyro-m-fast', *sized), input='Assignment',
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sized_args = json.loads((self.root / 'client').read_text())
+        self.assertEqual(sized_args[sized_args.index('--generated-tokens') + 1], '65536')
+        self.assertEqual(sized_args[sized_args.index('--tokens-per-call') + 1], '16384')
+        self.assertEqual(sized_args[sized_args.index('--model-seconds') + 1], '600')
         # An older package still runs read-only roles that ask for no repair turn.
         for marker in ('client', 'started'):
             (self.root / marker).unlink()
@@ -1048,11 +1102,26 @@ print(json.dumps({'host': host, 'verification': {'reused_files': 1, 'hashed_file
         for changed in ({'parallel': 1}, {'drafting': 'dflash2'}, {'model': 'other'}):
             with self.assertRaises(RuntimeError):
                 launcher.check_ready(dict(ready, **changed), lock)
+        # Basalt 0.7.3 may expose more engine slots than max_clients (`parallel`).
+        lock = {'identity': {'model': 'fixture', 'context_tokens': 163840, 'service': 'basalt', 'parallel': 3}}
+        ready = {'model': 'fixture', 'context': 163840, 'drafting': 'mtp8', 'parallel': 2, 'engine_slots': 3}
+        launcher.check_ready(ready, lock)
+        for changed in ({'engine_slots': 2}, {'parallel': 4}, {'parallel': 0}, {'parallel': True}):
+            with self.assertRaises(RuntimeError):
+                launcher.check_ready(dict(ready, **changed), lock)
         # A llama-server lock omits its one slot, and the server reports no drafting.
         lock = {'identity': {'model': 'fixture', 'context_tokens': 40960, 'service': 'llama_server'}}
         ready = {'model': 'fixture', 'context': 40960, 'parallel': 1}
         launcher.check_ready(ready, lock)
         for changed in ({'parallel': 2}, {'context': 4096}, {'model': 'other'}, {'parallel': None}):
+            with self.assertRaises(RuntimeError):
+                launcher.check_ready(dict(ready, **changed), lock)
+        # Strata q4_lite locks (STRATA_ULTRA etc.) report drafting "off".
+        lock = {'identity': {'model': 'qwen4-35b-a3b-ultra', 'context_tokens': 131072},
+                'host': {'quantization': 'STRATA_ULTRA'}}
+        ready = {'model': 'qwen4-35b-a3b-ultra', 'context': 131072, 'drafting': 'off'}
+        launcher.check_ready(ready, lock)
+        for changed in ({'drafting': 'dflash2'}, {'context': 163840}, {'model': 'other'}):
             with self.assertRaises(RuntimeError):
                 launcher.check_ready(dict(ready, **changed), lock)
 

@@ -58,10 +58,10 @@
     {
       "call": 5,
       "context_basis": "input_bytes",
-      "context_input_bound": 6979,
+      "context_input_bound": 7174,
       "context_reserve": 1024,
       "maximum_tokens": 256,
-      "messages_sha256": "5c74e70d6e0a654b09c3a1d6c89706f69f08e6ae6303db39203e5bad53e34f0a",
+      "messages_sha256": "ec42316ff364f8ad9256603db537a653c4f18a8dea530894d4c6d6cdf01ae6c7",
       "purpose": "compaction",
       "request_id": "r5",
       "sampling_seed": 1046,
@@ -94,10 +94,10 @@
     {
       "call": 8,
       "context_basis": "input_bytes",
-      "context_input_bound": 7294,
+      "context_input_bound": 7489,
       "context_reserve": 1024,
       "maximum_tokens": 256,
-      "messages_sha256": "05124b12af3b9d3ae465bab405c72e916afd199f30d37c6fc9344464d45683eb",
+      "messages_sha256": "a6b2549ff786ebd775d5eee64aa5e934bf71ae73001d9a9232f9313f07ed47e5",
       "purpose": "compaction",
       "request_id": "r8",
       "sampling_seed": 1049,
@@ -130,10 +130,10 @@
     {
       "call": 11,
       "context_basis": "input_bytes",
-      "context_input_bound": 7294,
+      "context_input_bound": 7489,
       "context_reserve": 1024,
       "maximum_tokens": 256,
-      "messages_sha256": "6379e1fe6ebbd8f67c4873a6ff1f0ad7f12fc758133a79e0a2a75bbb9f4736da",
+      "messages_sha256": "348b9f1fd7ab30b9c2b52edafcda8917ae08d83be60c6e015a027e35036cbb7d",
       "purpose": "compaction",
       "request_id": "r11",
       "sampling_seed": 1052,
@@ -314,7 +314,7 @@
           "r2"
         ],
         "summary_estimate_basis": "input_bytes",
-        "summary_input_bound": 6979
+        "summary_input_bound": 7174
       },
       "kind": "compaction_planned",
       "sequence": 22
@@ -356,7 +356,7 @@
           "r4"
         ],
         "summary_estimate_basis": "input_bytes",
-        "summary_input_bound": 7294
+        "summary_input_bound": 7489
       },
       "kind": "compaction_planned",
       "sequence": 36
@@ -398,7 +398,7 @@
           "r7"
         ],
         "summary_estimate_basis": "input_bytes",
-        "summary_input_bound": 7294
+        "summary_input_bound": 7489
       },
       "kind": "compaction_planned",
       "sequence": 50

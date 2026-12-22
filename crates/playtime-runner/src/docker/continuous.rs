@@ -140,19 +140,35 @@ impl ContinuousProfile {
             return Err(Error::Invalid("invalid continuous Docker selection".into()));
         }
         if let Some(definition) = &self.definition {
-            let model = self
-                .model
-                .as_ref()
-                .and_then(LiveModel::ollama)
-                .ok_or_else(|| Error::Invalid("continuous recipes require a live model".into()))?;
-            let expected = Self::freeze_definition(
-                definition.clone(),
-                self.selection.clone(),
-                self.daemon.clone(),
-                model.host.clone(),
-            )?;
-            if serde_json::to_value(self)? != serde_json::to_value(expected)? || !model.host.valid()
-            {
+            let expected = match self.model.as_ref() {
+                Some(LiveModel::Ollama(model)) => {
+                    if !model.host.valid() {
+                        return Err(Error::Invalid("invalid continuous model host".into()));
+                    }
+                    Self::freeze_definition(
+                        definition.clone(),
+                        self.selection.clone(),
+                        self.daemon.clone(),
+                        model.host.clone(),
+                    )?
+                }
+                Some(LiveModel::Strata(model)) => {
+                    model.validate()?;
+                    Self::freeze_strata_definition(
+                        definition.clone(),
+                        self.selection.clone(),
+                        self.daemon.clone(),
+                        &model.lock_name,
+                        model.host.clone(),
+                    )?
+                }
+                None => {
+                    return Err(Error::Invalid(
+                        "continuous recipes require a live model".into(),
+                    ));
+                }
+            };
+            if serde_json::to_value(self)? != serde_json::to_value(expected)? {
                 return Err(Error::Invalid(
                     "continuous recipe differs from its frozen definition".into(),
                 ));
@@ -240,6 +256,49 @@ impl ContinuousProfile {
         })
     }
 
+    pub fn freeze_strata_definition(
+        definition: FrozenRecipe,
+        selection: Selection,
+        daemon: DaemonIdentity,
+        lock_name: &str,
+        host: StrataHost,
+    ) -> Result<Self> {
+        definition.executable()?;
+        if definition.model_registration.is_some() {
+            return Err(Error::Invalid(
+                "the recipe selected a registered Ollama model".into(),
+            ));
+        }
+        let config = definition.compaction_config()?;
+        let base = Profile::freeze_checked_strata_recipe(
+            definition.recipe.clone(),
+            selection,
+            daemon,
+            lock_name,
+            host,
+        )?;
+        Ok(Self {
+            version: 1,
+            profile: CONTINUOUS_PROFILE.into(),
+            harness: playtime_engine::compaction::HARNESS.into(),
+            mode: RunMode::Experiment,
+            config,
+            selection: base.selection,
+            daemon: base.daemon,
+            image_lock: base.image_lock,
+            helpers: base.helpers,
+            resources: base.resources,
+            capture: base.capture,
+            storage: base.storage,
+            command_return_ms: base.command_return_ms,
+            model: base.model,
+            seeds: definition.recipe.seeds.clone(),
+            work_responses: vec![],
+            summary_responses: vec![],
+            definition: Some(definition),
+        })
+    }
+
     pub(super) fn template(&self) -> Result<Value> {
         let mut value = serde_json::to_value(self)?;
         let fields = value.as_object_mut().unwrap();
@@ -275,6 +334,25 @@ impl NativeProfile {
             )?)))
         }
     }
+    pub fn freeze_strata_definition(
+        definition: FrozenRecipe,
+        selection: Selection,
+        daemon: DaemonIdentity,
+        lock_name: &str,
+        host: StrataHost,
+    ) -> Result<Self> {
+        if definition.compaction.is_some() {
+            Ok(Self::Continuous(Box::new(
+                ContinuousProfile::freeze_strata_definition(
+                    definition, selection, daemon, lock_name, host,
+                )?,
+            )))
+        } else {
+            Ok(Self::Memento(Box::new(Profile::freeze_strata_definition(
+                definition, selection, daemon, lock_name, host,
+            )?)))
+        }
+    }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let value: Value = serde_json::from_slice(bytes)?;
         let profile = if value["profile"] == CONTINUOUS_PROFILE {
@@ -295,6 +373,12 @@ impl NativeProfile {
         match self {
             Self::Memento(p) => p.model.as_ref(),
             Self::Continuous(p) => p.model.as_ref(),
+        }
+    }
+    pub fn model_mut(&mut self) -> Option<&mut LiveModel> {
+        match self {
+            Self::Memento(p) => p.model.as_mut(),
+            Self::Continuous(p) => p.model.as_mut(),
         }
     }
     pub fn wall_seconds(&self) -> u64 {

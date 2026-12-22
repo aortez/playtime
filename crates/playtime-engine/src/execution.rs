@@ -13,6 +13,13 @@ pub enum ToolProfile {
     /// The workshop vocabulary, described for the per-command native sandbox at
     /// the checkout's host path.
     NativeV1,
+    /// The workshop vocabulary, described for commands that run unsandboxed
+    /// where the harness runs, at the checkout's actual path.
+    InPlaceV1,
+    /// In-place project tools plus Lead helper orchestration tools
+    /// (`assign_helper`, `wait_events`, `read_helper_report`,
+    /// `diff_helper_claims`, `cancel_helper`).
+    InPlaceLeadV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -25,6 +32,15 @@ impl ToolProfile {
                 .expect("embedded host tool contract"),
             Self::NativeV1 => serde_json::from_str(include_str!("native-tools-v1.json"))
                 .expect("embedded native tool contract"),
+            Self::InPlaceV1 => serde_json::from_str(include_str!("inplace-tools-v1.json"))
+                .expect("embedded in-place tool contract"),
+            Self::InPlaceLeadV1 => {
+                let mut tools: Vec<Value> =
+                    serde_json::from_str(include_str!("inplace-tools-v1.json"))
+                        .expect("embedded in-place tool contract");
+                tools.extend(playtime_protocol::helper::lead_tool_schemas());
+                tools
+            }
         }
     }
 }
