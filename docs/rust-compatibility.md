@@ -2312,3 +2312,12 @@ render the room. Positive pivot is clockwise and the forward step cap is
 The simulated binding includes tether state. Start a fresh Mouse session
 when older saved settings differ. Conversation schema version 2, coding
 profiles and model locks are unchanged. See [Mouse spatial tools](mouse.md).
+
+## Object arrays in tool arguments (2026-12-22)
+
+The controller now checks each object in a typed array against the declared
+fields and enforces array length bounds. This lets valid Mouse `move_path`
+proposals reach the existing rover checks. Previously the controller rejected
+every waypoint list before dispatch. The same bounds check enforces the
+declared one-to-three angle limit on `panorama`. No tool definitions, model
+locks or saved conversation formats changed.
