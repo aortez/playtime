@@ -6,6 +6,7 @@ use super::landmarks::{
     camera::{CameraFrame, SquareEstimate},
 };
 use super::spatial::CLEARANCE;
+use super::{PAN_MAX_DEG, PAN_MIN_DEG};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tiny_skia::Pixmap;
@@ -15,7 +16,9 @@ use tiny_skia::Pixmap;
 const NEAR_M: f64 = 0.25;
 const MARGIN_M: f64 = 0.025;
 const TILT: f64 = -20.;
-const PAN_STEP: i32 = 60;
+// Prefer the normal sweep to the overlapping views at the cable limits.
+const FLOOR_PANS: [i32; 5] = [0, -60, 60, PAN_MIN_DEG as i32, PAN_MAX_DEG as i32];
+const FLOOR_HALF_WIDTH: i32 = 30;
 
 #[derive(Clone, Debug)]
 struct Edge {
@@ -223,7 +226,7 @@ impl Inspection {
             vec![]
         };
         let mut shadow = None;
-        let mut missing = [false; 5];
+        let mut missing = [false; FLOOR_PANS.len()];
         let mut rear = false;
         let mut from = pose.position;
         for &to in path {
@@ -263,11 +266,13 @@ impl Inspection {
                         continue;
                     }
                     let signed = (i + 180).rem_euclid(360) - 180;
-                    let bin = ((signed as f64) / (PAN_STEP as f64)).round() as i32;
-                    if bin.abs() > 2 {
-                        rear = true;
+                    if let Some(i) = FLOOR_PANS
+                        .iter()
+                        .position(|pan| (signed - pan).abs() <= FLOOR_HALF_WIDTH)
+                    {
+                        missing[i] = true;
                     } else {
-                        missing[(bin + 2) as usize] = true;
+                        rear = true;
                     }
                 }
             }
@@ -282,16 +287,16 @@ impl Inspection {
                 "hint":"Part of the route is behind the camera limits. Pivot first, then rescan and replan."}),
             );
         }
-        let pans: Vec<_> = missing
-            .iter()
-            .enumerate()
-            .filter(|(_, need)| **need)
-            .map(|(i, _)| (i as i32 - 2) * PAN_STEP)
+        let mut pans: Vec<_> = FLOOR_PANS
+            .into_iter()
+            .zip(missing)
+            .filter_map(|(pan, need)| need.then_some(pan))
             .take(3)
             .collect();
         if pans.is_empty() {
             return None;
         }
+        pans.sort_unstable();
         Some(
             json!({"ok":false,"vetoed":true,"reason":"visual_inspection_required",
             "next_tool":"panorama","arguments":{"angles_deg":pans,"tilt_deg":TILT},
@@ -305,7 +310,7 @@ fn blocked(pose: MapPose, edge: &Edge, reason: &str) -> Value {
     let pan = r.atan2(f).to_degrees().round();
     json!({"ok":false,"vetoed":true,"reason":reason,
         "observed_frame_id":edge.frame_id,"bearing_deg":pan,"range_m":(f.hypot(r)*100.).round()/100.,
-        "next_tool":"look","arguments":{"pan_deg":pan.clamp(-120.,120.),"tilt_deg":TILT},
+        "next_tool":"look","arguments":{"pan_deg":pan.clamp(PAN_MIN_DEG,PAN_MAX_DEG),"tilt_deg":TILT},
         "hint":"Inspect the floor edge. Measure and pin any low obstacle, then refresh the route."})
 }
 
@@ -333,6 +338,25 @@ fn crosses_shadow(eye: Point, edge: Point, a: Point, b: Point) -> bool {
 mod tests {
     use super::*;
     use crate::mouse::draw::Canvas;
+
+    #[test]
+    fn inspect_to_the_side_stop_or_turn_for_an_unreachable_bearing() {
+        let pose = MapPose::default();
+        let inspection = Inspection::default();
+        for side in [-1., 1.] {
+            let route = [pose.world(0.18, side * 0.5)];
+            let check = inspection.veto(pose, &route, &[]).unwrap();
+            let expected = if side < 0. {
+                json!([-90, -60, 0])
+            } else {
+                json!([0, 60, 90])
+            };
+            assert_eq!(check["arguments"]["angles_deg"], expected);
+            let route = [pose.world(0., side * 0.5)];
+            let check = inspection.veto(pose, &route, &[]).unwrap();
+            assert_eq!(check["reason"], "visual_turn_required");
+        }
+    }
 
     #[test]
     fn unknown_floor_cannot_authorize_and_different_colours_work_off_axis() {
@@ -373,9 +397,17 @@ mod tests {
         assert_eq!(obstacle["reason"], "visual_obstacle");
         assert_eq!(obstacle["observed_frame_id"], 2);
         assert!(obstacle["bearing_deg"].as_f64().unwrap() > 5.);
+        let turned = MapPose {
+            heading_deg: pose.heading_deg + 5.,
+            ..pose
+        };
+        assert_eq!(
+            inspection.veto(turned, &[goal], &[]).unwrap()["reason"],
+            "visual_inspection_required"
+        );
         assert_eq!(
             inspection.veto(MapPose::default(), &[goal], &[]).unwrap()["reason"],
-            "visual_inspection_required"
+            "visual_turn_required"
         );
     }
 }

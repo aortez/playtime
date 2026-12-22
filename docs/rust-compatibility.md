@@ -2342,3 +2342,11 @@ incomplete. The scripted mission now expects a camera veto on the original
 unpinned route. Its replay has four maps and three sweeps. Start a fresh
 session for the new Mouse prompt. Live motion, controller budgets, archived
 records and goldens are unchanged. See [Mouse spatial tools](mouse.md).
+
+## MouseV1 camera pan limit (2026-12-22)
+
+The live client and simulator now clamp pan to ±90° to match the Pi.
+Simulated floor inspection requests use reachable angles or report
+`visual_turn_required` when part of the route is out of view. Start a fresh
+Mouse session for the updated tool descriptions. Archived exposures retain
+their recorded angles.

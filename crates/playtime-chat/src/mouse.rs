@@ -31,8 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROFILE: &str = "mouse-rover-v1";
 const MAX_NOTES_BYTES: usize = 16 * 1024;
-const PAN_MIN_DEG: f64 = -120.0;
-const PAN_MAX_DEG: f64 = 120.0;
+// Match moused's cable-safe pan limits for commands and simulated exposures.
+const PAN_MIN_DEG: f64 = -90.0;
+const PAN_MAX_DEG: f64 = 90.0;
 const TILT_MIN_DEG: f64 = -20.0;
 const TILT_MAX_DEG: f64 = 45.0;
 const STEP_DIST_MIN_M: f64 = 0.05;

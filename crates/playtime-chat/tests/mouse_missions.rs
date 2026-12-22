@@ -13,6 +13,15 @@ async fn scripted_sim_mission() -> playtime_chat::Result<()> {
     let html = replay?;
     assert_eq!(html.matches("data:image/png;base64,").count(), 13);
     let actions = report["actions"].as_array().unwrap();
+    let floor = actions
+        .iter()
+        .find(|a| a["tool"] == "panorama" && a["arguments"]["tilt_deg"] == -20.)
+        .unwrap();
+    assert_eq!(
+        floor["arguments"]["angles_deg"],
+        serde_json::json!([0, 60, 90])
+    );
+    assert_eq!(floor["result"]["frames"][2]["pan_deg"], 90.);
     assert_eq!(actions[3]["result"]["reason"], "visual_obstacle");
     assert_eq!(
         report["control"]["result"]["reason"],

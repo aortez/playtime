@@ -187,7 +187,9 @@ of those kept looking and hit the log limit before replying. After adding a
 stopping cue to the Mouse prompt, all three fresh sessions measured the box,
 inspected the missing right-hand view, settled at A after a 1.76 m detour,
 observed all three markers and replied. No run in these groups reported
-simulated contact. These repeats used one room and one model.
+simulated contact. These repeats used one room and one model. The recorded
+trials predate the Pi's narrower pan limit. The scripted regression now
+inspects the detour at 0°, +60° and +90° with a tilt of −20°.
 
 ## What the model receives
 
@@ -223,7 +225,9 @@ any others. Every pin participates in path checks.
   requests require an idle supervisor, explicit motion permission and a
   confirmed disconnected tether. Charging and full estimates veto motion.
   Check both `ok` and `settled` before claiming arrival.
-* `look` and `panorama` prefer the Pi's `estimated_settle_ms`, falling back
+* `look` and `panorama` clamp pan to ±90° on both targets to match the Pi's
+  cable limit. A simulated route beyond the visible floor requires a turn
+  and fresh inspection. Both tools prefer the Pi's `estimated_settle_ms`, falling back
   to the sum of absolute axis travel. After settling, the adapter discards
   the first cached JPEG. Where a frame sequence is available, it requires a
   newer frame. On older servers without sequence numbers freshness is

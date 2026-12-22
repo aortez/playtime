@@ -21,7 +21,7 @@
         "properties": {
           "pan_deg": {
             "type": "number",
-            "description": "Optional horizontal gimbal pan angle in degrees (-120 to +120, negative=left, positive=right). Omit to keep current pan."
+            "description": "Optional horizontal gimbal pan angle in degrees (-90 to +90, negative=left, positive=right). Omit to keep current pan."
           },
           "tilt_deg": {
             "type": "number",
@@ -47,7 +47,7 @@
             },
             "minItems": 1,
             "maxItems": 3,
-            "description": "Pan angles in degrees (-120 to +120). Defaults to [-60, 0, 60]."
+            "description": "Pan angles in degrees (-90 to +90). Defaults to [-60, 0, 60]."
           },
           "tilt_deg": {
             "type": "number",

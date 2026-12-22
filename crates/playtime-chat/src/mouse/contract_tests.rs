@@ -139,7 +139,7 @@ async fn gimbal_uses_server_timing_and_a_new_frame() {
         reply(
             "POST /gimbal",
             json!({
-                "ok":true,"gimbal":{"pan_deg":60,"tilt_deg":5},"estimated_settle_ms":20
+                "ok":true,"gimbal":{"pan_deg":90,"tilt_deg":5},"estimated_settle_ms":20
             }),
         ),
         frame(11),
@@ -147,12 +147,13 @@ async fn gimbal_uses_server_timing_and_a_new_frame() {
         frame(12),
     ])
     .await;
-    let v = call(&mut ws, "look", json!({"pan_deg":60,"tilt_deg":5})).await;
+    let v = call(&mut ws, "look", json!({"pan_deg":120,"tilt_deg":5})).await;
+    assert_eq!(v["pan_deg"], 90.);
     assert_eq!(v["settle_ms"], 20, "{v}");
     assert_eq!(v["width"], 64);
     assert_eq!(
         server.await.unwrap()[0],
-        json!({"pan_deg":60.,"tilt_deg":5.})
+        json!({"pan_deg":90.,"tilt_deg":5.})
     );
 }
 
@@ -324,11 +325,12 @@ async fn locate_is_read_only_and_uses_the_requested_exposure() {
     let pano = call(
         &mut ws,
         "panorama",
-        json!({"angles_deg":[-90,0,90],"tilt_deg":-15}),
+        json!({"angles_deg":[-120,0,120],"tilt_deg":-15}),
     )
     .await;
     assert_eq!(pano["gimbal_recentered"], true);
     for (i, side) in [(0, -1.), (2, 1.)] {
+        assert_eq!(pano["frames"][i]["pan_deg"], side * 90.);
         let p = call(
             &mut ws,
             "locate_object",
@@ -527,7 +529,7 @@ async fn hidden_side_needs_a_measured_footprint_even_with_clear_waypoints() {
     let pano = call(
         &mut ws,
         "panorama",
-        json!({"angles_deg":[0,60,120],"tilt_deg":-20}),
+        json!({"angles_deg":[0,60,90],"tilt_deg":-20}),
     )
     .await;
     // This path misses the front edge by 29.5 cm. Its last segment would
