@@ -42,9 +42,21 @@ fn references(body: &str) -> Vec<String> {
     found
 }
 
+// The loopback server sends the whole reply at once. A per-character burst
+// for a report can fill the 256-event frontend queue on a slow writer and
+// cancel a helper before the lead can verify its claims. Keep streaming
+// multiple deltas while testing orchestration independently of disk speed.
+const CHARS_PER_DELTA: usize = 16;
+
 fn tool_call_stream(step: usize, name: &str, arguments: &Value) -> Vec<u8> {
     let mut stream = strata::Stream::new();
-    stream.named("function_call", name, &arguments.to_string(), "completed");
+    stream.named_with_delta_chars(
+        "function_call",
+        name,
+        &arguments.to_string(),
+        "completed",
+        CHARS_PER_DELTA,
+    );
     for item in stream
         .events
         .iter_mut()
@@ -60,7 +72,7 @@ fn tool_call_stream(step: usize, name: &str, arguments: &Value) -> Vec<u8> {
 
 fn answer_stream(text: &str) -> Vec<u8> {
     let mut stream = strata::Stream::new();
-    stream.item("message", text, "completed");
+    stream.named_with_delta_chars("message", "", text, "completed", CHARS_PER_DELTA);
     stream.terminal("completed");
     stream.bytes()
 }
