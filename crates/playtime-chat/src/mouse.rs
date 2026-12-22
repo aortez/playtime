@@ -32,6 +32,7 @@ const STEP_ANGLE_MAX_DEG: f64 = 90.0;
 #[derive(Clone, Debug)]
 pub struct SimMouseConfig {
     pub charging: bool,
+    pub tether_state: String,
     pub battery_v: f64,
     pub forward_clearance_m: f64,
 }
@@ -40,6 +41,7 @@ impl Default for SimMouseConfig {
     fn default() -> Self {
         Self {
             charging: true,
+            tether_state: "connected".into(),
             battery_v: 12.18,
             forward_clearance_m: 0.72,
         }
@@ -55,6 +57,7 @@ pub enum MouseTarget {
 #[derive(Clone, Debug)]
 struct SimState {
     charging: bool,
+    tether_state: String,
     battery_v: f64,
     forward_clearance_m: f64,
     pan_deg: f64,
@@ -96,6 +99,7 @@ impl MouseWorkspace {
             MouseTarget::Simulated(cfg) => {
                 let state = SimState {
                     charging: cfg.charging,
+                    tether_state: cfg.tether_state.clone(),
                     battery_v: cfg.battery_v,
                     forward_clearance_m: cfg.forward_clearance_m,
                     pan_deg: 0.0,
@@ -146,7 +150,7 @@ impl MouseWorkspace {
             }
         };
         let motion = if self.allow_motion {
-            "Bounded wheel steps are armed via --allow-motion, but are still strictly refused unless live vitals report power_state == 'discharging'."
+            "Bounded wheel steps are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
         } else {
             "Motion is disarmed (stationary inspection mode); `step` is refused."
         };
@@ -247,19 +251,29 @@ impl MouseWorkspace {
         match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
                 let status = self.live_get_json("/status", deadline, cancel).await?;
-                let power_state = status["power"]["state"].as_str().unwrap_or("unknown");
+                let charging_estimate = status["power"]["state"].as_str().unwrap_or("unknown");
+                let tether_state = status["power"]["tether_state"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let tether_source = status["power"]["tether_source"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let on_charger = matches!(charging_estimate, "charging" | "full");
                 Ok(json!({
                     "ok": true,
                     "source": "live",
                     "battery_v": status["power"]["v_volts"],
-                    "power_state": power_state,
                     "battery_level": status["power"]["level"],
-                    "charger_cord_likely_attached": power_state == "charging" || power_state == "full",
-                    "bus_power_w": status["esp32"]["power_w"],
-                    "bus_current_a": status["esp32"]["current_a"],
+                    "charging_estimate": charging_estimate,
+                    "charging_estimate_note": "inferred from voltage trend, not a direct charger-current sensor",
+                    "tether_state": tether_state,
+                    "tether_source": tether_source,
+                    "bus_load_w": status["esp32"]["power_w"],
+                    "bus_load_a": status["esp32"]["current_a"],
+                    "bus_load_note": "electrical load consumption on the DC-DC branch, not battery charging current",
                     "cycle_duration_s": status["power"]["cycle_duration_s"],
-                    "cycle_wh": status["power"]["cycle_wh"],
-                    "cycle_ah": status["power"]["cycle_ah"],
+                    "cycle_load_wh": status["power"]["cycle_wh"],
+                    "cycle_load_ah": status["power"]["cycle_ah"],
                     "cpu_temp_c": status["host"]["cpu_temp_c"],
                     "gimbal_pan_deg": status["motion"]["gimbal"]["pan_deg"],
                     "gimbal_tilt_deg": status["motion"]["gimbal"]["tilt_deg"],
@@ -267,12 +281,12 @@ impl MouseWorkspace {
                     "forward_coverage_ok": status["motion"]["lidar"]["forward_coverage_ok"],
                     "reflex_veto": status["motion"]["lidar"]["reflex_veto"],
                     "motion_mode": status["motion"]["mode"],
-                    "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && power_state == "discharging",
+                    "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
                 }))
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
-                let power_state = if sim.charging {
+                let charging_estimate = if sim.charging {
                     "charging"
                 } else {
                     "discharging"
@@ -281,14 +295,17 @@ impl MouseWorkspace {
                     "ok": true,
                     "source": "simulated",
                     "battery_v": sim.battery_v,
-                    "power_state": power_state,
                     "battery_level": "ok",
-                    "charger_cord_likely_attached": sim.charging,
-                    "bus_power_w": 5.6,
-                    "bus_current_a": 0.46,
+                    "charging_estimate": charging_estimate,
+                    "charging_estimate_note": "inferred from voltage trend, not a direct charger-current sensor",
+                    "tether_state": sim.tether_state,
+                    "tether_source": "simulated",
+                    "bus_load_w": 5.6,
+                    "bus_load_a": 0.46,
+                    "bus_load_note": "electrical load consumption on the DC-DC branch, not battery charging current",
                     "cycle_duration_s": 1200,
-                    "cycle_wh": 1.85,
-                    "cycle_ah": 0.15,
+                    "cycle_load_wh": 1.85,
+                    "cycle_load_ah": 0.15,
                     "cpu_temp_c": 46.5,
                     "gimbal_pan_deg": sim.pan_deg,
                     "gimbal_tilt_deg": sim.tilt_deg,
@@ -296,7 +313,7 @@ impl MouseWorkspace {
                     "forward_coverage_ok": true,
                     "reflex_veto": false,
                     "motion_mode": "idle",
-                    "motion_armed": self.allow_motion && !sim.charging,
+                    "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
                 }))
             }
@@ -610,16 +627,20 @@ impl MouseWorkspace {
                 "message": "Motion is disarmed in this session. Relaunch with --allow-motion only when Mouse is unplugged in clear space.",
             }));
         }
-        // Always re-verify live power state before commanding any wheel motion.
+        // Always re-verify live tether & charging status before commanding any wheel motion.
         let vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
-        let power_state = vitals["power_state"].as_str().unwrap_or("unknown");
-        if power_state != "discharging" {
+        let charging_estimate = vitals["charging_estimate"].as_str().unwrap_or("unknown");
+        let tether_state = vitals["tether_state"].as_str().unwrap_or("unknown");
+        if tether_state != "disconnected" || matches!(charging_estimate, "charging" | "full") {
             return Ok(json!({
                 "ok": false,
                 "vetoed": true,
-                "reason": "charger_attached_or_unverified",
-                "power_state": power_state,
-                "message": format!("Refusing wheel motion because power_state is '{power_state}' (must be 'discharging' to guarantee the charger cord is unplugged)."),
+                "reason": "tether_not_disconnected",
+                "tether_state": tether_state,
+                "charging_estimate": charging_estimate,
+                "message": format!(
+                    "Refusing wheel motion because tether_state is '{tether_state}' and charging_estimate is '{charging_estimate}' (tether_state must be explicitly 'disconnected')."
+                ),
             }));
         }
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -999,7 +1020,34 @@ mod tests {
             panic!("expected tool result");
         };
         assert_eq!(step_veto["vetoed"], true);
-        assert_eq!(step_veto["reason"], "charger_attached_or_unverified");
+        assert_eq!(step_veto["reason"], "tether_not_disconnected");
+
+        // Discharging estimate with UNKNOWN tether MUST ALSO veto step!
+        let mut unknown_tether_ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "unknown".into(),
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+        let Outcome::Tool(unknown_veto) = unknown_tether_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "forward", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(unknown_veto["vetoed"], true);
+        assert_eq!(unknown_veto["reason"], "tether_not_disconnected");
 
         // Look left vs right returns distinct valid PNGs.
         let Outcome::ToolWithImages {
@@ -1034,10 +1082,11 @@ mod tests {
         };
         assert_ne!(left_imgs[0].sha256, right_imgs[0].sha256);
 
-        // Unplugged rover with allow_motion=true permits bounded forward step.
+        // Unplugged rover with explicit tether_state=disconnected and allow_motion=true permits bounded forward step.
         let mut free_ws = MouseWorkspace::open(
             MouseTarget::Simulated(SimMouseConfig {
                 charging: false,
+                tether_state: "disconnected".into(),
                 ..Default::default()
             }),
             true,

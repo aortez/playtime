@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Read live rover vitals: battery voltage, power_state (charging, full, discharging), charger cord status, bus watts, cycle duration/energy, gimbal pan/tilt, CPU temperature, forward LiDAR clearance, and whether motion is armed.",
+      "description": "Read live rover vitals: measured battery voltage, battery level, measured DC-DC electrical load watts, inferred charging_estimate, separate physical tether_state (connected, disconnected, unknown), gimbal pan/tilt, CPU temperature, forward LiDAR clearance, and whether motion is armed.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -106,7 +106,7 @@
     "type": "function",
     "function": {
       "name": "step",
-      "description": "Execute one bounded supervised wheel move (forward or pivot). Strictly refused unless motion is armed AND live vitals confirm the charger cord is unplugged.",
+      "description": "Execute one bounded supervised wheel move (forward or pivot). Strictly refused unless motion is armed AND live vitals confirm tether_state == 'disconnected' and charging_estimate is not charging/full.",
       "parameters": {
         "type": "object",
         "properties": {

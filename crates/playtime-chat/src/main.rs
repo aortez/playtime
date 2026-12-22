@@ -463,6 +463,11 @@ async fn main_run(mut args: Args) -> Result<i32> {
         } else {
             playtime_chat::mouse::MouseTarget::Simulated(playtime_chat::mouse::SimMouseConfig {
                 charging: !args.mouse_sim_unplugged,
+                tether_state: if args.mouse_sim_unplugged {
+                    "disconnected".into()
+                } else {
+                    "connected".into()
+                },
                 ..Default::default()
             })
         };
