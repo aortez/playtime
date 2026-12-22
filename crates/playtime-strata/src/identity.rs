@@ -104,10 +104,15 @@ const BASALT_RELEASES: [(&str, &str, &str); 5] = [
 ];
 
 /// Each reviewed llama.cpp release, by its tag, the commit it names, and its reviewed backend.
-const LLAMA_SERVER_RELEASES: [(&str, &str, &str); 2] = [
+const LLAMA_SERVER_RELEASES: [(&str, &str, &str); 3] = [
     ("v1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28", "cpu"),
     ("b13465", "42d85ab2dbb15e92b62028d8a2857da30c64ce54", "cuda"),
+    ("b13598", "a1798caa4710c4e0a59bdad63f2e8aae69e1b65f", "cuda"),
 ];
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Stable fields of the server's metadata, excluding activity and process age.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -130,6 +135,10 @@ pub struct Identity {
     /// metadata. Strata and Basalt locks omit it, so their bytes are unchanged.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub server: Value,
+    /// Whether the locked server advertises vision/image input capability.
+    /// Omitted when false so historical text-only lock fingerprints stay stable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vision: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -221,12 +230,13 @@ impl Identity {
                 json!({"shared":settings["shared"],"defaults":settings["defaults"]})
             },
             server: Value::Null,
+            vision: props["modalities"]["vision"] == true,
         })
     }
 
     /// llama-server's identity from its /props, /slots and /v1/models. Only a
-    /// loaded, awake, single-model, text-only server with read-only properties
-    /// qualifies.
+    /// loaded, awake, single-model server (text-only or vision-enabled, never
+    /// audio) with read-only properties qualifies.
     pub fn inspect_llama(props: &Value, slots: &Value, models: &Value) -> Result<Self> {
         let error = || {
             Failure::new(
@@ -249,11 +259,20 @@ impl Identity {
             .ok_or_else(error)?;
         let defaults = props["default_generation_settings"]["params"].clone();
         let listed = models["data"].as_array().ok_or_else(error)?;
+        let modalities = props["modalities"].as_object().ok_or_else(error)?;
+        let vision = match (
+            modalities.get("vision").and_then(Value::as_bool),
+            modalities.get("video").and_then(Value::as_bool),
+            modalities.get("audio").and_then(Value::as_bool),
+        ) {
+            (Some(false), Some(false), Some(false)) => false,
+            (Some(true), Some(_), Some(false)) => true,
+            _ => return Err(error()),
+        };
         if props["is_sleeping"] != false
             || parallel != 1
             || !defaults.is_object()
             || !props["chat_template_caps"].is_object()
-            || props["modalities"] != json!({"vision":false, "video":false, "audio":false})
             || props["endpoint_props"] != false
             || props["endpoint_slots"] != true
             || slots.as_array().is_none_or(|s| s.len() as u64 != parallel)
@@ -289,6 +308,7 @@ impl Identity {
             template_capabilities: props["chat_template_caps"].clone(),
             shared_settings: Value::Null,
             server: Value::Object(server),
+            vision,
         })
     }
 }

@@ -21,6 +21,7 @@ pub struct ConversationTurn {
     pub input: String,
     pub previous: Option<ConversationCheckpoint>,
     pub summary_override: Option<String>,
+    pub images: Vec<crate::ImageAttachment>,
 }
 
 impl ConversationTurn {
@@ -29,11 +30,17 @@ impl ConversationTurn {
             input,
             previous,
             summary_override: None,
+            images: Vec::new(),
         }
     }
 
     pub fn with_summary_override(mut self, summary_override: Option<String>) -> Self {
         self.summary_override = summary_override;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::ImageAttachment>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -89,7 +96,10 @@ impl ConversationConfig {
         if !matches!(self.schema_version, 1 | 2)
             || (self.schema_version == 1 && self.execution.workshop.is_none())
             || (self.schema_version == 2
-                && self.execution.tool_profile == crate::execution::ToolProfile::HostV1
+                && matches!(
+                    self.execution.tool_profile,
+                    crate::execution::ToolProfile::HostV1 | crate::execution::ToolProfile::MouseV1
+                )
                 && self.execution.workshop.is_some())
             || self.instructions.trim().is_empty()
             || self.instructions.len() > MAX_USER_BYTES
@@ -189,9 +199,10 @@ impl ConversationConfig {
                     && !self.execution.tool_profile.is_workshop(),
                 parameters: self.execution.controller_parameters(),
                 protocol: self.instructions.clone(),
-                prompt: saved
-                    .map_or(input, |s| s.history.root[1]["content"].as_str().unwrap())
-                    .into(),
+                prompt: saved.map_or_else(
+                    || input.to_owned(),
+                    |s| crate::media::render_content_for_summary(&s.history.root[1]["content"]),
+                ),
                 inventory: self.inventory.clone(),
                 settings: self.compaction.clone(),
             }),

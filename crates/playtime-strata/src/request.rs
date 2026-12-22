@@ -110,11 +110,34 @@ impl Settings {
     }
 }
 
+/// One validated text or multimodal content payload.
+enum Content<'a> {
+    Text(&'a str),
+    Parts(Vec<Part<'a>>),
+}
+
+enum Part<'a> {
+    Text(&'a str),
+    Image {
+        media_type: &'a str,
+        data_base64: &'a str,
+    },
+}
+
+impl Content<'_> {
+    fn has_images(&self) -> bool {
+        match self {
+            Self::Text(_) => false,
+            Self::Parts(parts) => parts.iter().any(|p| matches!(p, Part::Image { .. })),
+        }
+    }
+}
+
 /// One validated message of a normalized conversation.
 enum Turn<'a> {
-    Text {
+    Message {
         role: &'a str,
-        content: &'a str,
+        content: Content<'a>,
     },
     Assistant {
         thinking: &'a str,
@@ -123,13 +146,50 @@ enum Turn<'a> {
     },
     Result {
         call_id: String,
-        output: &'a str,
+        output: Content<'a>,
     },
 }
 struct Call<'a> {
     id: String,
     name: &'a str,
     arguments: String,
+}
+
+fn parse_content<'a>(value: &'a Value, allow_images: bool) -> Result<Content<'a>> {
+    if let Some(text) = value.as_str() {
+        return Ok(Content::Text(text));
+    }
+    if !allow_images {
+        return Err(invalid());
+    }
+    let items = value.as_array().ok_or_else(invalid)?;
+    if items.is_empty() {
+        return Err(invalid());
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        match item["type"].as_str() {
+            Some("text") => {
+                let text = item["text"].as_str().ok_or_else(invalid)?;
+                parts.push(Part::Text(text));
+            }
+            Some("image") => {
+                let media_type = item["media_type"].as_str().ok_or_else(invalid)?;
+                let data_base64 = item["data_base64"].as_str().ok_or_else(invalid)?;
+                if !matches!(media_type, "image/jpeg" | "image/png" | "image/webp")
+                    || data_base64.is_empty()
+                {
+                    return Err(invalid());
+                }
+                parts.push(Part::Image {
+                    media_type,
+                    data_base64,
+                });
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(Content::Parts(parts))
 }
 
 fn invalid() -> Failure {
@@ -151,9 +211,13 @@ fn conversation(request: &ModelRequest) -> Result<Vec<Turn<'_>>> {
             return Err(invalid());
         }
         match role {
-            "system" | "user" | "developer" => {
-                let content = message["content"].as_str().ok_or_else(invalid)?;
-                turns.push(Turn::Text { role, content });
+            "system" | "developer" => {
+                let content = parse_content(&message["content"], false)?;
+                turns.push(Turn::Message { role, content });
+            }
+            "user" => {
+                let content = parse_content(&message["content"], true)?;
+                turns.push(Turn::Message { role, content });
             }
             "assistant" => {
                 let thinking = match message.get("thinking") {
@@ -206,7 +270,7 @@ fn conversation(request: &ModelRequest) -> Result<Vec<Turn<'_>>> {
                 if message["tool_name"] != name {
                     return Err(invalid());
                 }
-                let output = message["content"].as_str().ok_or_else(invalid)?;
+                let output = parse_content(&message["content"], true)?;
                 turns.push(Turn::Result { call_id, output });
             }
             _ => return Err(invalid()),
@@ -264,6 +328,21 @@ pub fn encode_request(
         ));
     }
     let turns = conversation(request)?;
+    let has_images = turns.iter().any(|turn| match turn {
+        Turn::Message { content, .. } => content.has_images(),
+        Turn::Result { output, .. } => output.has_images(),
+        Turn::Assistant { .. } => false,
+    });
+    if has_images
+        && lock.identity.service == Service::LlamaServer
+        && (!lock.identity.vision
+            || lock.identity.template_capabilities["supports_typed_content"] != true)
+    {
+        return Err(Failure::new(
+            FailureKind::Request,
+            "the locked llama-server does not support multimodal image inputs",
+        ));
+    }
     let functions = functions(request)?;
     let settings = &lock.settings;
     let thinking = if request.purpose == RequestPurpose::Compaction {
@@ -288,6 +367,48 @@ pub fn encode_request(
     Ok(bytes)
 }
 
+fn encode_responses_content(content: &Content<'_>) -> Value {
+    match content {
+        Content::Text(text) => json!(text),
+        Content::Parts(parts) => Value::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    Part::Text(text) => json!({"type": "input_text", "text": text}),
+                    Part::Image {
+                        media_type,
+                        data_base64,
+                    } => json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{media_type};base64,{data_base64}"),
+                    }),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn encode_chat_content(content: &Content<'_>) -> Value {
+    match content {
+        Content::Text(text) => json!(text),
+        Content::Parts(parts) => Value::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    Part::Text(text) => json!({"type": "text", "text": text}),
+                    Part::Image {
+                        media_type,
+                        data_base64,
+                    } => json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{media_type};base64,{data_base64}")},
+                    }),
+                })
+                .collect(),
+        ),
+    }
+}
+
 fn responses_body(
     request: &ModelRequest,
     lock: &ModelLock,
@@ -298,8 +419,12 @@ fn responses_body(
     let mut input = Vec::new();
     for turn in turns {
         match turn {
-            Turn::Text { role, content } => {
-                input.push(json!({"type":"message", "role":role, "content":content}));
+            Turn::Message { role, content } => {
+                input.push(json!({
+                    "type": "message",
+                    "role": role,
+                    "content": encode_responses_content(content),
+                }));
             }
             Turn::Assistant {
                 thinking,
@@ -318,9 +443,11 @@ fn responses_body(
                 }
             }
             Turn::Result { call_id, output } => {
-                input.push(
-                    json!({"type":"function_call_output", "call_id":call_id, "output":output}),
-                );
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": encode_responses_content(output),
+                }));
             }
         }
     }
@@ -373,11 +500,11 @@ fn chat_body(
     let mut messages = Vec::new();
     for turn in turns {
         messages.push(match turn {
-            Turn::Text { role, content } => {
+            Turn::Message { role, content } => {
                 if *role == "developer" {
                     return Err(invalid());
                 }
-                json!({"role":role, "content":content})
+                json!({"role": role, "content": encode_chat_content(content)})
             }
             Turn::Assistant {
                 thinking,
@@ -400,7 +527,7 @@ fn chat_body(
                 message
             }
             Turn::Result { call_id, output } => {
-                json!({"role":"tool", "tool_call_id":call_id, "content":output})
+                json!({"role": "tool", "tool_call_id": call_id, "content": encode_chat_content(output)})
             }
         });
     }

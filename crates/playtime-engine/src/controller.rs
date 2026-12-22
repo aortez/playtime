@@ -235,11 +235,13 @@ impl<I: IdSource> Controller<I> {
         {
             return Err(InvalidValue("a follow-up needs a new turn identity"));
         }
+        crate::media::validate_images(&turn.images)?;
         let runtime = config.runtime(&turn.input, turn.previous.as_ref())?;
         let policy = Policy::chat(
             runtime.compaction.as_ref().unwrap(),
             turn.previous.as_ref().map(|s| &s.history),
             &turn.input,
+            &turn.images,
             turn.summary_override.as_deref(),
         )?;
         Self::configured(
@@ -642,7 +644,10 @@ impl<I: IdSource> Controller<I> {
                         | Outcome::ModelError(_)
                         | Outcome::ModelParseError { .. }
                 )
-                | (EffectKind::Tool(_), Outcome::Tool(_))
+                | (
+                    EffectKind::Tool(_),
+                    Outcome::Tool(_) | Outcome::ToolWithImages { .. }
+                )
                 | (EffectKind::Snapshot { .. }, Outcome::Snapshot(_))
                 | (EffectKind::PublishCheckpoint(_), Outcome::Published)
                 | (EffectKind::Cleanup, Outcome::Cleaned(_))
@@ -1759,9 +1764,18 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
     }
 
     fn tool_result(&mut self, original: Value) {
+        self.tool_result_with_images(original, Vec::new());
+    }
+
+    fn tool_result_with_images(&mut self, original: Value, images: Vec<crate::ImageAttachment>) {
         let tool = self.tool.take().expect("one active tool");
         if !original.is_object() {
             self.diagnostic("workshop returned a non-object tool result");
+            self.stop(StopReason::InfrastructureFailure);
+            return;
+        }
+        if let Err(error) = crate::media::validate_images(&images) {
+            self.diagnostic(error.0);
             self.stop(StopReason::InfrastructureFailure);
             return;
         }
@@ -1826,17 +1840,23 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
         let mut identity = self.request_identity();
         identity.effect_id = tool.effect_id.and_then(NonZeroU64::new);
         identity.tool_request_sequence = NonZeroU64::new(tool.request_sequence);
-        let sequence = self.emit_bound(
-            "tool_result",
-            json!({"name": tool.request.name,
+        let mut event = json!({"name": tool.request.name,
             "request_sequence": tool.request_sequence, "result": result,
-            "unabridged_result": if result != original { Some(&original) } else { None }}),
-            identity,
-        );
+            "unabridged_result": if result != original { Some(&original) } else { None }});
+        if !images.is_empty() {
+            event["images"] = json!(
+                images
+                    .iter()
+                    .map(crate::ImageAttachment::metadata_json)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let sequence = self.emit_bound("tool_result", event, identity);
         self.policy.tool_result(
             &tool.request,
             &original,
             &result,
+            &images,
             crate::policy::ToolResultSource {
                 request_sequence: tool.request_sequence,
                 result_sequence: sequence,
@@ -1925,6 +1945,9 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
                 },
             ) => self.model_error_with_usage(ModelFailure::Parse(detail), Some(generated_tokens)),
             (EffectKind::Tool(_), Outcome::Tool(result)) => self.tool_result(result),
+            (EffectKind::Tool(_), Outcome::ToolWithImages { result, images }) => {
+                self.tool_result_with_images(result, images)
+            }
             (EffectKind::Snapshot { .. }, Outcome::Snapshot(mut snapshot)) => {
                 self.active = false;
                 self.control(ControlFact::SessionClosed {

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     compaction::{CompactionSettings, work_reserve},
-    context::{calibrated_tokens, encoded_size},
+    context::{calibrated_tokens, context_size, context_weight, encoded_size},
 };
 
 pub use crate::context::{Calibration, ContextWindow};
@@ -179,10 +179,11 @@ impl ContextPolicy {
         self.summary_fits(input)
     }
 
-    /// Encoded bytes of these initial messages with the tools. Until a model reply
-    /// calibrates the context, `initial_fits` counts each byte as a token.
+    /// Encoded size of these initial messages with the tools. Until a model reply
+    /// calibrates the context, `initial_fits` counts each text byte as a token and
+    /// each image at its declared token budget.
     pub fn initial_size(&self, messages: &[Value]) -> u64 {
-        encoded_size(&json!({"messages":messages, "tools":self.tools}))
+        context_weight(&json!({"messages":messages, "tools":self.tools}))
     }
 
     /// `initial_fits` admits an initial size under this bound, which leaves room for
@@ -293,7 +294,7 @@ impl ContextPolicy {
         };
         Plan::Summarize(SummaryPlan {
             older_exchanges: chosen_older,
-            before_bytes: encoded_size(&json!({"messages":messages,"tools":self.tools})),
+            before_bytes: context_weight(&json!({"messages":messages,"tools":self.tools})),
             before_messages: messages,
             messages: summary_messages,
             work,
@@ -321,8 +322,11 @@ impl ContextPolicy {
         calibration: Option<Calibration>,
         has_more_older: bool,
     ) -> Result<Replacement, InvalidValue> {
-        let input_bytes = encoded_size(&json!({"messages":messages,"tools":self.tools}));
-        let (input_tokens, basis) = calibrated_tokens(input_bytes, calibration);
+        let (text_bytes, image_tokens) =
+            context_size(&json!({"messages":messages,"tools":self.tools}));
+        let input_bytes = text_bytes.saturating_add(image_tokens);
+        let (text_tokens, basis) = calibrated_tokens(text_bytes, calibration);
+        let input_tokens = text_tokens.saturating_add(image_tokens);
         let projected_tokens = input_tokens.saturating_add(self.limits.tokens_per_call.get());
         if input_bytes >= before_bytes
             || (!has_more_older

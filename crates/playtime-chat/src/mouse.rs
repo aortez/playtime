@@ -1,0 +1,1308 @@
+//! Embodied Mouse rover adapter (`ToolProfile::MouseV1`) for Playtime's
+//! compacting chat harness. Supports both live HTTP supervision against
+//! `moused` and a deterministic in-process simulated rover for repeatable
+//! multimodal experiments.
+
+// draw and landmarks are the portable Mouse renderer, versioned here so a
+// standalone Playtime checkout can run the offline missions. See docs/mouse.md.
+mod contact;
+#[cfg(test)]
+mod contract_tests;
+mod draw;
+mod inspection;
+mod landmarks;
+mod sim;
+mod spatial;
+use crate::{Result, runtime::Effects};
+use landmarks::{Landmark, MapPose, Point, SpatialMap};
+use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+pub const PROFILE: &str = "mouse-rover-v1";
+const MAX_NOTES_BYTES: usize = 16 * 1024;
+// Match moused's cable-safe pan limits for commands and simulated exposures.
+const PAN_MIN_DEG: f64 = -90.0;
+const PAN_MAX_DEG: f64 = 90.0;
+const TILT_MIN_DEG: f64 = -20.0;
+const TILT_MAX_DEG: f64 = 45.0;
+const STEP_DIST_MIN_M: f64 = 0.05;
+const STEP_DIST_MAX_M: f64 = 0.25;
+const STEP_ANGLE_MIN_DEG: f64 = -90.0;
+const STEP_ANGLE_MAX_DEG: f64 = 90.0;
+
+#[derive(Clone, Debug)]
+pub struct SimMouseConfig {
+    pub charging: bool,
+    pub tether_state: String,
+    pub battery_v: f64,
+    pub forward_clearance_m: f64,
+}
+
+impl Default for SimMouseConfig {
+    fn default() -> Self {
+        Self {
+            charging: true,
+            tether_state: "connected".into(),
+            battery_v: 12.18,
+            forward_clearance_m: 0.72,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum MouseTarget {
+    Live { base_url: String },
+    Simulated(SimMouseConfig),
+}
+
+#[derive(Clone, Debug)]
+struct SimState {
+    charging: bool,
+    tether_state: String,
+    battery_v: f64,
+    forward_clearance_m: f64,
+    screen_y: f64,
+    sectors: [Option<f64>; 24],
+    pan_deg: f64,
+    tilt_deg: f64,
+    pose: MapPose,
+    trail: Vec<Point>,
+    pins: Vec<Landmark>,
+    cells: Vec<u8>,
+    revision: u64,
+    steps_executed: u64,
+    frame_id: u64,
+    frames: Vec<sim::Exposure>,
+    inspection: inspection::Inspection,
+}
+
+pub struct MouseWorkspace {
+    target: MouseTarget,
+    http: Option<reqwest::Client>,
+    sim: Option<SimState>,
+    allow_motion: bool,
+    notes_path: PathBuf,
+    motion_dispatched: bool,
+    mission: String,
+    recent: std::collections::VecDeque<Value>,
+    offered: Option<SpatialMap>,
+}
+
+impl MouseWorkspace {
+    pub fn open(target: MouseTarget, allow_motion: bool, notes_path: PathBuf) -> Result<Self> {
+        let (target, http, sim) = match target {
+            MouseTarget::Live { base_url } => {
+                let normalized = normalize_rover_url(&base_url)?;
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .http1_only()
+                    .connect_timeout(Duration::from_secs(5))
+                    .build()?;
+                (
+                    MouseTarget::Live {
+                        base_url: normalized,
+                    },
+                    Some(client),
+                    None,
+                )
+            }
+            MouseTarget::Simulated(cfg) => {
+                let mut state = SimState {
+                    charging: cfg.charging,
+                    tether_state: cfg.tether_state.clone(),
+                    battery_v: cfg.battery_v,
+                    forward_clearance_m: cfg.forward_clearance_m,
+                    screen_y: cfg.forward_clearance_m,
+                    sectors: [None; 24],
+                    pan_deg: 0.0,
+                    tilt_deg: 0.0,
+                    pose: MapPose::default(),
+                    trail: vec![Point::default()],
+                    pins: vec![],
+                    cells: vec![],
+                    revision: 1,
+                    steps_executed: 0,
+                    frame_id: 0,
+                    frames: vec![],
+                    inspection: Default::default(),
+                };
+                state.scan();
+                (MouseTarget::Simulated(cfg), None, Some(state))
+            }
+        };
+        Ok(Self {
+            target,
+            http,
+            sim,
+            allow_motion,
+            notes_path,
+            motion_dispatched: false,
+            mission: String::new(),
+            recent: Default::default(),
+            offered: None,
+        })
+    }
+
+    pub fn set_mission(&mut self, prompt: &str) {
+        self.mission = prompt.chars().take(1024).collect();
+    }
+
+    pub fn binding(&self) -> Value {
+        let target = match &self.target {
+            MouseTarget::Live { base_url } => json!({"kind": "live", "base_url": base_url}),
+            MouseTarget::Simulated(cfg) => json!({
+                "kind": "simulated",
+                "charging": cfg.charging,
+                "tether_state": cfg.tether_state,
+                "battery_v": cfg.battery_v,
+                "forward_clearance_m": cfg.forward_clearance_m,
+            }),
+        };
+        json!({
+            "profile": PROFILE,
+            "target": target,
+            "allow_motion": self.allow_motion,
+            "notes_path": self.notes_path,
+        })
+    }
+
+    pub fn inventory(&self) -> String {
+        let mode = match &self.target {
+            MouseTarget::Live { base_url } => {
+                format!("Live Mouse rover HTTP supervisor at {base_url}.")
+            }
+            MouseTarget::Simulated(_) => {
+                "Deterministic simulated Mouse rover for offline multimodal experiments.".into()
+            }
+        };
+        let motion = if self.allow_motion {
+            "Bounded step, move_path and navigate_to_viewpoint requests are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
+        } else {
+            "Motion is disarmed (stationary inspection mode); all wheel requests are refused."
+        };
+        format!(
+            "{mode} {motion} Available tools: get_vitals, look, panorama, locate_object, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, stop. Persistent notes live at {}.",
+            self.notes_path.display()
+        )
+    }
+
+    pub fn target_label(&self) -> String {
+        match &self.target {
+            MouseTarget::Live { base_url } => format!("live ({base_url})"),
+            MouseTarget::Simulated(cfg) => format!(
+                "simulated ({})",
+                if cfg.charging {
+                    "charging"
+                } else {
+                    "unplugged"
+                }
+            ),
+        }
+    }
+
+    async fn check_ready(&self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
+        match &self.target {
+            MouseTarget::Live { .. } => {
+                let _ = self.live_get_json("/status", deadline, cancel).await?;
+                Ok(())
+            }
+            MouseTarget::Simulated(_) => Ok(()),
+        }
+    }
+
+    async fn live_get_json(
+        &self,
+        path: &str,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let bytes = self.live_get_bytes(path, deadline, cancel).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn live_get_bytes(
+        &self,
+        path: &str,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return Err("live_get_bytes called in simulated mode".into());
+        };
+        let client = self.http.as_ref().ok_or("missing HTTP client")?;
+        let url = format!("{base_url}{path}");
+        let fut = async {
+            let resp = client.get(&url).send().await?;
+            let status = resp.status();
+            let body = resp.bytes().await?;
+            if !status.is_success() {
+                return Err(format!("GET {path} returned HTTP {status}").into());
+            }
+            Ok::<Vec<u8>, crate::Error>(body.to_vec())
+        };
+        bounded(deadline, &cancel, fut).await
+    }
+
+    async fn live_post_json(
+        &self,
+        path: &str,
+        payload: Option<&Value>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return Err("live_post_json called in simulated mode".into());
+        };
+        let client = self.http.as_ref().ok_or("missing HTTP client")?;
+        let url = format!("{base_url}{path}");
+        let fut = async {
+            let mut req = client.post(&url);
+            if let Some(body) = payload {
+                req = req.json(body);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if matches!(path, "/step" | "/path") && status.is_client_error() {
+                // The supervisor explicitly declined this request. A /stop here
+                // could interrupt somebody else's already active command.
+                let reason = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                return Ok(
+                    json!({"ok":false,"vetoed":true,"reason":"supervisor_rejected",
+                    "status":status.as_u16(),"error":reason["error"]}),
+                );
+            }
+            if !status.is_success() {
+                return Err(format!("POST {path} returned HTTP {status}: {text}").into());
+            }
+            Ok::<Value, crate::Error>(
+                serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})),
+            )
+        };
+        bounded(deadline, &cancel, fut).await
+    }
+
+    async fn fetch_vitals(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+        match (&self.target, &self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                let status = self.live_get_json("/status", deadline, cancel).await?;
+                let charging_estimate = status["power"]["state"].as_str().unwrap_or("unknown");
+                let tether_state = status["power"]["tether_state"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let tether_source = status["power"]["tether_source"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let on_charger = matches!(charging_estimate, "charging" | "full");
+                Ok(json!({
+                    "ok": true,
+                    "source": "live",
+                    "battery_v": status["power"]["v_volts"],
+                    "battery_level": status["power"]["level"],
+                    "charging_estimate": charging_estimate,
+                    "charging_estimate_note": "inferred from voltage trend, not a direct charger-current sensor",
+                    "tether_state": tether_state,
+                    "tether_source": tether_source,
+                    "bus_load_w": status["esp32"]["power_w"],
+                    "bus_load_a": status["esp32"]["current_a"],
+                    "bus_load_note": "electrical load consumption on the DC-DC branch, not battery charging current",
+                    "cycle_duration_s": status["power"]["cycle_duration_s"],
+                    "cycle_load_wh": status["power"]["cycle_wh"],
+                    "cycle_load_ah": status["power"]["cycle_ah"],
+                    "cpu_temp_c": status["host"]["cpu_temp_c"],
+                    "gimbal_pan_deg": status["motion"]["gimbal"]["pan_deg"],
+                    "gimbal_tilt_deg": status["motion"]["gimbal"]["tilt_deg"],
+                    "forward_clearance_m": status["motion"]["lidar"]["forward_clearance_m"],
+                    "forward_coverage_ok": status["motion"]["lidar"]["forward_coverage_ok"],
+                    "reflex_veto": status["motion"]["lidar"]["reflex_veto"],
+                    "motion_mode": status["motion"]["mode"],
+                    "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
+                    "allow_motion_flag": self.allow_motion,
+                }))
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => {
+                let charging_estimate = if sim.charging {
+                    "charging"
+                } else {
+                    "discharging"
+                };
+                Ok(json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "battery_v": sim.battery_v,
+                    "battery_level": "ok",
+                    "charging_estimate": charging_estimate,
+                    "charging_estimate_note": "inferred from voltage trend, not a direct charger-current sensor",
+                    "tether_state": sim.tether_state,
+                    "tether_source": "simulated",
+                    "bus_load_w": 5.6,
+                    "bus_load_a": 0.46,
+                    "bus_load_note": "electrical load consumption on the DC-DC branch, not battery charging current",
+                    "cycle_duration_s": 1200,
+                    "cycle_load_wh": 1.85,
+                    "cycle_load_ah": 0.15,
+                    "cpu_temp_c": 46.5,
+                    "gimbal_pan_deg": sim.pan_deg,
+                    "gimbal_tilt_deg": sim.tilt_deg,
+                    "forward_clearance_m": sim.forward_clearance_m,
+                    "forward_coverage_ok": true,
+                    "reflex_veto": sim.forward_clearance_m < 0.25,
+                    "motion_mode": "idle",
+                    "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
+                    "allow_motion_flag": self.allow_motion,
+                }))
+            }
+            _ => Err("inconsistent mouse workspace state".into()),
+        }
+    }
+
+    async fn point_camera(
+        &self,
+        pan: Option<f64>,
+        tilt: Option<f64>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(f64, f64, u64)> {
+        let cur = self
+            .live_get_json("/motion", deadline, cancel.clone())
+            .await?;
+        let old = gimbal_pose(&cur)?;
+        if pan.is_none() && tilt.is_none() {
+            return Ok((old.0, old.1, 0));
+        }
+        let cmd = json!({"pan_deg":pan.unwrap_or(old.0).clamp(PAN_MIN_DEG,PAN_MAX_DEG),
+                        "tilt_deg":tilt.unwrap_or(old.1).clamp(TILT_MIN_DEG,TILT_MAX_DEG)});
+        let resp = self
+            .live_post_json("/gimbal", Some(&cmd), deadline, cancel.clone())
+            .await?;
+        let pos = gimbal_pose(&resp)?;
+        let ms = settle_ms(old, pos, resp["estimated_settle_ms"].as_u64());
+        if ms > 10000 {
+            return Err("invalid gimbal settle estimate".into());
+        }
+        bounded(deadline, &cancel, async {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        })
+        .await?;
+        Ok((pos.0, pos.1, ms))
+    }
+
+    // The first JPEG can be from the stream cache, even once the servo is still.
+    async fn fresh_frame(&self, deadline: Instant, cancel: CancellationToken) -> Result<Vec<u8>> {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return Err("camera requires live target".into());
+        };
+        let client = self.http.as_ref().ok_or("missing HTTP client")?;
+        bounded(deadline, &cancel, async {
+            let mut previous = None;
+            for attempt in 0..5 {
+                let resp = client
+                    .get(format!("{base_url}/snapshot.jpg"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let seq = resp
+                    .headers()
+                    .get("x-frame-seq")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                let bytes = resp.bytes().await?;
+                if attempt != 0
+                    && (previous.is_none() || seq.zip(previous).is_some_and(|(a, b)| a > b))
+                {
+                    if jpeg_dimensions(&bytes).is_none() {
+                        return Err("invalid camera JPEG".into());
+                    }
+                    return Ok(bytes.to_vec());
+                }
+                previous = previous.or(seq);
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+            Err("camera returned a stale frame after settling".into())
+        })
+        .await
+    }
+
+    async fn capture_view(
+        &mut self,
+        pan_deg: Option<f64>,
+        tilt_deg: Option<f64>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<(Value, ImageAttachment)> {
+        match &self.target {
+            MouseTarget::Live { .. } => {
+                let (actual_pan, actual_tilt, wait_ms) = self
+                    .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
+                    .await?;
+                let jpeg = self.fresh_frame(deadline, cancel).await?;
+                let (w, h) = jpeg_dimensions(&jpeg)
+                    .map(|(w, h)| (Some(w), Some(h)))
+                    .unwrap_or((None, None));
+                let label = format!("pan={actual_pan:+.0}deg tilt={actual_tilt:+.0}deg");
+                let img = ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label))
+                    .map_err(|e| e.0)?;
+                let meta = json!({
+                    "ok": true,
+                    "source": "live",
+                    "pan_deg": actual_pan,
+                    "tilt_deg": actual_tilt,
+                    "settle_ms":wait_ms,
+                    "width": w,
+                    "height": h,
+                    "bytes": jpeg.len(),
+                    "sha256": img.sha256,
+                });
+                Ok((meta, img))
+            }
+            MouseTarget::Simulated(_) => {
+                let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
+                if let Some(p) = pan_deg {
+                    sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
+                }
+                if let Some(t) = tilt_deg {
+                    sim.tilt_deg = t.clamp(TILT_MIN_DEG, TILT_MAX_DEG);
+                }
+                let pan = sim.pan_deg;
+                let tilt = sim.tilt_deg;
+                let frame = sim.optics();
+                let png = sim.camera(frame)?;
+                sim.frame_id += 1;
+                let id = sim.frame_id;
+                let label = format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}");
+                let img = ImageAttachment::from_bytes(
+                    "image/png",
+                    &png,
+                    Some(sim::CAM_W),
+                    Some(sim::CAM_H),
+                    Some(label),
+                )
+                .map_err(|e| e.0)?;
+                let pixels = tiny_skia::Pixmap::decode_png(&png)?;
+                let edges = sim.inspection.observe(id, frame, &pixels);
+                let meta = json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "frame_id":id,
+                    "floor_edges_px":edges,
+                    "pan_deg": pan,
+                    "tilt_deg": tilt,
+                    "width": sim::CAM_W,
+                    "height": sim::CAM_H,
+                    "bytes": png.len(),
+                    "sha256": img.sha256,
+                });
+
+                sim.frames.push(sim::Exposure { id, frame, png });
+                Ok((meta, img))
+            }
+        }
+    }
+
+    pub async fn execute_tool(
+        &mut self,
+        request: &ToolRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Outcome {
+        if cancel.is_cancelled() || deadline <= Instant::now() {
+            return Outcome::Tool(
+                json!({"ok":false,"error":"mouse tool cancelled or deadline expired"}),
+            );
+        }
+        if matches!(request.name.as_str(), "look" | "panorama")
+            && let Some(sim) = &mut self.sim
+        {
+            sim.frames.clear();
+        }
+        let res = match request.name.as_str() {
+            "locate_object" => Ok(Outcome::Tool(self.locate_object(&request.arguments))),
+            "get_vitals" => self.fetch_vitals(deadline, cancel).await.map(Outcome::Tool),
+            "look" => {
+                let pan = request.arguments.get("pan_deg").and_then(Value::as_f64);
+                let tilt = request.arguments.get("tilt_deg").and_then(Value::as_f64);
+                self.capture_view(pan, tilt, deadline, cancel)
+                    .await
+                    .map(|(meta, img)| Outcome::ToolWithImages {
+                        result: meta,
+                        images: vec![img],
+                    })
+            }
+            "panorama" => {
+                self.tool_panorama(&request.arguments, deadline, cancel)
+                    .await
+            }
+            "get_map_state" => self
+                .tool_map_state(deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "get_map_image" => self.map_image(deadline, cancel).await,
+            "record_landmark" => self
+                .record_landmark(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "move_path" | "navigate_to_viewpoint" => self
+                .path_tool(request, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
+            "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
+            "step" => self
+                .tool_step(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "stop" => self.tool_stop(deadline, cancel).await.map(Outcome::Tool),
+            other => Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": format!("unknown mouse tool: {other}"),
+            }))),
+        };
+        // Never retry an ambiguous POST. Attempt a prompt stop even on
+        // cancellation. The normal session cleanup will retry a failed stop.
+        if self.motion_dispatched
+            && res.is_err()
+            && matches!(
+                request.name.as_str(),
+                "move_path" | "step" | "navigate_to_viewpoint"
+            )
+        {
+            let _ = self.cleanup(Instant::now() + Duration::from_secs(1)).await;
+        }
+        let outcome = match res {
+            Ok(outcome) => outcome,
+            Err(error) => Outcome::Tool(json!({
+                "ok": false,
+                "error": error.to_string(),
+            })),
+        };
+        self.remember(request, &outcome);
+        outcome
+    }
+
+    async fn tool_panorama(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let angles: Vec<f64> = match args.get("angles_deg").and_then(Value::as_array) {
+            Some(list) if !list.is_empty() => list
+                .iter()
+                .take(3)
+                .filter_map(Value::as_f64)
+                .map(|a| a.clamp(PAN_MIN_DEG, PAN_MAX_DEG))
+                .collect(),
+            _ => vec![-60.0, 0.0, 60.0],
+        };
+        if angles.is_empty() {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": "angles_deg must contain 1 to 3 finite numbers",
+            })));
+        }
+        let tilt = args
+            .get("tilt_deg")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(TILT_MIN_DEG, TILT_MAX_DEG);
+        let mut frames = Vec::with_capacity(angles.len());
+        let mut images = Vec::with_capacity(angles.len());
+        let sweep = async {
+            for angle in angles {
+                let (meta, img) = self
+                    .capture_view(Some(angle), Some(tilt), deadline, cancel.clone())
+                    .await?;
+                frames.push(meta);
+                images.push(img);
+            }
+            Ok::<(), crate::Error>(())
+        }
+        .await;
+        let centered = if let Some(sim) = &mut self.sim {
+            sim.pan_deg = 0.;
+            sim.tilt_deg = 0.;
+            true
+        } else {
+            self.point_camera(Some(0.), Some(0.), deadline, cancel)
+                .await
+                .is_ok()
+        };
+        sweep?;
+        Ok(Outcome::ToolWithImages {
+            result: json!({
+                "ok": true,
+                "frame_count": frames.len(),
+                "frames": frames,
+                "gimbal_recentered": centered,
+            }),
+            images,
+        })
+    }
+
+    async fn tool_map_state(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+        match (&self.target, &self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                let status = self.live_get_json("/status", deadline, cancel).await?;
+                Ok(json!({
+                    "ok": true,
+                    "source": "live",
+                    "lidar": status["motion"]["lidar"],
+                    "lidar_age_ms": status["motion"]["lidar_age_ms"],
+                    "telemetry_age_ms": status["motion"]["telemetry_age_ms"],
+                    "gimbal": status["motion"]["gimbal"],
+                    "mode": status["motion"]["mode"],
+                    "last_step": status["motion"]["last_step"].as_object().map(|s|json!({
+                        "step_id":s.get("step_id"),"move":s.get("move_spec"),"stop_reason":s.get("stop_reason"),
+                        "settled":s.get("settled_at_rest"),"travel_cm":s.get("travel_cm"),"gyro_deg":s.get("gyro_deg")
+                    })),
+                    "odometer_cm": {
+                        "left": status["last_telemetry"]["odl_cm"],
+                        "right": status["last_telemetry"]["odr_cm"],
+                    },
+                    "encoder_ticks": {
+                        "left": status["esp32"]["ticks_l"],
+                        "right": status["esp32"]["ticks_r"],
+                    },
+                }))
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "pose": sim.pose,
+                "lidar": {
+                    "forward_clearance_m": sim.forward_clearance_m,
+                    "forward_coverage_ok": true,
+                    "reflex_veto": sim.forward_clearance_m < 0.25,
+                },
+                "gimbal": {"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg},
+                "steps_executed": sim.steps_executed,
+                "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
+            })),
+            _ => Err("inconsistent mouse workspace state".into()),
+        }
+    }
+
+    fn tool_read_notes(&self) -> Value {
+        match fs::read_to_string(&self.notes_path) {
+            Ok(content) => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "exists": true,
+                "bytes": content.len(),
+                "content": content,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "exists": false,
+                "bytes": 0,
+                "content": "",
+            }),
+            Err(e) => json!({
+                "ok": false,
+                "error": format!("failed to read notes: {e}"),
+            }),
+        }
+    }
+
+    fn tool_update_notes(&self, args: &Value) -> Value {
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return json!({"ok": false, "error": "missing string field 'content'"});
+        };
+        if content.len() > MAX_NOTES_BYTES {
+            return json!({
+                "ok": false,
+                "error": format!("notes exceed {MAX_NOTES_BYTES} byte limit"),
+            });
+        }
+        if let Some(parent) = self.notes_path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            return json!({"ok": false, "error": format!("failed to create notes dir: {e}")});
+        }
+        match write_atomic(&self.notes_path, content.as_bytes()) {
+            Ok(()) => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "bytes_written": content.len(),
+            }),
+            Err(e) => json!({"ok": false, "error": format!("failed to write notes: {e}")}),
+        }
+    }
+
+    async fn tool_step(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if !self.allow_motion {
+            return Ok(json!({"ok":false,"reason":"motion_disabled","vetoed":true}));
+        }
+        let vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(reason) = self.motion_veto(&vitals) {
+            return Ok(reason);
+        }
+        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+        let move_spec = match kind {
+            "forward" => {
+                let Some(dist) = args.get("distance_m").and_then(Value::as_f64) else {
+                    return Ok(json!({"ok": false, "error": "forward step requires distance_m"}));
+                };
+                if !dist.is_finite() || !(STEP_DIST_MIN_M..=STEP_DIST_MAX_M).contains(&dist) {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("distance_m must be between {STEP_DIST_MIN_M} and {STEP_DIST_MAX_M}"),
+                    }));
+                }
+                format!("forward:{dist:.3}")
+            }
+            "pivot" => {
+                let Some(angle) = args.get("angle_deg").and_then(Value::as_f64) else {
+                    return Ok(json!({"ok": false, "error": "pivot step requires angle_deg"}));
+                };
+                if !angle.is_finite()
+                    || angle.abs() < 5.0
+                    || !(STEP_ANGLE_MIN_DEG..=STEP_ANGLE_MAX_DEG).contains(&angle)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "angle_deg must be within [-90, -5] or [5, 90]",
+                    }));
+                }
+                format!("pivot:{angle:.1}")
+            }
+            _ => {
+                return Ok(json!({"ok": false, "error": "kind must be 'forward' or 'pivot'"}));
+            }
+        };
+
+        self.offered = None;
+        if let Some(sim) = self.sim.as_mut() {
+            if kind == "pivot" {
+                return Ok(sim.pivot(args["angle_deg"].as_f64().unwrap()));
+            }
+            return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
+        }
+        self.dispatch_motion("/step", json!({"move":move_spec}), deadline, cancel)
+            .await
+    }
+
+    async fn tool_stop(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+        match &self.target {
+            MouseTarget::Live { .. } => {
+                let resp = self.live_post_json("/stop", None, deadline, cancel).await?;
+                self.motion_dispatched = false;
+                Ok(json!({"ok": true, "response": resp}))
+            }
+            MouseTarget::Simulated(_) => {
+                Ok(json!({"ok": true, "source": "simulated", "stopped": true}))
+            }
+        }
+    }
+
+    pub async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        let mut residuals = Vec::new();
+        if matches!(self.target, MouseTarget::Live { .. }) && self.motion_dispatched {
+            let stop_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            if let Err(error) = self
+                .live_post_json("/stop", None, stop_deadline, CancellationToken::new())
+                .await
+            {
+                residuals.push(format!("mouse emergency stop failed: {error}"));
+            } else {
+                self.motion_dispatched = false;
+            }
+        }
+        residuals
+    }
+}
+
+pub struct MouseEffects<M> {
+    pub inner: M,
+    pub workspace: Arc<Mutex<MouseWorkspace>>,
+}
+
+#[async_trait::async_trait]
+impl<M: Effects> Effects for MouseEffects<M> {
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        deadline: Instant,
+        cancel: CancellationToken,
+        chunks: mpsc::Sender<Value>,
+    ) -> Outcome {
+        match &effect.kind {
+            EffectKind::StartWorkspace => {
+                let ws = self.workspace.lock().await;
+                match ws.check_ready(deadline, cancel).await {
+                    Ok(()) => Outcome::WorkspaceStarted,
+                    Err(error) => Outcome::Failed(format!("mouse rover unreachable: {error}")),
+                }
+            }
+            EffectKind::Tool(request) => {
+                let mut ws = self.workspace.lock().await;
+                ws.execute_tool(request, deadline, cancel).await
+            }
+            EffectKind::Cleanup => Outcome::Cleaned(self.cleanup(deadline).await),
+            _ => self.inner.execute(effect, deadline, cancel, chunks).await,
+        }
+    }
+
+    async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        let mut residuals = self.workspace.lock().await.cleanup(deadline).await;
+        residuals.extend(self.inner.cleanup(deadline).await);
+        residuals
+    }
+}
+
+fn gimbal_pose(resp: &Value) -> Result<(f64, f64)> {
+    let g = resp.get("gimbal").unwrap_or(resp);
+    Ok((
+        g["pan_deg"].as_f64().ok_or("missing gimbal pan")?,
+        g["tilt_deg"].as_f64().ok_or("missing gimbal tilt")?,
+    ))
+}
+
+fn settle_ms(old: (f64, f64), new: (f64, f64), estimate: Option<u64>) -> u64 {
+    let delta = (new.0 - old.0).abs() + (new.1 - old.1).abs();
+    estimate.filter(|x| *x > 0).unwrap_or_else(|| {
+        if delta < 1. {
+            150
+        } else {
+            (720. + 6.5 * delta).ceil() as u64
+        }
+    })
+}
+
+async fn bounded<T>(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("mouse tool cancelled".into()),
+        _ = tokio::time::sleep_until(deadline) => Err("mouse tool deadline expired".into()),
+        result = future => result,
+    }
+}
+
+fn normalize_rover_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme)?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("mouse URL must be a plain http://host:port address".into());
+    }
+    Ok(with_scheme)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+/// Extract JPEG (width, height) from SOF0/SOF1/SOF2 markers.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if len < 2 || i + len > bytes.len() {
+            break;
+        }
+        if matches!(marker, 0xC0..=0xC3) && len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime;
+    use playtime_core::{CommonLimits, RunMode, Sha256Digest, StopReason};
+    use playtime_engine::{
+        ModelResponse, ToolPolicy,
+        chat::ConversationConfig,
+        compaction::CompactionSettings,
+        execution::{ExecutionConfig, ToolProfile},
+    };
+    use playtime_harness::Session;
+    use std::collections::VecDeque;
+
+    struct ScriptedModel {
+        replies: VecDeque<ModelResponse>,
+        seen_requests: Vec<playtime_engine::ModelRequest>,
+    }
+
+    #[async_trait::async_trait]
+    impl Effects for ScriptedModel {
+        async fn execute(
+            &mut self,
+            effect: &Effect,
+            _deadline: Instant,
+            _cancel: CancellationToken,
+            _chunks: mpsc::Sender<Value>,
+        ) -> Outcome {
+            let EffectKind::Model(req) = &effect.kind else {
+                return Outcome::Failed("unexpected non-model effect".into());
+            };
+            self.seen_requests.push(req.clone());
+            let response = self.replies.pop_front().expect("scripted reply");
+            let finish = if response.message["tool_calls"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+            {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            Outcome::ModelCompleted {
+                response,
+                finish_reason: finish.into(),
+            }
+        }
+        async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    #[tokio::test]
+    async fn simulated_mouse_enforces_charger_veto_and_returns_distinct_pan_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-unit-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("mouse-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        // Charging rover with allow_motion=true MUST still veto step.
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: true,
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+        let Outcome::Tool(step_veto) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "forward", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(step_veto["vetoed"], true);
+        assert_eq!(step_veto["reason"], "tether_not_disconnected");
+
+        // Discharging estimate with UNKNOWN tether MUST ALSO veto step!
+        let mut unknown_tether_ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "unknown".into(),
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+        let Outcome::Tool(unknown_veto) = unknown_tether_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "forward", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(unknown_veto["vetoed"], true);
+        assert_eq!(unknown_veto["reason"], "tether_not_disconnected");
+
+        // Look left vs right returns distinct valid PNGs.
+        let Outcome::ToolWithImages {
+            images: left_imgs, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({"pan_deg": -60.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected ToolWithImages");
+        };
+        let Outcome::ToolWithImages {
+            images: right_imgs, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({"pan_deg": 60.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected ToolWithImages");
+        };
+        assert_ne!(left_imgs[0].sha256, right_imgs[0].sha256);
+
+        // Even when unplugged and armed, translations need a near-floor view.
+        let mut free_ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            }),
+            true,
+            notes,
+        )
+        .unwrap();
+        let request = ToolRequest {
+            name: "step".into(),
+            arguments: json!({"kind":"forward","distance_m":0.15}),
+        };
+        let Outcome::Tool(parked) = free_ws
+            .execute_tool(&request, deadline, cancel.clone())
+            .await
+        else {
+            panic!()
+        };
+        assert_eq!(parked["reason"], "visual_inspection_required");
+        let _ = free_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "panorama".into(),
+                    arguments: parked["arguments"].clone(),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(moved) = free_ws.execute_tool(&request, deadline, cancel).await else {
+            panic!("expected tool result");
+        };
+        assert_eq!(moved["ok"], true);
+        assert_eq!(moved["settled"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mouse_harness_runs_multimodal_turn_and_persists_resumable_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-session-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let session_dir = dir.join("session");
+        let notes = dir.join("mouse-notes.md");
+        let ws = Arc::new(Mutex::new(
+            MouseWorkspace::open(
+                MouseTarget::Simulated(SimMouseConfig::default()),
+                false,
+                notes.clone(),
+            )
+            .unwrap(),
+        ));
+        let config = ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("1".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.mouse_instructions(),
+            inventory: ws.lock().await.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::MouseV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 42,
+                limits: CommonLimits {
+                    wall_seconds: 120.try_into().unwrap(),
+                    generated_tokens: 4096.try_into().unwrap(),
+                    tokens_per_call: 512.try_into().unwrap(),
+                    context_tokens: 32768.try_into().unwrap(),
+                    model_seconds: 60.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 512.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        let session = Session::create(&session_dir, config.clone()).unwrap();
+        let scripted = ScriptedModel {
+            replies: VecDeque::from([
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "get_vitals", "arguments": {}}},
+                            {"function": {"name": "look", "arguments": {"pan_deg": 0.0}}},
+                            {"function": {"name": "get_map_image", "arguments": {}}}
+                        ]
+                    }),
+                    done: true,
+                    generated_tokens: Some(25),
+                    prompt_tokens: Some(400),
+                },
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "update_notes", "arguments": {"content": "# Room\n- Charging on dock; red box ahead."}}}
+                        ]
+                    }),
+                    done: true,
+                    generated_tokens: Some(20),
+                    prompt_tokens: Some(1600),
+                },
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "I am charging at 12.18V and see a red box ahead; I have updated my notes."
+                    }),
+                    done: true,
+                    generated_tokens: Some(24),
+                    prompt_tokens: Some(1700),
+                },
+            ]),
+            seen_requests: Vec::new(),
+        };
+        let effects = Arc::new(Mutex::new(MouseEffects {
+            inner: scripted,
+            workspace: ws,
+        }));
+        let (tx, _rx) = runtime::events();
+        let completed = runtime::run_turn(
+            session,
+            "Check your vitals, look ahead, and save a note.".into(),
+            effects.clone(),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.result.reason, StopReason::AgentFinished);
+        assert!(completed.session.is_some());
+        assert!(
+            fs::read_to_string(&notes)
+                .unwrap()
+                .contains("red box ahead")
+        );
+        // Verify the model received the multimodal image part from `look`.
+        let guard = effects.lock().await;
+        let second_req = &guard.inner.seen_requests[1];
+        let look_msg = second_req
+            .messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_name"] == "look")
+            .expect("look tool message");
+        assert_eq!(look_msg["content"][1]["type"], "image");
+        assert_eq!(look_msg["content"][1]["media_type"], "image/png");
+        let map = second_req
+            .messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_name"] == "get_map_image")
+            .expect("map tool message");
+        assert_eq!(map["content"][1]["media_type"], "image/png");
+        assert!(
+            map["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("experience")
+        );
+        for name in [
+            "get_map_image",
+            "locate_object",
+            "record_landmark",
+            "move_path",
+            "navigate_to_viewpoint",
+        ] {
+            assert!(
+                ToolProfile::MouseV1
+                    .tools(false)
+                    .iter()
+                    .any(|t| t["function"]["name"] == name)
+            );
+        }
+        drop(guard);
+        drop(completed.session);
+        // Reopen the saved session cleanly from disk to verify checkpoint integrity.
+        let reopened = Session::open(&session_dir, &config).unwrap();
+        assert!(reopened.checkpoint().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

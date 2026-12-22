@@ -390,6 +390,13 @@ def verify_llama(root, expected_host, full=False):
             if digest["sha256"] != lib["sha256"] or digest["size"] != lib["size"]:
                 raise RuntimeError(f"CUDA llama-server library differs from its build record: {lib['path']}")
             artifacts.append(digest)
+    if "--mmproj" in argv:
+        mmproj = Path(argv[argv.index("--mmproj") + 1])
+        if not mmproj.is_absolute():
+            raise RuntimeError("llama-server's multimodal projector must be an absolute path")
+        if "mmproj" in record and mmproj != Path(record["mmproj"]):
+            raise RuntimeError("owned llama-server mmproj differs from its session record")
+        artifacts.append(hashes.hash_file(mmproj, reusable=True))
     if "--model-draft" in argv:
         draft = Path(argv[argv.index("--model-draft") + 1])
         if not draft.is_absolute():

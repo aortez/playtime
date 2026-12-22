@@ -1,0 +1,648 @@
+//! Spatial tools for the Mouse profile. Candidates belong to the snapshot presented to the model.
+use super::*;
+use landmarks::{FREE, OCCUPIED, UNKNOWN, Viewpoint};
+use serde::{Deserialize, Serialize};
+
+pub(super) const CLEARANCE: f64 = 0.145 + 0.022;
+pub(super) const KEEP_OUT_MARGIN: f64 = 0.095; // Allow for the Pi's corner blending radius.
+pub(super) const FOV: f64 = 68.; // Approximate horizontal camera angle, pending lens calibration.
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(deny_unknown_fields)]
+struct Waypoint {
+    dx_m: f64,
+    dy_m: f64,
+}
+impl Waypoint {
+    fn world(self, p: MapPose) -> Point {
+        p.world(self.dx_m, self.dy_m)
+    }
+}
+fn validate_path(path: &[Waypoint]) -> Result<()> {
+    if !(1..=12).contains(&path.len()) {
+        return Err("expected 1 to 12 waypoints".into());
+    }
+    let mut prev = (0., 0.);
+    let mut len = 0.;
+    for pt in path {
+        let dist = (pt.dx_m - prev.0).hypot(pt.dy_m - prev.1);
+        if !dist.is_finite() || dist < 0.05 || pt.dx_m.hypot(pt.dy_m) > 1.2 {
+            return Err(
+                "each segment must be at least 0.05 m and within 1.2 m of the start".into(),
+            );
+        }
+        len += dist;
+        prev = (pt.dx_m, pt.dy_m);
+    }
+    if len > 2.4 {
+        return Err("path exceeds 2.4 m".into());
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+struct PiGrid {
+    cols: usize,
+    rows: usize,
+    min_x_m: f64,
+    min_y_m: f64,
+    cell_m: f64,
+    cells: String,
+}
+#[derive(Deserialize)]
+struct PiMap {
+    revision: u64,
+    pose: MapPose,
+    trail: Vec<Point>,
+    grid: PiGrid,
+    landmarks: Vec<PiPin>,
+}
+#[derive(Deserialize)]
+struct PiPin {
+    name: String,
+    x_m: f64,
+    y_m: f64,
+    low_obstacle: bool,
+    #[serde(default)]
+    kind: String,
+    radius_m: f64,
+}
+#[derive(Deserialize)]
+struct PiViews {
+    revision: u64,
+    pose: MapPose,
+    viewpoints: Vec<PiView>,
+}
+#[derive(Deserialize)]
+struct PiView {
+    id: String,
+    pose: MapPose,
+    path_world: Vec<[f64; 2]>,
+    predicted_unknown_m2: f64,
+}
+
+fn yaw_error(a: f64, b: f64) -> f64 {
+    (a - b + 180.).rem_euclid(360.) - 180.
+}
+
+fn pi_map(m: PiMap, v: PiViews, pan_deg: f64) -> Result<SpatialMap> {
+    if m.revision != v.revision
+        || m.pose.position.distance(v.pose.position) > 0.01
+        || yaw_error(m.pose.heading_deg, v.pose.heading_deg).abs() > 1.0
+    {
+        return Err("map changed during capture".into());
+    }
+    let g = m.grid;
+    let cells = g
+        .cells
+        .bytes()
+        .map(|ch| match ch {
+            b'?' => Ok(UNKNOWN),
+            b'.' => Ok(FREE),
+            b'#' => Ok(OCCUPIED),
+            _ => Err("invalid occupancy cell"),
+        })
+        .collect::<std::result::Result<Vec<u8>, _>>()?;
+    let map = SpatialMap {
+        revision: m.revision,
+        pose: m.pose,
+        pan_deg,
+        camera_fov_deg: FOV,
+        min_x_m: g.min_x_m,
+        min_y_m: g.min_y_m,
+        cell_m: g.cell_m,
+        cols: g.cols,
+        rows: g.rows,
+        cells,
+        trail: m.trail,
+        landmarks: m
+            .landmarks
+            .into_iter()
+            .map(|p| Landmark {
+                label: p.name,
+                position: Point::new(p.x_m, p.y_m),
+                radius_m: p.radius_m,
+                keep_out: p.low_obstacle,
+                visual_only: p.low_obstacle || p.kind == "visual",
+            })
+            .collect(),
+        viewpoints: v
+            .viewpoints
+            .into_iter()
+            .map(|p| Viewpoint {
+                id: p.id,
+                pose: p.pose,
+                path: p
+                    .path_world
+                    .into_iter()
+                    .map(|[x, y]| Point::new(x, y))
+                    .collect(),
+                predicted_new_m2: p.predicted_unknown_m2,
+            })
+            .collect(),
+    };
+    map.validate()?;
+    Ok(map)
+}
+
+fn veto(reason: &str) -> Value {
+    json!({"ok":false,"vetoed":true,"reason":reason})
+}
+enum Route {
+    Pivot(f64),
+    Path(Vec<Waypoint>),
+}
+
+// The same limits drive both what the model sees and what it can request.
+fn candidate_route(m: &SpatialMap, v: &Viewpoint) -> Result<Route> {
+    if v.pose.position.distance(m.pose.position) < 0.05 {
+        let angle = yaw_error(v.pose.heading_deg, m.pose.heading_deg);
+        if !(5.0..=90.).contains(&angle.abs()) {
+            return Err("pivot_exceeds_step_limit".into());
+        }
+        return Ok(Route::Pivot(angle));
+    }
+    if v.path
+        .last()
+        .is_none_or(|p| p.distance(v.pose.position) > 0.04)
+    {
+        return Err("invalid_viewpoint_route".into());
+    }
+    let mut points = Vec::new();
+    for (i, &p) in v.path.iter().enumerate() {
+        if i == 0 && p.distance(m.pose.position) < 0.05 {
+            continue;
+        }
+        let (dx_m, dy_m) = m.pose.local(p);
+        points.push(Waypoint { dx_m, dy_m });
+    }
+    validate_path(&points)?;
+    Ok(Route::Path(points))
+}
+
+fn compact_space(m: &SpatialMap) -> Value {
+    let mut views = Vec::new();
+    for v in &m.viewpoints {
+        let (f, r) = m.pose.local(v.pose.position);
+        let bearing = if f.hypot(r) < 0.05 {
+            yaw_error(v.pose.heading_deg, m.pose.heading_deg)
+        } else {
+            r.atan2(f).to_degrees()
+        };
+        let mut last = m.pose.position;
+        let mut travel = 0.;
+        for &p in &v.path {
+            travel += last.distance(p);
+            last = p;
+        }
+        let problem = candidate_route(m, v).err().map(|e| e.to_string());
+        let pin = m.blocking_pin(&v.path, CLEARANCE + KEEP_OUT_MARGIN);
+        views.push(json!({
+            "id":v.id,"pose":v.pose,"bearing_deg":bearing.round(),
+            "travel_m":(travel*100.).round()/100.,"predicted_new_m2":v.predicted_new_m2,
+            "blocked_by":pin.map(|l|&l.label),"route_error":problem,
+            "route_available":pin.is_none() && problem.is_none()
+        }));
+    }
+    // Keep the text side of each frame bounded even on a fully pinned map.
+    // Every pin remains in the raster and participates in route checks.
+    let shown = m.landmarks.len().min(24);
+    json!({
+        "revision":m.revision,"pose":m.pose,"cell_m":m.cell_m,
+        "camera_pan_deg":m.pan_deg,"approx_horizontal_fov_deg":m.camera_fov_deg,
+        "viewpoints":views,"landmarks":&m.landmarks[..shown],"more_landmarks":m.landmarks.len()-shown,
+        "trail_points":m.trail.len(),
+        "orientation":"Image up is forward. World +X right, +Y forward at 0 deg. Clockwise positive."
+    })
+}
+
+impl MouseWorkspace {
+    async fn get_scene(&self, deadline: Instant, cancel: CancellationToken) -> Result<SpatialMap> {
+        if let Some(sim) = &self.sim {
+            return Ok(sim.map());
+        }
+        let motion = self
+            .live_get_json("/motion", deadline, cancel.clone())
+            .await?;
+        let (pan, _) = gimbal_pose(&motion)?;
+        for _ in 0..3 {
+            let m: PiMap = serde_json::from_value(
+                self.live_get_json("/map?cells=1", deadline, cancel.clone())
+                    .await?,
+            )?;
+            let v: PiViews = serde_json::from_value(
+                self.live_get_json("/viewpoints", deadline, cancel.clone())
+                    .await?,
+            )?;
+            if m.revision == v.revision {
+                return pi_map(m, v, pan);
+            }
+        }
+        Err("map changed during capture, inspect again".into())
+    }
+    pub(super) async fn map_image(
+        &mut self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        let map = self.get_scene(deadline, cancel.clone()).await?;
+        let mut space = compact_space(&map);
+        if let Some(sim) = &self.sim {
+            // Camera coverage changes while stationary, independently of
+            // the map revision. Recheck the actual path again in follow().
+            for (idx, view) in map.viewpoints.iter().enumerate() {
+                let item = &mut space["viewpoints"][idx];
+                if let Some(veto) = sim.inspection.veto(map.pose, &view.path, &map.landmarks) {
+                    item["route_available"] = json!(false);
+                    item["visual_check"] = veto;
+                } else {
+                    item["visual_check"] = json!({"ok":true});
+                }
+            }
+            space["scan_age_ms"] = json!(0);
+            space["sectors_deg_min_m_masked"] = Value::Array(
+                sim.sectors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, minimum)| {
+                        let bearing = if i == 0 { 180 } else { i as i32 * 15 - 180 };
+                        json!([bearing, minimum, minimum.is_none()])
+                    })
+                    .collect(),
+            );
+        } else {
+            let sectors = self
+                .live_get_json("/lidar/sectors", deadline, cancel.clone())
+                .await?;
+            space["scan_age_ms"] = sectors["scan_age_ms"].clone();
+            space["sectors_deg_min_m_masked"] = Value::Array(
+                sectors["sectors"]
+                    .as_array()
+                    .ok_or("invalid sectors")?
+                    .iter()
+                    .take(24)
+                    .map(|s| json!([s["bearing_deg"], s["min_m"], s["masked"]]))
+                    .collect(),
+            );
+        }
+        let rev = map.revision;
+        let (map, png) = bounded(deadline, &cancel, async move {
+            Ok(tokio::task::spawn_blocking(move || {
+                let png = draw::render_png(&map);
+                (map, png)
+            })
+            .await?)
+        })
+        .await?;
+        let img = ImageAttachment::from_bytes(
+            "image/png",
+            &png?,
+            Some(draw::WIDTH),
+            Some(draw::HEIGHT),
+            Some(format!(
+                "Mouse map rev {rev}, forward up, red pins are keep-outs"
+            )),
+        )
+        .map_err(|e| e.0)?;
+        self.offered = Some(map);
+        let result = json!({
+            "ok": true,
+            "body": body,
+            "space": space,
+            "experience": self.recent,
+            "purpose": {"mission": self.mission}
+        });
+        Ok(Outcome::ToolWithImages {
+            result,
+            images: vec![img],
+        })
+    }
+    pub(super) fn remember(&mut self, req: &ToolRequest, outcome: &Outcome) {
+        if !matches!(
+            req.name.as_str(),
+            "step"
+                | "move_path"
+                | "navigate_to_viewpoint"
+                | "stop"
+                | "look"
+                | "panorama"
+                | "locate_object"
+                | "record_landmark"
+        ) {
+            return;
+        }
+        let res = match outcome {
+            Outcome::Tool(v) | Outcome::ToolWithImages { result: v, .. } => v,
+            _ => return,
+        };
+        let result = res
+            .get("stop_reason")
+            .or_else(|| res.get("reason"))
+            .or_else(|| res.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(if res["ok"] == true { "ok" } else { "failed" });
+        let mut item =
+            json!({"tool":req.name,"outcome":result.chars().take(150).collect::<String>()});
+        for k in [
+            "ok",
+            "settled",
+            "step_id",
+            "move",
+            "travel_cm",
+            "gyro_deg",
+            "pose",
+            "pan_deg",
+            "tilt_deg",
+            "blocked_by",
+        ] {
+            if let Some(v) = res.get(k) {
+                item[k] = v.clone();
+            }
+        }
+        for k in ["id", "frame_id", "name", "kind", "angle_deg", "distance_m"] {
+            if let Some(v) = req
+                .arguments
+                .get(k)
+                .filter(|v| v.is_number() || v.as_str().is_some_and(|s| s.len() <= 80))
+            {
+                item[k] = v.clone();
+            }
+        }
+        if self.recent.len() >= 8 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(item);
+    }
+    pub(super) fn motion_veto(&self, v: &Value) -> Option<Value> {
+        if self.motion_dispatched {
+            return Some(veto("previous_motion_unconfirmed"));
+        }
+        if !self.allow_motion {
+            return Some(veto("motion_disabled"));
+        }
+        if v["tether_state"] != "disconnected"
+            || matches!(v["charging_estimate"].as_str(), Some("charging" | "full"))
+        {
+            return Some(
+                json!({"ok":false,"vetoed":true,"reason":"tether_not_disconnected",
+                "tether_state":v["tether_state"],"charging_estimate":v["charging_estimate"]}),
+            );
+        }
+        if v["motion_armed"] != true {
+            return Some(veto("motion_disabled"));
+        }
+        if v["motion_mode"] != "idle" {
+            return Some(veto("motion_busy"));
+        }
+        None
+    }
+
+    pub(super) async fn dispatch_motion(
+        &mut self,
+        endpoint: &str,
+        payload: Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        // One request, no retry on ambiguous response. The same Pi step ID must settle.
+        self.motion_dispatched = true;
+        let resp = self
+            .live_post_json(endpoint, Some(&payload), deadline, cancel.clone())
+            .await?;
+        if resp["vetoed"] == true {
+            self.motion_dispatched = false;
+            return Ok(resp);
+        }
+        let id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
+        loop {
+            bounded(deadline, &cancel, async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(())
+            })
+            .await?;
+            let status = self
+                .live_get_json("/motion", deadline, cancel.clone())
+                .await?;
+            let done = &status["last_step"];
+            if done["step_id"] == id {
+                self.motion_dispatched = false;
+                let success =
+                    done["stop_reason"] == "target_reached" && done["settled_at_rest"] == true;
+                return Ok(json!({"ok":success,"step_id":id,"move":done["move_spec"],
+                    "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
+                    "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]}));
+            }
+            if status["active_step_id"] != id {
+                // Only release responsibility if we can see an idle supervisor
+                // or another identified step. Malformed status needs cleanup.
+                self.motion_dispatched =
+                    status["mode"] != "idle" && !status["active_step_id"].is_u64();
+                return Err(
+                    "step completion unconfirmed, inspect motion state before continuing".into(),
+                );
+            }
+        }
+    }
+
+    /// Project from the latest observation and retain measured footprints
+    /// as camera evidence. This neither writes pins nor arms motion. The
+    /// simulator's object list, scan and current gimbal pose are never queried.
+    pub(super) fn locate_object(&mut self, args: &Value) -> Value {
+        let Some(sim) = &mut self.sim else {
+            return json!({"ok":false,"reason":"uncalibrated_camera"});
+        };
+        let mut project = || -> std::result::Result<Value, &'static str> {
+            let id = args["frame_id"].as_u64().ok_or("missing_frame_id")?;
+            let exposure = sim
+                .frames
+                .iter()
+                .find(|f| f.id == id)
+                .ok_or("stale_or_unknown_frame")?;
+            let frame = exposure.frame;
+            let pixel = |key: &str| args[key].as_f64().ok_or("incomplete_pixel");
+            let a = [pixel("x_px")?, pixel("y_px")?];
+            let raw_a = frame.floor_hit(a[0], a[1])?;
+            if args.get("x2_px").is_none() && args.get("y2_px").is_none() {
+                return Ok(json!({"ok":true,"source":"simulated","frame_id":id,
+                    "assumption":"level floor","contact":raw_a}));
+            }
+            let b = [pixel("x2_px")?, pixel("y2_px")?];
+            let raw_b = frame.floor_hit(b[0], b[1])?;
+            let raw = frame.square(&raw_a, &raw_b)?;
+            let image =
+                tiny_skia::Pixmap::decode_png(&exposure.png).map_err(|_| "invalid_frame")?;
+            let [u, v] = contact::refine_edge(&image, a, b).ok_or("unconfirmed_edge")?;
+            let first = frame.floor_hit(u[0], u[1])?;
+            let second = frame.floor_hit(v[0], v[1])?;
+            let square = frame.square(&first, &second)?;
+            sim.inspection.remember_square(&square);
+            Ok(json!({"ok":true,"source":"simulated","frame_id":id,
+                "assumption":"complete bottom edge of a square on a level floor",
+                "refined_pixels":[u,v],"unrefined_center":raw.center,
+                "contact":first,"contact2":second,"side_m":square.side_m,
+                "suggested_pin":{"x_m":square.center.x_m,"y_m":square.center.y_m,
+                    "radius_m":square.radius_m,"low_obstacle":true}}))
+        };
+        project().unwrap_or_else(|reason| json!({"ok":false,"reason":reason}))
+    }
+
+    pub(super) async fn record_landmark(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let name = args["name"].as_str().ok_or("name required")?.trim();
+        let low = args["low_obstacle"]
+            .as_bool()
+            .ok_or("specify low_obstacle explicitly")?;
+        let radius = args["radius_m"]
+            .as_f64()
+            .ok_or("provide a footprint radius in metres")?;
+        if !(0.04..=0.50).contains(&radius) {
+            return Err("radius_m outside 0.04..0.50".into());
+        }
+        let map = self.get_scene(deadline, cancel.clone()).await?;
+        let pairs = [("dx_m", "dy_m"), ("x_m", "y_m"), ("bearing_deg", "range_m")];
+        let mut inputs = pairs
+            .into_iter()
+            .filter(|(a, b)| !args[a].is_null() || !args[b].is_null());
+        let (a, b) = inputs.next().ok_or("missing landmark position")?;
+        if inputs.next().is_some() {
+            return Err("choose exactly one coordinate pair".into());
+        }
+        let x = args[a].as_f64().ok_or("missing first coordinate")?;
+        let y = args[b].as_f64().ok_or("missing second coordinate")?;
+        let pos = match a {
+            "dx_m" => map.pose.world(x, y),
+            "bearing_deg" if (0.05..=8.).contains(&y) && x.abs() <= 180. => map
+                .pose
+                .world(y * x.to_radians().cos(), y * x.to_radians().sin()),
+            "x_m" => Point::new(x, y),
+            _ => return Err("invalid bearing or distance".into()),
+        };
+        let pin = Landmark {
+            label: name.to_owned(),
+            position: pos,
+            radius_m: radius,
+            keep_out: low,
+            visual_only: true,
+        };
+        pin.validate()?;
+        if map.cell(pos).is_none() {
+            return Err("landmark outside the known map bounds".into());
+        }
+        let existing = map
+            .landmarks
+            .iter()
+            .find(|p| p.label.eq_ignore_ascii_case(name));
+        if existing.is_none() && map.landmarks.len() >= 128 {
+            return Err("landmark store full".into());
+        }
+        if let Some(old) = existing
+            && old.keep_out
+            && (!low || radius < old.radius_m || old.position.distance(pos) > 0.01)
+        {
+            return Err("cannot erase or move a keep-out by reusing its name".into());
+        }
+        let payload = json!({"name":name,"x_m":pos.x_m,"y_m":pos.y_m,"radius_m":radius,"low_obstacle":low,
+            "kind":if low{"low_obstacle"}else{"visual"},
+            "note":args["note"].as_str().unwrap_or("").chars().take(240).collect::<String>()});
+        let result = if let Some(sim) = &mut self.sim {
+            if let Some(p) = sim
+                .pins
+                .iter_mut()
+                .find(|p| p.label.eq_ignore_ascii_case(name))
+            {
+                *p = pin
+            } else {
+                sim.pins.push(pin);
+            }
+            sim.revision += 1;
+            json!({"ok":true,"landmark":payload})
+        } else {
+            self.live_post_json("/landmarks", Some(&payload), deadline, cancel)
+                .await?
+        };
+        self.offered = None;
+        Ok(result)
+    }
+
+    pub(super) async fn path_tool(
+        &mut self,
+        request: &ToolRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if !self.allow_motion {
+            return Ok(veto("motion_disabled"));
+        }
+        let args = &request.arguments;
+        let nav = request.name == "navigate_to_viewpoint";
+        let path = if nav {
+            None
+        } else {
+            let p: Vec<Waypoint> = serde_json::from_value(args["waypoints"].clone())?;
+            validate_path(&p)?;
+            Some(p)
+        };
+        let map = self.get_scene(deadline, cancel.clone()).await?;
+        let path = if let Some(path) = path {
+            path
+        } else {
+            let Some(last) = &self.offered else {
+                return Ok(veto("get_map_image_first"));
+            };
+            if args["revision"].as_u64() != Some(last.revision)
+                || map.revision < last.revision
+                || last.pose.position.distance(map.pose.position) > 0.04
+                || yaw_error(last.pose.heading_deg, map.pose.heading_deg).abs() > 4.
+            {
+                return Ok(veto("stale_viewpoint"));
+            }
+            let id = args["id"].as_str().ok_or("missing viewpoint id")?;
+            let Some(old) = last.viewpoints.iter().find(|v| v.id == id) else {
+                return Ok(veto("unknown_viewpoint"));
+            };
+            // Stationary LiDAR fusion advances the revision every second. Revalidate the
+            // same physical target and use its fresh route, never a recycled letter alone.
+            let Some(v) = map.viewpoints.iter().find(|v| {
+                v.id == id
+                    && v.pose.position.distance(old.pose.position) <= 0.04
+                    && yaw_error(v.pose.heading_deg, old.pose.heading_deg).abs() <= 5.
+            }) else {
+                return Ok(veto("stale_viewpoint"));
+            };
+            match candidate_route(&map, v) {
+                Err(error) => return Ok(veto(&error.to_string())),
+                Ok(Route::Pivot(angle)) => {
+                    if let Some(pin) = map.blocking_pin(&[map.pose.position], CLEARANCE) {
+                        return Ok(
+                            json!({"ok":false,"vetoed":true,"reason":"obstacle_veto","blocked_by":pin.label}),
+                        );
+                    }
+                    return self
+                        .tool_step(&json!({"kind":"pivot","angle_deg":angle}), deadline, cancel)
+                        .await;
+                }
+                Ok(Route::Path(points)) => points,
+            }
+        };
+        let world: Vec<_> = path.iter().map(|p| p.world(map.pose)).collect();
+        if let Some(l) = map.blocking_pin(&world, CLEARANCE + KEEP_OUT_MARGIN) {
+            return Ok(
+                json!({"ok":false,"vetoed":true,"reason":"obstacle_veto","blocked_by":l.label}),
+            );
+        }
+        let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(veto) = self.motion_veto(&body) {
+            return Ok(veto);
+        }
+        self.offered = None;
+        if let Some(sim) = &mut self.sim {
+            return Ok(sim.follow(&world));
+        }
+        self.dispatch_motion("/path", json!({"waypoints":path}), deadline, cancel)
+            .await
+    }
+}

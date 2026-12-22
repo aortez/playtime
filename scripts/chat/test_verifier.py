@@ -659,6 +659,22 @@ class LlamaVerificationTests(unittest.TestCase):
         draft.write_bytes(draft_bytes)
         self.assertEqual(verifier.verify(session2, expected)['host'], expected)
 
+    def test_cuda_llama_pins_mmproj_artifact_when_present(self):
+        mmproj = self.root / 'mmproj-q8.gguf'
+        mmproj.write_bytes(b'mmproj-weights-v1')
+        session, _ = self.serve(options=('--mmproj', str(mmproj)))
+        rec = json.loads((session / 'llama-session.json').read_text())
+        rec['mmproj'] = str(mmproj)
+        (session / 'llama-session.json').write_text(json.dumps(rec))
+        discovered = verifier.verify(session, None)
+        expected = discovered['host']
+        self.assertIn(str(mmproj), {a['path'] for a in discovered['artifacts']})
+        mmproj.write_bytes(b'mmproj-tampered')
+        with self.assertRaisesRegex(RuntimeError, 'differ from the reviewed'):
+            verifier.verify(session, expected)
+        mmproj.write_bytes(b'mmproj-weights-v1')
+        self.assertEqual(verifier.verify(session, expected)['host'], expected)
+
     def test_split_gguf_shards_expands_all_siblings_and_rejects_missing(self):
         single = self.root / 'single.gguf'
         single.write_bytes(b's')

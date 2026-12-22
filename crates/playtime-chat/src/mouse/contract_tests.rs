@@ -1,0 +1,566 @@
+//! Exercise the real HTTP adapter against a private, scripted loopback listener.
+use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct Reply {
+    route: &'static str,
+    status: u16,
+    seq: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+fn reply(route: &'static str, body: Value) -> Reply {
+    Reply {
+        route,
+        status: 200,
+        seq: None,
+        bytes: body.to_string().into_bytes(),
+    }
+}
+fn frame(seq: u64) -> Reply {
+    Reply {
+        route: "GET /snapshot.jpg",
+        status: 200,
+        seq: Some(seq),
+        bytes: vec![
+            255, 216, 255, 192, 0, 11, 8, 0, 48, 0, 64, 1, 1, 17, 0, 255, 217,
+        ],
+    }
+}
+async fn fixture(script: Vec<Reply>) -> (MouseWorkspace, JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for response in script {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("{} HTTP/1.1", response.route));
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            if len > 0 {
+                requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+            }
+            let extra = response
+                .seq
+                .map(|s| format!("X-Frame-Seq: {s}\r\n"))
+                .unwrap_or_default();
+            let headers = format!(
+                "HTTP/1.1 {} Response\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                response.status,
+                response.bytes.len()
+            );
+            reader.write_all(headers.as_bytes()).await.unwrap();
+            reader.write_all(&response.bytes).await.unwrap();
+        }
+        requests
+    });
+    (
+        MouseWorkspace::open(MouseTarget::Live { base_url }, true, "unused".into()).unwrap(),
+        server,
+    )
+}
+
+async fn call(ws: &mut MouseWorkspace, name: &str, arguments: Value) -> Value {
+    let req = ToolRequest {
+        name: name.to_string(),
+        arguments,
+    };
+    match ws
+        .execute_tool(
+            &req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Outcome::Tool(v) => v,
+        Outcome::ToolWithImages { result, images } => {
+            assert!(!images.is_empty());
+            result
+        }
+        _ => panic!("unexpected outcome"),
+    }
+}
+fn motion() -> Reply {
+    reply(
+        "GET /motion",
+        json!({"gimbal":{"pan_deg":-60,"tilt_deg":0}}),
+    )
+}
+fn status() -> Reply {
+    reply(
+        "GET /status",
+        json!({"power":{"state":"discharging","tether_state":"disconnected"},
+        "motion":{"motion_enabled":true,"mode":"idle","gimbal":{"pan_deg":-60,"tilt_deg":0}}}),
+    )
+}
+fn snapshot(rev: u64, dx: f64) -> Vec<Reply> {
+    let pose = json!({"x_m":0,"y_m":0,"heading_deg":90});
+    vec![
+        motion(),
+        reply(
+            "GET /map?cells=1",
+            json!({"revision":rev,"pose":pose,"trail":[pose],
+        "grid":{"cols":4,"rows":4,"min_x_m":-1.,"min_y_m":-1.,"cell_m":0.5,"cells":"#..............?"},
+        "landmarks":[{"name":"marker","x_m":-0.5,"y_m":0.3,"radius_m":0.1,"low_obstacle":false}]}),
+        ),
+        reply(
+            "GET /viewpoints",
+            json!({"revision":rev,"pose":pose,"viewpoints":[{"id":"A",
+            "pose":{"x_m":dx,"y_m":-0.2,"heading_deg":105},"path_world":[[0.,0.],[dx,-0.2]],"predicted_unknown_m2":0.5}]}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn gimbal_uses_server_timing_and_a_new_frame() {
+    assert_eq!(settle_ms((-60., -10.), (60., 0.), None), 1565);
+    let (mut ws, server) = fixture(vec![
+        motion(),
+        reply(
+            "POST /gimbal",
+            json!({
+                "ok":true,"gimbal":{"pan_deg":90,"tilt_deg":5},"estimated_settle_ms":20
+            }),
+        ),
+        frame(11),
+        frame(11),
+        frame(12),
+    ])
+    .await;
+    let v = call(&mut ws, "look", json!({"pan_deg":120,"tilt_deg":5})).await;
+    assert_eq!(v["pan_deg"], 90.);
+    assert_eq!(v["settle_ms"], 20, "{v}");
+    assert_eq!(v["width"], 64);
+    assert_eq!(
+        server.await.unwrap()[0],
+        json!({"pan_deg":90.,"tilt_deg":5.})
+    );
+}
+
+#[tokio::test]
+async fn map_refresh_rejects_recycled_label_and_checks_motion_completion() {
+    let mut script = vec![status()];
+    script.extend(snapshot(1, 0.6));
+    script.push(reply(
+        "GET /lidar/sectors",
+        json!({"scan_age_ms":17,"sectors":[{"bearing_deg":0,"min_m":1.8,"masked":false}]}),
+    ));
+    script.extend(snapshot(2, 0.3));
+    script.extend(snapshot(3, 0.6));
+    script.extend([status(),Reply{status:202,..reply("POST /path",json!({"ok":true,"step_id":7}))},
+        reply("GET /motion",json!({"active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
+        reply("GET /motion",json!({"last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
+    script.extend(snapshot(4, 0.6));
+    script.push(reply("POST /landmarks", json!({"ok":true})));
+    let (mut ws, server) = fixture(script).await;
+    let m = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(m["space"]["viewpoints"][0]["id"], "A", "{m}");
+    assert_eq!(
+        m["space"]["sectors_deg_min_m_masked"][0],
+        json!([0, 1.8, false])
+    );
+    let args = json!({"revision":1,"id":"A"});
+    let stale = call(&mut ws, "navigate_to_viewpoint", args.clone()).await;
+    assert_eq!(stale["reason"], "stale_viewpoint");
+    let v = call(&mut ws, "navigate_to_viewpoint", args).await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["step_id"], 7, "{v}");
+    assert_eq!(v["stop_reason"], "obstacle_veto");
+    let pin = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name":"box","dx_m":0.4,"dy_m":0.1,"radius_m":0.08,"low_obstacle":true}),
+    )
+    .await;
+    assert_eq!(pin["ok"], true);
+    let bodies = server.await.unwrap();
+    let path = &bodies[0]["waypoints"];
+    assert_eq!(path.as_array().unwrap().len(), 1);
+    assert!((path[0]["dx_m"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert!((path[0]["dy_m"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    assert_eq!(bodies[1]["low_obstacle"], true);
+    assert!((bodies[1]["x_m"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+    assert!((bodies[1]["y_m"].as_f64().unwrap() + 0.1).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn ambiguous_request_stops_once_but_explicit_rejection_never_stops_another_driver() {
+    let step = json!({"kind":"pivot","angle_deg":30});
+    let (mut ws, server) = fixture(vec![
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /step", json!({"error":"busy"}))
+        },
+        status(),
+        reply("POST /step", json!({"ok":true})),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let rejected = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(rejected["reason"], "supervisor_rejected");
+    let uncertain = call(&mut ws, "step", step).await;
+    assert_eq!(uncertain["ok"], false);
+    assert!(!ws.motion_dispatched);
+    assert_eq!(server.await.unwrap(), vec![json!({"move":"pivot:30.0"}); 2]);
+}
+
+#[tokio::test]
+async fn path_limits_tether_and_landmark_protection() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    let path = json!({"waypoints":[{"dx_m":0.15,"dy_m":0.}]});
+    assert_eq!(
+        call(&mut ws, "move_path", path.clone()).await["reason"],
+        "motion_disabled"
+    );
+    ws.allow_motion = true;
+    assert_eq!(
+        call(&mut ws, "move_path", path.clone()).await["reason"],
+        "tether_not_disconnected"
+    );
+    ws.sim.as_mut().unwrap().charging = false;
+    ws.sim.as_mut().unwrap().tether_state = "unknown".into();
+    assert_eq!(
+        call(&mut ws, "move_path", path).await["reason"],
+        "tether_not_disconnected"
+    );
+    ws.sim.as_mut().unwrap().tether_state = "disconnected".into();
+    for waypoints in [
+        json!([]),
+        json!([{"dx_m":1.21,"dy_m":0.}]),
+        json!([{"dx_m":0.02,"dy_m":0.}]),
+        json!([{"dx_m":1.1,"dy_m":0.},{"dx_m":-1.,"dy_m":0.}]),
+        json!(vec![json!({"dx_m":0.2,"dy_m":0.}); 13]),
+    ] {
+        assert_eq!(
+            call(&mut ws, "move_path", json!({"waypoints":waypoints})).await["ok"],
+            false
+        );
+    }
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"pivot","angle_deg":90})).await["pose"]["heading_deg"],
+        90.
+    );
+    let mut pin = json!({"name":"short box","bearing_deg":0.,"range_m":0.4,"radius_m":0.1,"low_obstacle":true});
+    assert_eq!(
+        call(&mut ws, "record_landmark", pin.clone()).await["landmark"]["x_m"],
+        0.4
+    );
+    pin["low_obstacle"] = false.into();
+    assert_eq!(call(&mut ws, "record_landmark", pin).await["ok"], false);
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"forward","distance_m":0.20})).await["reason"],
+        "obstacle_veto"
+    );
+    assert_eq!(ws.recent.len(), 8);
+}
+
+#[tokio::test]
+async fn step_waits_for_actual_rest_and_records_uncertainty() {
+    let (mut ws, server) = fixture(vec![
+        status(),
+        reply("POST /step", json!({"ok":true,"step_id":42})),
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":42, "stop_reason":"target_reached", "settled_at_rest":false
+            }}),
+        ),
+    ])
+    .await;
+    let v = call(&mut ws, "step", json!({"kind":"pivot","angle_deg":-30})).await;
+    assert_eq!(v["ok"], false);
+    assert_eq!(ws.recent.back().unwrap()["settled"], false);
+    assert_eq!(ws.recent.back().unwrap()["ok"], false);
+    assert_eq!(server.await.unwrap()[0]["move"], "pivot:-30.0");
+}
+
+#[tokio::test]
+async fn repeated_exposure_is_never_returned_as_fresh() {
+    let mut script = vec![motion()];
+    script.extend((0..5).map(|_| frame(100)));
+    let (mut ws, server) = fixture(script).await;
+    let v = call(&mut ws, "look", json!({})).await;
+    assert!(v["error"].as_str().unwrap().contains("stale frame"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn locate_is_read_only_and_uses_the_requested_exposure() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let pano = call(
+        &mut ws,
+        "panorama",
+        json!({"angles_deg":[-120,0,120],"tilt_deg":-15}),
+    )
+    .await;
+    assert_eq!(pano["gimbal_recentered"], true);
+    for (i, side) in [(0, -1.), (2, 1.)] {
+        assert_eq!(pano["frames"][i]["pan_deg"], side * 90.);
+        let p = call(
+            &mut ws,
+            "locate_object",
+            json!({
+            "frame_id":pano["frames"][i]["frame_id"],"x_px":240,"y_px":145}),
+        )
+        .await;
+        let y = p["contact"]["dy_m"].as_f64().unwrap();
+        assert!((y - side * 0.2 / 15f64.to_radians().tan()).abs() < 1e-8);
+        assert!(p.get("suggested_pin").is_none());
+    }
+    let mut click = json!({"frame_id":pano["frames"][1]["frame_id"],"x_px":240,"y_px":240});
+    let shot = call(&mut ws, "look", json!({})).await;
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "stale_or_unknown_frame"
+    );
+    click["frame_id"] = shot["frame_id"].clone();
+    click["x2_px"] = json!(310);
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "incomplete_pixel"
+    );
+    click["y2_px"] = json!(240);
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "unconfirmed_edge"
+    );
+    let click = json!({"frame_id":shot["frame_id"],"x_px":165,"y_px":305,"x2_px":315,"y2_px":305});
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["suggested_pin"]["low_obstacle"],
+        true
+    );
+    let sim = ws.sim.as_ref().unwrap();
+    assert!(sim.pins.is_empty());
+    assert_eq!(sim.revision, 1);
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"pivot","angle_deg":30})).await["ok"],
+        true
+    );
+    assert_eq!(
+        call(&mut ws, "locate_object", click).await["reason"],
+        "stale_or_unknown_frame"
+    );
+}
+
+#[tokio::test]
+async fn locate_never_uses_synthetic_optics_for_live_input() {
+    let (mut ws, server) = fixture(vec![]).await;
+    let result = call(
+        &mut ws,
+        "locate_object",
+        json!({"frame_id":1,"x_px":240,"y_px":293}),
+    )
+    .await;
+    assert_eq!(result, json!({"ok":false,"reason":"uncalibrated_camera"}));
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approximate_clicks_refine_on_the_captured_pixels_at_different_angles() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    // Include tilted, off-axis and near-bottom-of-frame faces. Keep the
+    // clicks deliberately imprecise, like the first simulated VLM survey.
+    for (pan, tilt, [x, y, u, v]) in [
+        (0, 0, [185, 310, 335, 310]),
+        (0, -20, [165, 195, 315, 195]),
+        (12, -12, [92, 250, 247, 228]),
+        (-14, -10, [245, 242, 410, 256]),
+    ] {
+        let look = call(&mut ws, "look", json!({"pan_deg":pan,"tilt_deg":tilt})).await;
+        let m = call(
+            &mut ws,
+            "locate_object",
+            json!({"frame_id":look["frame_id"],
+            "x_px":x,"y_px":y,"x2_px":u,"y2_px":v}),
+        )
+        .await;
+        assert_eq!(m["ok"], true, "{m}");
+        let err = |p: &Value| (p["y_m"].as_f64().unwrap() - 0.52).hypot(p["x_m"].as_f64().unwrap());
+        let refined = err(&m["suggested_pin"]);
+        assert!(
+            refined < 0.005 && refined < err(&m["unrefined_center"]),
+            "{m}"
+        );
+    }
+}
+
+fn parked_sim() -> MouseWorkspace {
+    MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn translation_needs_relevant_floor_views_at_the_current_pose() {
+    let mut ws = parked_sim();
+    let step = json!({"kind":"forward","distance_m":0.15});
+    for args in [
+        json!({"pan_deg":0,"tilt_deg":35}),
+        json!({"pan_deg":-90,"tilt_deg":-20}),
+        json!({"pan_deg":0,"tilt_deg":0}),
+    ] {
+        call(&mut ws, "look", args).await;
+        let blocked = call(&mut ws, "step", step.clone()).await;
+        assert_eq!(blocked["reason"], "visual_inspection_required", "{blocked}");
+    }
+    let rear = call(
+        &mut ws,
+        "move_path",
+        json!({"waypoints":[{"dx_m":-0.3,"dy_m":0}]}),
+    )
+    .await;
+    assert_eq!(rear["reason"], "visual_turn_required");
+    assert_eq!(call(&mut ws, "stop", json!({})).await["ok"], true);
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    let first = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(first["step_id"], 1, "{first}");
+    let blocked = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(blocked["reason"], "visual_inspection_required");
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    assert_eq!(
+        call(&mut ws, "step", step.clone()).await["reason"],
+        "visual_obstacle"
+    );
+    let turn = call(&mut ws, "step", json!({"kind":"pivot","angle_deg":90})).await;
+    assert_eq!(turn["step_id"], 2);
+    assert_eq!(
+        call(&mut ws, "step", step.clone()).await["reason"],
+        "visual_inspection_required"
+    );
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    let moved = call(&mut ws, "step", step).await;
+    assert_eq!(moved["step_id"], 3, "{moved}");
+}
+
+#[tokio::test]
+async fn observed_edges_block_later_segments_and_survive_unrelated_looks_and_pins() {
+    let mut ws = parked_sim();
+    let map = call(&mut ws, "get_map_image", json!({})).await;
+    let nav = json!({"id":"A","revision":map["space"]["revision"]});
+    assert_eq!(
+        call(&mut ws, "navigate_to_viewpoint", nav.clone()).await["reason"],
+        "visual_inspection_required"
+    );
+    let pano = call(&mut ws, "panorama", json!({})).await;
+    let blocked = call(
+        &mut ws,
+        "move_path",
+        json!({"waypoints":[
+        {"dx_m":0.12,"dy_m":0.05},{"dx_m":0.8,"dy_m":0.05}]}),
+    )
+    .await;
+    assert_eq!(blocked["reason"], "visual_obstacle", "{blocked}");
+    assert_eq!(blocked["observed_frame_id"], pano["frames"][1]["frame_id"]);
+    call(&mut ws, "look", json!({"pan_deg":-90,"tilt_deg":-20})).await;
+    let unrelated = json!({"name":"other","low_obstacle":true,"x_m":1.,"y_m":1.,"radius_m":0.06});
+    assert_eq!(
+        call(&mut ws, "record_landmark", unrelated).await["ok"],
+        true
+    );
+    let offered = call(&mut ws, "get_map_image", json!({})).await;
+    let candidate = &offered["space"]["viewpoints"][0];
+    assert_eq!(candidate["id"], "A");
+    assert_eq!(candidate["route_available"], false);
+    assert_eq!(candidate["visual_check"]["reason"], "visual_obstacle");
+    let blocked = call(
+        &mut ws,
+        "navigate_to_viewpoint",
+        json!({"id":"A","revision":offered["space"]["revision"]}),
+    )
+    .await;
+    assert_eq!(blocked, candidate["visual_check"]);
+    let sim = ws.sim.as_ref().unwrap();
+    assert_eq!(sim.pose, MapPose::default());
+    assert_eq!(sim.steps_executed, 0);
+    assert_eq!(sim.trail.len(), 1);
+    assert_eq!(sim.revision, 2);
+}
+
+#[tokio::test]
+async fn hidden_side_needs_a_measured_footprint_even_with_clear_waypoints() {
+    let mut ws = parked_sim();
+    let pano = call(
+        &mut ws,
+        "panorama",
+        json!({"angles_deg":[0,60,90],"tilt_deg":-20}),
+    )
+    .await;
+    // This path misses the front edge by 29.5 cm. Its last segment would
+    // hit the hidden back of the box. An arbitrary tiny pin is insufficient.
+    let path = json!({"waypoints":[{"dx_m":0.18,"dy_m":0.5},
+        {"dx_m":0.72,"dy_m":0.5},{"dx_m":0.72,"dy_m":0.0}]});
+    let occluded = call(&mut ws, "move_path", path.clone()).await;
+    assert_eq!(occluded["reason"], "visual_occlusion", "{occluded}");
+    let safe = json!({"waypoints":[{"dx_m":0.18,"dy_m":0.5},
+        {"dx_m":0.87,"dy_m":0.5},{"dx_m":1.05,"dy_m":0.0}]});
+    let pin = json!({"name":"guess","x_m":0.,"y_m":0.52,"radius_m":0.05,"low_obstacle":true});
+    call(&mut ws, "record_landmark", pin).await;
+    assert_eq!(
+        call(&mut ws, "move_path", safe.clone()).await["reason"],
+        "visual_occlusion"
+    );
+    let candidate = pano["frames"][0]["floor_edges_px"][0].clone();
+    assert_eq!(candidate["frame_id"], pano["frames"][0]["frame_id"]);
+    let estimate = call(&mut ws, "locate_object", candidate).await;
+    assert_eq!(estimate["ok"], true, "{estimate}");
+    assert_eq!(
+        call(&mut ws, "move_path", safe.clone()).await["reason"],
+        "visual_occlusion"
+    );
+    let mut pin = estimate["suggested_pin"].clone();
+    pin["name"] = json!("measured box");
+    assert_eq!(call(&mut ws, "record_landmark", pin).await["ok"], true);
+    assert_eq!(
+        call(&mut ws, "move_path", path).await["reason"],
+        "obstacle_veto"
+    );
+    let movement = call(&mut ws, "move_path", safe).await;
+    assert_eq!(movement["step_id"], 1, "{movement}");
+}

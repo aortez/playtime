@@ -30,6 +30,10 @@ impl AgentPrompt {
         }
     }
 
+    pub fn mouse_instructions(self) -> String {
+        include_str!("../../../prompts/playtime-mouse-v1.txt").to_owned()
+    }
+
     pub fn host_instructions(self) -> String {
         match self {
             Self::Playtime => join(

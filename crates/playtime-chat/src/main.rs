@@ -61,6 +61,7 @@ enum Preset {
     #[default]
     Workshop,
     CodingHost,
+    Mouse,
 }
 
 #[derive(Parser)]
@@ -78,9 +79,24 @@ struct Args {
     model_lock: PathBuf,
     #[arg(long)]
     image_lock: Option<PathBuf>,
-    /// workshop uses Docker; coding-host uses your user account and host tools.
+    /// workshop uses Docker; coding-host uses host tools; mouse runs Mouse rover tools.
     #[arg(long, value_enum, default_value_t = Preset::Workshop)]
     preset: Preset,
+    /// Live Mouse rover HTTP URL (e.g. http://mouse.local:7421), for --preset mouse.
+    #[arg(long, conflicts_with = "mouse_sim")]
+    mouse_url: Option<String>,
+    /// Use the deterministic simulated Mouse rover instead of live hardware (--preset mouse).
+    #[arg(long)]
+    mouse_sim: bool,
+    /// Start the simulated Mouse rover unplugged/discharging instead of charging (--mouse-sim).
+    #[arg(long, requires = "mouse_sim")]
+    mouse_sim_unplugged: bool,
+    /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
+    #[arg(long)]
+    allow_motion: bool,
+    /// Persistent Markdown notes path for --preset mouse (default: <session>/mouse-notes.md).
+    #[arg(long)]
+    notes_file: Option<PathBuf>,
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     /// Private state outside the workspace (default: ~/.local/state/playtime-chat).
@@ -164,28 +180,36 @@ fn config(
             .collect::<String>(),
     )?;
     let config = ConversationConfig {
-        schema_version: if args.preset == Preset::CodingHost {
+        schema_version: if matches!(args.preset, Preset::CodingHost | Preset::Mouse) {
             2
         } else {
             1
         },
         model: lock.fingerprint()?,
         workspace,
-        instructions: if args.preset == Preset::CodingHost {
-            args.agent_prompt.host_instructions()
-        } else {
-            args.agent_prompt.instructions()
+        instructions: match args.preset {
+            Preset::CodingHost => args.agent_prompt.host_instructions(),
+            Preset::Mouse => args.agent_prompt.mouse_instructions(),
+            Preset::Workshop => args.agent_prompt.instructions(),
         },
         inventory,
-        mode: RunMode::LiveSmoke,
+        mode: if args.preset == Preset::Mouse && args.mouse_sim {
+            RunMode::Simulation
+        } else {
+            RunMode::LiveSmoke
+        },
         execution: ExecutionConfig {
-            tool_profile: if args.preset == Preset::CodingHost {
-                ToolProfile::HostV1
-            } else {
-                ToolProfile::Workshop
+            tool_profile: match args.preset {
+                Preset::CodingHost => ToolProfile::HostV1,
+                Preset::Mouse => ToolProfile::MouseV1,
+                Preset::Workshop => ToolProfile::Workshop,
             },
-            tool_policy: ToolPolicy::ConfirmedExternal {
-                return_overhead_ms: 1000,
+            tool_policy: if args.preset == Preset::Mouse && args.mouse_sim {
+                ToolPolicy::Simulation
+            } else {
+                ToolPolicy::ConfirmedExternal {
+                    return_overhead_ms: 1000,
+                }
             },
             sampling_seed: limits.map_or(1042, |limits| limits.seed),
             limits: CommonLimits {
@@ -197,10 +221,10 @@ fn config(
                 tokens_per_call: args.tokens_per_call.unwrap_or(TOKENS_PER_CALL).try_into()?,
                 context_tokens: context.try_into()?,
                 model_seconds: MODEL_SECONDS.try_into()?,
-                command_seconds: (if args.preset == Preset::CodingHost {
-                    300
-                } else {
-                    90
+                command_seconds: (match args.preset {
+                    Preset::CodingHost => 300,
+                    Preset::Mouse => 60,
+                    Preset::Workshop => 90,
                 })
                 .try_into()?,
                 output_bytes: u64::from(args.output_bytes).try_into()?,
@@ -347,6 +371,23 @@ async fn main_run(mut args: Args) -> Result<i32> {
     {
         return Err("coding-host uses host tools and a full coding prompt; image locks and the legacy minimal prompt do not apply".into());
     }
+    if args.preset == Preset::Mouse {
+        if args.image_lock.is_some() {
+            return Err("mouse preset does not use a Docker image lock".into());
+        }
+        if args.mouse_url.is_none() && !args.mouse_sim {
+            return Err(
+                "--preset mouse requires either --mouse-url <http://host:7421> or --mouse-sim"
+                    .into(),
+            );
+        }
+    } else if args.mouse_url.is_some()
+        || args.mouse_sim
+        || args.allow_motion
+        || args.notes_file.is_some()
+    {
+        return Err("mouse flags require --preset mouse".into());
+    }
     let image_path = args.image_lock.clone().unwrap_or_else(|| {
         PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -402,6 +443,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
     }
     let mut directory = None;
     let mut host = None;
+    let mut mouse = None;
     let root;
     if args.preset == Preset::CodingHost {
         let output_bytes = args.output_bytes;
@@ -411,6 +453,28 @@ async fn main_run(mut args: Args) -> Result<i32> {
         .await??;
         root = workspace.root.clone();
         host = Some(Arc::new(Mutex::new(workspace)));
+    } else if args.preset == Preset::Mouse {
+        let notes_path = args
+            .notes_file
+            .clone()
+            .unwrap_or_else(|| session_path.join("mouse-notes.md"));
+        let target = if let Some(base_url) = args.mouse_url.clone() {
+            playtime_chat::mouse::MouseTarget::Live { base_url }
+        } else {
+            playtime_chat::mouse::MouseTarget::Simulated(playtime_chat::mouse::SimMouseConfig {
+                charging: !args.mouse_sim_unplugged,
+                tether_state: if args.mouse_sim_unplugged {
+                    "disconnected".into()
+                } else {
+                    "connected".into()
+                },
+                ..Default::default()
+            })
+        };
+        let workspace =
+            playtime_chat::mouse::MouseWorkspace::open(target, args.allow_motion, notes_path)?;
+        root = PathBuf::from(workspace.target_label());
+        mouse = Some(Arc::new(Mutex::new(workspace)));
     } else {
         let opened = tokio::task::spawn_blocking(move || {
             ProjectDirectory::open(&project, &state, &protected)
@@ -420,7 +484,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
         directory = Some(Arc::new(opened));
     }
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&args.model_lock)?)?;
-    let image_bytes = if host.is_none() {
+    let uses_docker = args.preset == Preset::Workshop;
+    let image_bytes = if uses_docker {
         std::fs::read(&image_path)?
     } else {
         Vec::new()
@@ -428,12 +493,12 @@ async fn main_run(mut args: Args) -> Result<i32> {
     if image_bytes.len() > 65536 {
         return Err("image lock exceeds 64 KiB".into());
     }
-    let image: serde_json::Value = if host.is_none() {
+    let image: serde_json::Value = if uses_docker {
         serde_json::from_slice(&image_bytes)?
     } else {
         serde_json::Value::Null
     };
-    let limits = (args.preset == Preset::Workshop).then_some(ProjectLimits {
+    let limits = uses_docker.then_some(ProjectLimits {
         nano_cpus: 2_000_000_000,
         memory_bytes: 4 * 1024 * 1024 * 1024,
         tmp_bytes: 256 * 1024 * 1024,
@@ -443,6 +508,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
     });
     let (binding, inventory) = if let Some(host) = &host {
         let workspace = host.lock().await;
+        (workspace.binding(), workspace.inventory())
+    } else if let Some(mouse) = &mouse {
+        let workspace = mouse.lock().await;
         (workspace.binding(), workspace.inventory())
     } else {
         (
@@ -491,10 +559,10 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 clean(&root.display().to_string()),
                 clean(&lock.identity.model),
                 args.agent_prompt.name(),
-                if host.is_some() {
-                    "coding-host"
-                } else {
-                    "workshop"
+                match args.preset {
+                    Preset::CodingHost => "coding-host",
+                    Preset::Mouse => "mouse",
+                    Preset::Workshop => "workshop",
                 }
             );
             let choice = playtime_chat::sessions::select(
@@ -524,7 +592,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
         client,
         fenced: false,
     }));
-    let docker_backend = if host.is_none() {
+    let docker_backend = if uses_docker {
         let transport = Arc::new(Cli::resolve(
             std::path::Path::new("/usr/bin/docker"),
             std::path::Path::new("/var/run/docker.sock"),
@@ -575,6 +643,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         if host.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("host-execution.json", &serde_json::to_vec(&binding)?)?;
+        } else if mouse.is_some() {
+            PrivateDirectory::open(&session_path, false)?
+                .write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
         } else {
             playtime_chat::environment::save(&session_path, &image_bytes)?;
         }
@@ -591,16 +662,16 @@ async fn main_run(mut args: Args) -> Result<i32> {
         root.display(),
         session_path.display(),
         args.agent_prompt.name(),
-        if host.is_some() {
-            "coding-host"
-        } else {
-            "workshop"
+        match args.preset {
+            Preset::CodingHost => "coding-host",
+            Preset::Mouse => "mouse",
+            Preset::Workshop => "workshop",
         },
         config.execution.limits.context_tokens,
-        if host.is_some() {
-            "host coding; normal user filesystem/network access"
-        } else {
-            "Docker, no network"
+        match args.preset {
+            Preset::CodingHost => "host coding; normal user filesystem/network access",
+            Preset::Mouse => "Mouse rover multimodal tools (motion gated)",
+            Preset::Workshop => "Docker, no network",
         }
     );
     if let Some(input) = recovered_input {
@@ -636,8 +707,13 @@ async fn main_run(mut args: Args) -> Result<i32> {
             let Some(prompt) = prompt else {
                 break;
             };
+            if let Some(ws) = &mouse {
+                ws.lock().await.set_mission(&prompt);
+            }
             let effects = if let Some(host) = &host {
                 ChatEffects::Host(playtime_chat::host::HostEffects { inner: ModelEffects(model.clone()), workspace: host.clone() })
+            } else if let Some(mouse) = &mouse {
+                ChatEffects::Mouse(playtime_chat::mouse::MouseEffects { inner: ModelEffects(model.clone()), workspace: mouse.clone() })
             } else {
             let (engine, ready) = docker_backend.as_ref().unwrap();
             let directory = directory.as_ref().unwrap();
@@ -746,6 +822,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                     Ok(recovered) => {
                         if host.is_some() {
                             PrivateDirectory::open(&destination, false)?.write_new("host-execution.json", &serde_json::to_vec(&binding)?)?;
+                        } else if mouse.is_some() {
+                            PrivateDirectory::open(&destination, false)?.write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
                         } else { playtime_chat::environment::save(&destination, &image_bytes)?; }
                         note!("Stopped. Completed history retained; partial changes may remain. No input or tools were replayed.\nSession: {}", destination.display());
                         session_path = destination;
@@ -831,6 +909,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
 enum ChatEffects {
     Docker(Box<NativeEffects>),
     Host(playtime_chat::host::HostEffects<ModelEffects>),
+    Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
 }
 #[async_trait::async_trait]
 impl Effects for ChatEffects {
@@ -844,12 +923,14 @@ impl Effects for ChatEffects {
         match self {
             Self::Docker(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Host(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
     }
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
         match self {
             Self::Docker(e) => e.cleanup(deadline).await,
             Self::Host(e) => e.cleanup(deadline).await,
+            Self::Mouse(e) => e.cleanup(deadline).await,
         }
     }
 }

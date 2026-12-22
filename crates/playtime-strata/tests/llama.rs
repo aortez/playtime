@@ -390,14 +390,19 @@ fn only_an_awake_text_only_single_slot_server_with_fixed_properties_qualifies() 
         Identity::inspect_llama(&props, &slots, &models)
     };
     let identity = inspect(&|_, _, _| {}).unwrap();
+    assert!(!identity.vision);
     assert_eq!(identity.context_tokens, 40960);
     assert_eq!(identity.server["model_meta"]["n_params"], 2031739904u64);
     assert!(identity.server.get("media_marker").is_none());
+    let vision_identity = inspect(&|p, _, _| p["modalities"]["vision"] = json!(true)).unwrap();
+    assert!(vision_identity.vision);
+    assert_ne!(vision_identity, identity);
     type Change = Box<dyn Fn(&mut Value, &mut Value, &mut Value)>;
     let changes: Vec<Change> = vec![
         Box::new(|p, _, _| p["is_sleeping"] = json!(true)),
         Box::new(|p, _, _| p["total_slots"] = json!(2)),
-        Box::new(|p, _, _| p["modalities"]["vision"] = json!(true)),
+        Box::new(|p, _, _| p["modalities"]["audio"] = json!(true)),
+        Box::new(|p, _, _| p["modalities"]["video"] = json!(true)),
         Box::new(|p, _, _| p["endpoint_props"] = json!(true)),
         Box::new(|p, _, _| p["endpoint_slots"] = json!(false)),
         Box::new(|p, _, _| p["model_alias"] = json!("")),

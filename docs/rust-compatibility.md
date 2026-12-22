@@ -2278,3 +2278,75 @@ each grow by 195 bytes. Work requests and the memento fixtures are unchanged.
 A length-truncated summary may retry once with shorter instructions when
 time and token budgets permit. A second truncation stops the run with
 `CompactionFailed`. Neither partial summary replaces the conversation.
+
+## Multimodal image attachments and MouseV1 preset (2026-12-21)
+
+`playtime-engine` adds optional bounded multimodal image attachments (`ImageAttachment`,
+`ConversationTurn.images`, and `Outcome::ToolWithImages`) stored as typed `text`/`image`
+parts inside `user` and `tool` message `content` arrays. Plain string `content` messages
+keep their exact representation, token accounting, and checkpoints. When image parts are
+present, `context.rs` accounts for them using their declared `token_budget` instead of raw
+base64 bytes, skips updating text density calibration on image requests, and `compaction.rs`
+renders images as deterministic `[image: ...]` placeholders in summary transcripts so raw
+pixels are dropped on compaction.
+
+`playtime-strata` adds an optional `vision: bool` flag (omitted when `false`) to `Identity`,
+allowing reviewed `llama-server` locks with `modalities.vision == true` (while still rejecting
+audio and keeping all text-only lock fingerprints unchanged) and adds `b13598` (`a1798caa4...`)
+to the reviewed CUDA `llama-server` releases. `encode_request` translates normalized image parts
+to Chat Completions `image_url` (gated on `lock.identity.vision && supports_typed_content`) and
+Responses API `input_image`. `verify-strata-host.py` attests `--mmproj` into
+`artifacts_manifest_sha256` whenever present.
+
+`ToolProfile::MouseV1` and `playtime-chat --preset mouse` add an opt-in embodied rover harness
+supporting both live `moused` HTTP (`--mouse-url`) and deterministic offline simulation
+(`--mouse-sim`), with schema version 2 configs and a hard charger-cord safety gate on `step`.
+No existing archived run, recipe, lock fingerprint, released coding prompt, or golden changes.
+
+## Spatial MouseV1 observations and supervised paths (2026-12-22)
+
+The opt-in Mouse prompt and tool vocabulary add a PNG map, semantic pins,
+bounded paths and revision-bound viewpoints. Simulated look and panorama now
+render the room. Positive pivot is clockwise and the forward step cap is
+25 cm. Successful live movement requires a matching settled completion.
+The simulated binding includes tether state. Start a fresh Mouse session
+when older saved settings differ. Conversation schema version 2, coding
+profiles and model locks are unchanged. See [Mouse spatial tools](mouse.md).
+
+## Object arrays in tool arguments (2026-12-22)
+
+The controller now checks each object in a typed array against the declared
+fields and enforces array length bounds. This lets valid Mouse `move_path`
+proposals reach the existing rover checks. Previously the controller rejected
+every waypoint list before dispatch. The same bounds check enforces the
+declared one-to-three angle limit on `panorama`. No tool definitions, model
+locks or saved conversation formats changed.
+
+## MouseV1 simulated camera projection (2026-12-22)
+
+New Mouse sessions expose `locate_object` and simulated frame IDs. A pinhole
+camera now renders the square box and projects image contacts back to the
+floor. The scripted mission uses the camera to place the keep-out. The
+prompt asks for a panorama and a refreshed route before passing a low
+obstacle. Start a fresh Mouse session for the new prompt and observations.
+Live projection is unavailable pending calibration. Existing session records,
+model locks, controller budgets and goldens are unchanged. See
+[Mouse spatial tools](mouse.md).
+
+## MouseV1 visual inspection before simulated travel (2026-12-22)
+
+New simulated Mouse sessions check the swept route against camera
+observations for all translations. Camera results may include pixel suggestions.
+Viewpoints include a visual check and report unavailable while inspection is
+incomplete. The scripted mission now expects a camera veto on the original
+unpinned route. Its replay has four maps and three sweeps. Start a fresh
+session for the new Mouse prompt. Live motion, controller budgets, archived
+records and goldens are unchanged. See [Mouse spatial tools](mouse.md).
+
+## MouseV1 camera pan limit (2026-12-22)
+
+The live client and simulator now clamp pan to ±90° to match the Pi.
+Simulated floor inspection requests use reachable angles or report
+`visual_turn_required` when part of the route is out of view. Start a fresh
+Mouse session for the updated tool descriptions. Archived exposures retain
+their recorded angles.

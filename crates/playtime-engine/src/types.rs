@@ -352,6 +352,12 @@ pub enum Outcome {
         generated_tokens: u64,
     },
     Tool(Value),
+    /// A tool outcome carrying both structured JSON telemetry and validated
+    /// multimodal image attachments (for example camera snapshots).
+    ToolWithImages {
+        result: Value,
+        images: Vec<crate::ImageAttachment>,
+    },
     Snapshot(Snapshot),
     Published,
     Cleaned(Vec<String>),

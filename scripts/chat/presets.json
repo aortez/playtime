@@ -59,6 +59,16 @@
       "startup_timeout": 150,
       "cleanup_timeout": 40
     },
+    "mario-glimmer15-q4xl-vl": {
+      "host": "oldman@oldman-mario.local",
+      "ssh_options": [],
+      "helper": ".local/lib/codex-mario-glimmer/glimmer-vl-session.py",
+      "state_parent": ".local/state/codex-mario-glimmer",
+      "port": 8092,
+      "model_lock": "mario-llama-glimmer15-q4xl-vl-v1.lock.json",
+      "startup_timeout": 150,
+      "cleanup_timeout": 40
+    },
     "bird-basalt-iq4": {
       "host": "oldman@oldman-bird.local",
       "ssh_options": [

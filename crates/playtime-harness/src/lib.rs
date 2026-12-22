@@ -162,8 +162,27 @@ impl Session {
     }
 
     pub fn begin_with_wall_cap<I: IdSource>(
+        self,
+        input: String,
+        summary_override: Option<String>,
+        wall_cap_seconds: Option<u64>,
+        ids: I,
+        now_ms: u64,
+    ) -> io::Result<Turn<I>> {
+        self.begin_with_options(
+            input,
+            Vec::new(),
+            summary_override,
+            wall_cap_seconds,
+            ids,
+            now_ms,
+        )
+    }
+
+    pub fn begin_with_options<I: IdSource>(
         mut self,
         input: String,
+        images: Vec<playtime_engine::ImageAttachment>,
         summary_override: Option<String>,
         wall_cap_seconds: Option<u64>,
         ids: I,
@@ -195,6 +214,7 @@ impl Session {
                 input: input.clone(),
                 previous: self.checkpoint.clone(),
                 summary_override,
+                images: images.clone(),
             },
             run_id.clone(),
             ids,
@@ -208,6 +228,14 @@ impl Session {
             "schema_version":1, "turn":run_id, "previous":self.head.checkpoint, "input":input,
             "raw_user_input":raw_input, "recovery_context":recovery_context,
         });
+        if !images.is_empty() {
+            input_record["images"] = serde_json::json!(
+                images
+                    .iter()
+                    .map(playtime_engine::ImageAttachment::metadata_json)
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(sha) = summary_override_sha256 {
             input_record["summary_override_sha256"] = serde_json::json!(sha);
         }

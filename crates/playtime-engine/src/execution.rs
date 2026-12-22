@@ -20,6 +20,8 @@ pub enum ToolProfile {
     /// (`assign_helper`, `wait_events`, `read_helper_report`,
     /// `diff_helper_claims`, `cancel_helper`).
     InPlaceLeadV1,
+    /// Embodied Mouse tools for sensing, mapping, notes and supervised motion.
+    MouseV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -41,6 +43,8 @@ impl ToolProfile {
                 tools.extend(playtime_protocol::helper::lead_tool_schemas());
                 tools
             }
+            Self::MouseV1 => serde_json::from_str(include_str!("mouse-tools-v1.json"))
+                .expect("embedded mouse tool contract"),
         }
     }
 }
@@ -70,7 +74,11 @@ impl ExecutionConfig {
     pub fn validate(&self) -> Result<(), InvalidValue> {
         self.limits.validate()?;
         self.tool_policy.validate(&self.limits)?;
-        if self.tool_profile != ToolProfile::HostV1 && self.workshop.is_none() {
+        if !matches!(
+            self.tool_profile,
+            ToolProfile::HostV1 | ToolProfile::MouseV1
+        ) && self.workshop.is_none()
+        {
             return Err(InvalidValue("workshop execution needs resource limits"));
         }
         self.controller_parameters().validate()
