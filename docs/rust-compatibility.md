@@ -2268,3 +2268,13 @@ default reopen with `--agent-prompt codex`; without it the picker marks them
 `[settings differ]`. The Qwen3-1.7B and LFM2.5-350M llama-server presets keep their
 minimal-prompt defaults; Qwen3.5-0.8B uses `playtime`. No model lock, tool contract,
 worker or read-only role prompt, archived run, recipe or golden changes.
+
+## Bounded summary retries and concise compaction requests (2026-12-22)
+
+Continuous compaction asks for concise evidence and file references. The
+reviewed change in `compaction-policy-v1.json` is limited to requests 5, 8
+and 11. Their message digests change and their input and planning bounds
+each grow by 195 bytes. Work requests and the memento fixtures are unchanged.
+A length-truncated summary may retry once with shorter instructions when
+time and token budgets permit. A second truncation stops the run with
+`CompactionFailed`. Neither partial summary replaces the conversation.

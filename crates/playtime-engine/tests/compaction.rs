@@ -1225,7 +1225,23 @@ fn summary_requires_normal_completion_final_content_and_progress() {
         };
         let allowance = run.request().maximum_tokens;
         let summary = run.request().clone();
+        let second_truncation = (case == 1).then(|| outcome.clone());
         run.complete(outcome);
+        if let Some(retry) = second_truncation {
+            // The first length stop allows one shorter, tool-free retry.
+            // Neither partial answer may replace the active history.
+            assert!(!run.records.iter().any(|r| r.kind == "compaction_applied"));
+            assert_eq!(run.request().purpose, RequestPurpose::Compaction);
+            assert!(run.request().tools.is_empty());
+            assert_eq!(run.request().maximum_tokens, allowance);
+            assert!(
+                run.request().messages.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("PREVIOUS SUMMARY TRUNCATED")
+            );
+            run.complete(retry);
+        }
         if case == 6 {
             // A summary's tool calls never execute; the compaction is planned
             // again instead of stopping.
@@ -1254,7 +1270,13 @@ fn summary_requires_normal_completion_final_content_and_progress() {
         if matches!(case, 4 | 5) {
             assert_eq!(result.usage.unknown_reserved_tokens, allowance);
         }
-        assert_eq!(run.dispatches.iter().filter(|e| matches!(&e.kind, EffectKind::Model(r) if r.purpose == RequestPurpose::Compaction)).count(),1);
+        let expected_attempts = if case == 1 { 2 } else { 1 };
+        let attempts = run
+            .dispatches
+            .iter()
+            .filter(|e| matches!(&e.kind, EffectKind::Model(r) if r.purpose == RequestPurpose::Compaction))
+            .count();
+        assert_eq!(attempts, expected_attempts);
     }
 }
 
