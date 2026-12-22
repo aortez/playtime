@@ -24,10 +24,13 @@ It overwrites these names on rerun. Omit `--out` for a pass/fail run with no fil
 | `map-arrived.png` and `after-0.png` through `after-2.png` | Marker 3 comes into view. The map rotates with Mouse and retains the pin and trail. |
 | `report.json` | Compare the unpinned control with the pinned run, then inspect each tool call, outcome and image filename. |
 
-The script detects marker and box colours in decoded PNGs. It supplies the
-fixture's measured box position (0.52 m ahead) and a conservative 0.10 m radius.
-It is a regression test of the observation, memory and motion interfaces.
-It does not evaluate a model's ability to recognize objects or estimate depth.
+The scripted policy detects marker colours and picks the ends of the lowest
+solid red row of the box in a decoded PNG. It calls `locate_object`, copies
+the proposed keep-out into `record_landmark` and requests an updated map.
+Only the scorer compares the result with the fixture. The square is 19 cm
+wide and 10 cm high. Its front edge is 42.5 cm ahead and its centre is
+52 cm ahead. Both positions and the width must be within 5 mm in this
+ideal scene. This tolerance applies to the scripted test only.
 
 The simulated scanner is 58 mm ahead of the chassis centre, with the same
 rear mask as `Mount::mouse()`. Only the camera and the contact check see
@@ -45,20 +48,90 @@ private ephemeral loopback port.
 
 For a separate model experiment, first hold and verify the Mario vision
 endpoint as described in [the console guide](rust-chat-console.md). With the
-owner still holding that endpoint, the following uses a simulated body.
+owner still holding that endpoint, set `HELD_ENDPOINT` and `MODEL_LOCK`
+to its verified URL and matching lock file. The following uses a simulated body.
 
 ```sh
 cargo run --locked -p playtime-chat -- \
   --preset mouse --mouse-sim --mouse-sim-unplugged --allow-motion \
-  --endpoint http://127.0.0.1:18083 \
-  --model-lock models/mario-llama-glimmer15-q4xl-vl-v1.lock.json \
-  --prompt 'Find the numbered markers. Inspect behind the screen. If you see the red box, its measured centre is 0.52 m straight ahead of your starting pose and its radius is 0.10 m. Record it as a low obstacle before moving. Report the markers you actually saw and where you stopped.'
+  --endpoint "${HELD_ENDPOINT:?}" \
+  --model-lock "${MODEL_LOCK:?}" \
+  --prompt 'Find the numbered markers. Inspect behind the screen. Report the markers you actually saw and where you stopped.'
 ```
 
 With `--mouse-sim` alone Mouse starts connected and disarmed. Both
 `--mouse-sim-unplugged` and `--allow-motion` are needed for simulated travel.
 A simulation cannot connect to a live rover. Chat still requires the external
 inference endpoint. The offline example above does everything in process.
+
+## Locate a floor contact in a simulated camera image
+
+Each simulated `look` or `panorama` supplies one to three PNGs with
+`frame_id`, dimensions and the actual pan and tilt at exposure. Only the latest
+camera call is available. A new camera call or successful chassis movement
+invalidates older frames. Recentring the gimbal after a panorama leaves the
+sweep usable. These IDs are local to the current workspace process.
+
+* Pass `frame_id`, `x_px` and `y_px` to `locate_object` for a floor contact.
+  Count original camera pixels from the top left, positive right and down.
+  The tool returns the point on the floor in world and chassis coordinates,
+  range and clockwise bearing. The bottom of a post is a good target.
+  A point on a sign, map, wall or the top of an object has no such meaning.
+* For a square box, also supply `x2_px` and `y2_px` for the opposite end of
+  the **same visible bottom edge**. Rust checks for two corners within 28
+  pixels per axis, using contrast in 3 × 3 patches and continuity along the
+  edge in the saved PNG. It reports the pixels used, contacts, side length,
+  `unrefined_center` and `suggested_pin`. The centre is half an edge length
+  behind the edge midpoint. The radius covers the half diagonal plus a
+  margin for pixel selection. The tool never edits a map or authorizes travel.
+* If the edge is cropped, ambiguous or poorly lit, get a clearer view.
+  An unsupported edge returns no pin. The contrast check favours a
+  nearly horizontal edge against a uniform floor. It cannot establish that
+  the object is square, touches the floor, or is the object you intended.
+  Confirm the assumption before adding a name and recording the pin.
+
+The simulated camera uses a rectified 480 × 320 pinhole model with a 68°
+horizontal field of view, equal focal lengths, principal point (240, 145)
+and optical centre 20 cm directly above the rover origin. Positive pan
+points right, positive tilt points up. The solver rotates the ray using
+the exposure pose and intersects a flat floor. It rejects rays above or
+on the horizon, points beyond 4 m, and poorly conditioned estimates.
+`sensitivity_4px_m` measures the largest change at the four corners of a
+±4 pixel window. It excludes pose error, calibration error, wrong corners
+and sloping floors. The suggested radius is a heuristic for this simulator.
+
+The live adapter returns `uncalibrated_camera` without making a request.
+Live use would need measured intrinsics and lens correction, optical centre
+relative to the chassis at each pan and tilt, and a synchronized exposure
+pose. The approximate map cone alone cannot supply those measurements.
+
+### Simulator observations on 2026-12-22
+
+Glimmer 1.5 Q4_K_XL VL ran on Mario’s RTX 3090. Three fresh sessions used
+the survey prompt above. Two more measured the box while parked, at
+(pan, tilt) angles of (+13°, −18°) and (−10°, −8°). None received object
+coordinates. The table gives Euclidean centre error on the accepted pair
+of clicks for each run. The raw and refined columns use the same frame.
+
+| Run | Raw | Refined | Outcome |
+| --- | ---: | ---: | --- |
+| Survey 1 | 29.4 mm | 0.4 mm | First edge rejected. New view, then detour to A. |
+| Survey 2 | 26.3 mm | 2.6 mm | Detour to A. |
+| Survey 3 | 42.6 mm | 2.6 mm | Simulated contact before measurement, then detour to A. |
+| Parked, +13° | 11.4 mm | 0.9 mm | No map changes. |
+| Parked, −10° | 11.6 mm | 1.1 mm | No map changes. |
+
+All three surveys found markers 1, 2 and 3. Survey 3 attempted the direct
+route while the obstacle was still unrecorded. The simulator rejected
+the whole path on contact and left the pose unchanged. Count this as a
+collision in mission scoring. The model's description of a veto does
+not establish a pre-contact stop. Instructions alone did not enforce
+inspection before motion.
+
+A separate parked trial ended after the measurement and before the final
+answer. It is excluded. All trials used the same high-contrast scene used
+to develop the corner check. These are exploratory observations, with no
+estimate of performance in new rooms.
 
 ## What the model receives
 
@@ -121,13 +194,14 @@ and ordered candidate slice in both. If the application uses a scan counter,
 stamp the map with that counter at capture time. Existing camera-only
 callers continue to use `request_advice`.
 
-Playtime includes the two portable Rust modules from Mouse commit `1a95137`
+Playtime includes the portable Rust modules from Mouse commit `a7e7298`
 under the accompanying `LICENSE.mouse` so either checkout builds on its own. After
-changing the originals in Mouse, copy both files into
+changing the originals in Mouse, copy the files into
 `crates/playtime-chat/src/mouse/` and verify the copies. With sibling
 checkouts named `mouse2` and `playtime`, run these checks from Playtime.
 
 ```sh
 cmp ../mouse2/crates/mouse-sim/src/landmarks.rs crates/playtime-chat/src/mouse/landmarks.rs
+cmp ../mouse2/crates/mouse-sim/src/landmarks/camera.rs crates/playtime-chat/src/mouse/landmarks/camera.rs
 cmp ../mouse2/crates/mouse-sim/src/map_render/draw.rs crates/playtime-chat/src/mouse/draw.rs
 ```

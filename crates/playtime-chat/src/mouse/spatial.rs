@@ -315,6 +315,7 @@ impl MouseWorkspace {
                 | "stop"
                 | "look"
                 | "panorama"
+                | "locate_object"
                 | "record_landmark"
         ) {
             return;
@@ -347,7 +348,7 @@ impl MouseWorkspace {
                 item[k] = v.clone();
             }
         }
-        for k in ["id", "name", "kind", "angle_deg", "distance_m"] {
+        for k in ["id", "frame_id", "name", "kind", "angle_deg", "distance_m"] {
             if let Some(v) = req
                 .arguments
                 .get(k)
@@ -430,6 +431,46 @@ impl MouseWorkspace {
                 );
             }
         }
+    }
+
+    /// Read-only projection from the most recent camera observation. The
+    /// simulator's object list, scan and current gimbal pose are never queried.
+    pub(super) fn locate_object(&self, args: &Value) -> Value {
+        let Some(sim) = &self.sim else {
+            return json!({"ok":false,"reason":"uncalibrated_camera"});
+        };
+        let project = || -> std::result::Result<Value, &'static str> {
+            let id = args["frame_id"].as_u64().ok_or("missing_frame_id")?;
+            let exposure = sim
+                .frames
+                .iter()
+                .find(|f| f.id == id)
+                .ok_or("stale_or_unknown_frame")?;
+            let frame = exposure.frame;
+            let pixel = |key: &str| args[key].as_f64().ok_or("incomplete_pixel");
+            let a = [pixel("x_px")?, pixel("y_px")?];
+            let raw_a = frame.floor_hit(a[0], a[1])?;
+            if args.get("x2_px").is_none() && args.get("y2_px").is_none() {
+                return Ok(json!({"ok":true,"source":"simulated","frame_id":id,
+                    "assumption":"level floor","contact":raw_a}));
+            }
+            let b = [pixel("x2_px")?, pixel("y2_px")?];
+            let raw_b = frame.floor_hit(b[0], b[1])?;
+            let raw = frame.square(&raw_a, &raw_b)?;
+            let image =
+                tiny_skia::Pixmap::decode_png(&exposure.png).map_err(|_| "invalid_frame")?;
+            let [u, v] = contact::refine_edge(&image, a, b).ok_or("unconfirmed_edge")?;
+            let first = frame.floor_hit(u[0], u[1])?;
+            let second = frame.floor_hit(v[0], v[1])?;
+            let square = frame.square(&first, &second)?;
+            Ok(json!({"ok":true,"source":"simulated","frame_id":id,
+                "assumption":"complete bottom edge of a square on a level floor",
+                "refined_pixels":[u,v],"unrefined_center":raw.center,
+                "contact":first,"contact2":second,"side_m":square.side_m,
+                "suggested_pin":{"x_m":square.center.x_m,"y_m":square.center.y_m,
+                    "radius_m":square.radius_m,"low_obstacle":true}}))
+        };
+        project().unwrap_or_else(|reason| json!({"ok":false,"reason":reason}))
     }
 
     pub(super) async fn record_landmark(

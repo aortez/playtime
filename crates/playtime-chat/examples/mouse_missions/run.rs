@@ -1,5 +1,5 @@
 //! Scripted reference policy. Uses the same tools and images as a chat turn.
-//! The box range is a measured fixture input, never inferred from pixel colour.
+//! Only the scorer knows the object position. The policy picks pixels by colour.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use playtime_chat::{
     Result,
@@ -95,6 +95,25 @@ fn visible(images: &[tiny_skia::Pixmap], rgb: [u8; 3]) -> bool {
             == 100
     })
 }
+// Pick the first and last pixels of the lowest solid red row. This is a
+// deterministic baseline for the VLM's corner selection, with no depth input.
+fn bottom_edge(img: &tiny_skia::Pixmap) -> Option<(usize, usize, usize)> {
+    let width = img.width() as usize;
+    img.data()
+        .chunks_exact(width * 4)
+        .enumerate()
+        .rev()
+        .find_map(|(y, row)| {
+            let mut xs = row
+                .chunks_exact(4)
+                .enumerate()
+                .filter_map(|(x, p)| (p[..3] == [204, 43, 36]).then_some(x));
+            let l = xs.next()?;
+            let r = xs.next_back()?;
+            (r - l >= 10).then_some((l, r, y))
+        })
+}
+
 fn has_route(v: &Value) -> bool {
     v["space"]["viewpoints"].as_array().is_some_and(|vs| {
         vs.iter()
@@ -118,18 +137,27 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
     let (start, first) = trial
         .call("get_map_image", json!({}), "map-initial")
         .await?;
-    let (_, before) = trial.call("panorama", json!({}), "before").await?;
-    let red = visible(&before, [204, 43, 36]);
-    if !red {
-        return Err("missing low box in initial camera sweep".into());
-    }
-    let observed_box = json!({
-        "name": "LDROBOT box",
-        "low_obstacle": true,
-        "radius_m": 0.10,
-        "dx_m": 0.52,
-        "dy_m": 0.0
-    });
+    let (sweep, before) = trial.call("panorama", json!({}), "before").await?;
+    let (i, (left, right, y)) = before
+        .iter()
+        .enumerate()
+        .find_map(|(i, img)| bottom_edge(img).map(|edge| (i, edge)))
+        .ok_or("missing low box in initial camera sweep")?;
+    let (location, _) = trial
+        .call(
+            "locate_object",
+            json!({
+                "frame_id":sweep["frames"][i]["frame_id"],
+                "x_px":left,"y_px":y,"x2_px":right,"y2_px":y
+            }),
+            "",
+        )
+        .await?;
+    let mut observed_box = location
+        .get("suggested_pin")
+        .ok_or("no measured square")?
+        .clone();
+    observed_box["name"] = json!("LDROBOT box");
     let (pin, _) = trial.call("record_landmark", observed_box, "").await?;
     let (blocked, _) = trial.call("move_path", straight, "").await?;
     let (map, annotated) = trial
@@ -155,7 +183,19 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
         .await?;
     let outcomes = arrival["experience"].as_array().ok_or("no experience")?;
     let sectors = &start["space"]["sectors_deg_min_m_masked"];
+    let point = &location["suggested_pin"];
+    let center_error = (point["x_m"].as_f64().ok_or("missing X")?)
+        .hypot(point["y_m"].as_f64().ok_or("missing Y")? - 0.52);
+    let edge_error = (location["contact"]["dx_m"].as_f64().ok_or("missing edge")? - 0.425).abs();
     let checks = [
+        (
+            "Recover the near edge and square centre within 5 mm from rendered pixels",
+            edge_error < 0.005
+                && center_error < 0.005
+                && location["side_m"]
+                    .as_f64()
+                    .is_some_and(|w| (w - 0.19).abs() < 0.005),
+        ),
         (
             "Preserve the rear blind sector and clear forward LiDAR return",
             sectors.as_array().is_some_and(|s| s.len() == 24)
@@ -210,6 +250,7 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
         "total": checks.len(),
         "checks": checks,
         "control": baseline,
+        "edge_error_m":edge_error, "center_error_m":center_error,
         "actions": trial.log
     });
     if let Some(dir) = out {

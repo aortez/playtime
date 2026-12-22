@@ -2321,3 +2321,14 @@ proposals reach the existing rover checks. Previously the controller rejected
 every waypoint list before dispatch. The same bounds check enforces the
 declared one-to-three angle limit on `panorama`. No tool definitions, model
 locks or saved conversation formats changed.
+
+## MouseV1 simulated camera projection (2026-12-22)
+
+New Mouse sessions expose `locate_object` and simulated frame IDs. A pinhole
+camera now renders the square box and projects image contacts back to the
+floor. The scripted mission uses the camera to place the keep-out. The
+prompt asks for a panorama and a refreshed route before passing a low
+obstacle. Start a fresh Mouse session for the new prompt and observations.
+Live projection is unavailable pending calibration. Existing session records,
+model locks, controller budgets and goldens are unchanged. See
+[Mouse spatial tools](mouse.md).

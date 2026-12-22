@@ -54,7 +54,7 @@ nav{flex-wrap:wrap}
 </main>
 <details><summary>Mission checks</summary><ul id="checks"></ul></details>
 <details><summary>Tool calls, observations and outcomes</summary><pre id="raw"></pre></details>
-<footer>This replay uses scripted actions and simulated camera images. The script checks marker colours and receives the box position from the test fixture. The separate unpinned control run starts from the same pose.</footer>
+<footer>This replay uses scripted actions and simulated camera images. The script picks the bottom corners by colour. Rust uses those pixels to estimate the front edge and centre on a level floor. Only the scorer knows the box position. The separate unpinned control run starts from the same pose.</footer>
 <script>
 const {report, files} = __MOUSE_DATA__
 const maps = report.actions.filter(action => action.tool === "get_map_image")
@@ -62,7 +62,7 @@ const sweeps = report.actions.filter(action => action.tool === "panorama")
 const reached = report.actions.find(action => action.result.stop_reason === "target_reached")
 const stages=[
 [0,0,'INITIAL SCAN','Two markers and a low box','The red box is visible in the centre camera. It sits below the LiDAR plane, so the blue path to A goes right through it. Select the left and right frames to see markers 1 and 2.'],
-[1,0,'OBSTACLE VETO','A remembered obstacle changes the route','A pin 52 cm ahead blocks the direct path. With the box marked in red, the new blue route bends to the right. The camera view stays the same because Mouse is still at the start.'],
+[1,0,'OBSTACLE VETO','A remembered obstacle changes the route','The two bottom corners put the front edge about 43 cm ahead. Assuming a square puts the centre about 52 cm ahead. With the box marked in red, the new blue route bends to the right. The camera view stays the same because Mouse is still at the start.'],
 [2,1,'TARGET REACHED','Marker 3 comes into view','Mouse took a '+(reached.result.travel_cm/100).toFixed(2)+' m detour to a point 1.05 m ahead. The teal trail shows the route. The screen is now to the left and the keep-out remains on the map.']]
 const el=id=>document.getElementById(id)
 const steps=Array.from(document.querySelectorAll('nav button')),cams=Array.from(document.querySelectorAll('#cams button'))

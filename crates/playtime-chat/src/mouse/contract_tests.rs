@@ -308,3 +308,116 @@ async fn repeated_exposure_is_never_returned_as_fresh() {
     assert!(v["error"].as_str().unwrap().contains("stale frame"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn locate_is_read_only_and_uses_the_requested_exposure() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let pano = call(
+        &mut ws,
+        "panorama",
+        json!({"angles_deg":[-90,0,90],"tilt_deg":-15}),
+    )
+    .await;
+    assert_eq!(pano["gimbal_recentered"], true);
+    for (i, side) in [(0, -1.), (2, 1.)] {
+        let p = call(
+            &mut ws,
+            "locate_object",
+            json!({
+            "frame_id":pano["frames"][i]["frame_id"],"x_px":240,"y_px":145}),
+        )
+        .await;
+        let y = p["contact"]["dy_m"].as_f64().unwrap();
+        assert!((y - side * 0.2 / 15f64.to_radians().tan()).abs() < 1e-8);
+        assert!(p.get("suggested_pin").is_none());
+    }
+    let mut click = json!({"frame_id":pano["frames"][1]["frame_id"],"x_px":240,"y_px":240});
+    let shot = call(&mut ws, "look", json!({})).await;
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "stale_or_unknown_frame"
+    );
+    click["frame_id"] = shot["frame_id"].clone();
+    click["x2_px"] = json!(310);
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "incomplete_pixel"
+    );
+    click["y2_px"] = json!(240);
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["reason"],
+        "unconfirmed_edge"
+    );
+    let click = json!({"frame_id":shot["frame_id"],"x_px":165,"y_px":305,"x2_px":315,"y2_px":305});
+    assert_eq!(
+        call(&mut ws, "locate_object", click.clone()).await["suggested_pin"]["low_obstacle"],
+        true
+    );
+    let sim = ws.sim.as_ref().unwrap();
+    assert!(sim.pins.is_empty());
+    assert_eq!(sim.revision, 1);
+    assert_eq!(
+        call(&mut ws, "step", json!({"kind":"pivot","angle_deg":30})).await["ok"],
+        true
+    );
+    assert_eq!(
+        call(&mut ws, "locate_object", click).await["reason"],
+        "stale_or_unknown_frame"
+    );
+}
+
+#[tokio::test]
+async fn locate_never_uses_synthetic_optics_for_live_input() {
+    let (mut ws, server) = fixture(vec![]).await;
+    let result = call(
+        &mut ws,
+        "locate_object",
+        json!({"frame_id":1,"x_px":240,"y_px":293}),
+    )
+    .await;
+    assert_eq!(result, json!({"ok":false,"reason":"uncalibrated_camera"}));
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn approximate_clicks_refine_on_the_captured_pixels_at_different_angles() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    // Include tilted, off-axis and near-bottom-of-frame faces. Keep the
+    // clicks deliberately imprecise, like the first simulated VLM survey.
+    for (pan, tilt, [x, y, u, v]) in [
+        (0, 0, [185, 310, 335, 310]),
+        (0, -20, [165, 195, 315, 195]),
+        (12, -12, [92, 250, 247, 228]),
+        (-14, -10, [245, 242, 410, 256]),
+    ] {
+        let look = call(&mut ws, "look", json!({"pan_deg":pan,"tilt_deg":tilt})).await;
+        let m = call(
+            &mut ws,
+            "locate_object",
+            json!({"frame_id":look["frame_id"],
+            "x_px":x,"y_px":y,"x2_px":u,"y2_px":v}),
+        )
+        .await;
+        assert_eq!(m["ok"], true, "{m}");
+        let err = |p: &Value| (p["y_m"].as_f64().unwrap() - 0.52).hypot(p["x_m"].as_f64().unwrap());
+        let refined = err(&m["suggested_pin"]);
+        assert!(
+            refined < 0.005 && refined < err(&m["unrefined_center"]),
+            "{m}"
+        );
+    }
+}

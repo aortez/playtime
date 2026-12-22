@@ -1,9 +1,19 @@
 //! Small deterministic test room. The planner sees accumulated scans and
 //! recorded pins. The camera and physical contact oracle also see the low box.
 use super::draw::Canvas;
+use super::landmarks::camera::CameraFrame;
 use super::landmarks::{FREE, OCCUPIED, UNKNOWN, Viewpoint};
 use super::spatial::{CLEARANCE, FOV, KEEP_OUT_MARGIN};
 use super::*;
+
+// Keep at most one capture (one frame or a panorama). The PNG is the
+// exact input shown to the model, including clipping and occlusion.
+#[derive(Clone, Debug)]
+pub(super) struct Exposure {
+    pub id: u64,
+    pub frame: CameraFrame,
+    pub png: Vec<u8>,
+}
 
 pub(super) const CAM_W: u32 = 480;
 pub(super) const CAM_H: u32 = 320;
@@ -13,7 +23,7 @@ const RES: f64 = 0.05;
 const X0: f64 = -1.8;
 const Y0: f64 = -1.15;
 const BOX: Point = Point { x_m: 0., y_m: 0.52 };
-const BOX_RADIUS: f64 = 0.095;
+const BOX_HALF: f64 = 0.095;
 const TAGS: [(Point, &str, [u8; 4]); 3] = [
     (
         Point {
@@ -254,7 +264,11 @@ impl SimState {
             if samples(from, p).any(|q| self.solid(q, CLEARANCE)) {
                 return json!({"ok":false,"vetoed":true,"reason":"obstacle_veto"});
             }
-            if BOX.segment_distance(from, p) <= BOX_RADIUS + CLEARANCE {
+            if samples(from, p).any(|q| {
+                let x = ((q.x_m - BOX.x_m).abs() - BOX_HALF).max(0.);
+                let y = ((q.y_m - BOX.y_m).abs() - BOX_HALF).max(0.);
+                x.hypot(y) <= CLEARANCE
+            }) {
                 return json!({"ok":false,"reason":"simulated_contact","settled":true});
             }
             len += from.distance(p);
@@ -277,6 +291,7 @@ impl SimState {
         )
     }
     fn finish(&mut self, len: f64, angle: f64) -> Value {
+        self.frames.clear();
         self.steps_executed += 1;
         self.revision += 1;
         self.scan();
@@ -285,77 +300,144 @@ impl SimState {
             "forward_clearance_m":self.forward_clearance_m})
     }
 
-    // Pinhole preview with range-scaled walls, numbered fiducials and a short box.
-    // No privileged object labels or bearings are returned with the JPEG/PNG.
-    pub(super) fn camera(&self) -> Result<Vec<u8>> {
-        let mut img = Canvas::new(CAM_W, CAM_H);
-        let horizon = 145. + self.tilt_deg as f32 * 4.;
-        let fx = (CAM_W as f64 / 2.) / (FOV.to_radians() / 2.).tan();
-        img.rect(0., 0., 480., 320., [230, 235, 239, 255]);
-        img.rect(0., horizon, 480., 320., [184, 170, 148, 255]);
-        for x in 0..CAM_W {
-            let a = ((x as f64 - 240.) / fx).atan();
-            let z = self.ray(self.pose, self.pan_deg + a.to_degrees()) * a.cos();
-            let y = horizon + (fx * 0.20 / z) as f32;
-            let top = horizon - (fx * 0.55 / z) as f32;
-            let shade = (196. - z * 27.) as u8;
-            img.rect(
-                x as f32,
-                top,
-                1.,
-                y - top,
-                [shade, shade + 8, shade + 16, 255],
-            );
-            img.rect(x as f32, y - 5., 1., 5., [69, 85, 94, 255]);
+    // Fixed, rectified simulator optics. No physical calibration is implied.
+    pub(super) fn optics(&self) -> CameraFrame {
+        let f = CAM_W as f64 / 2. / (FOV.to_radians() / 2.).tan();
+        CameraFrame {
+            width: CAM_W,
+            height: CAM_H,
+            fx: f,
+            fy: f,
+            cx: CAM_W as f64 / 2.,
+            cy: 145.,
+            height_m: 0.20,
+            rover: self.pose,
+            camera: MapPose {
+                heading_deg: self.pose.heading_deg + self.pan_deg,
+                ..self.pose
+            },
+            tilt_deg: self.tilt_deg,
         }
-        for (p, label, fill) in TAGS.into_iter().chain([(BOX, "", [204, 43, 36, 255])]) {
+    }
+
+    pub(super) fn camera(&self, frame: CameraFrame) -> Result<Vec<u8>> {
+        let mut img = Canvas::new(CAM_W, CAM_H);
+        let horizon = frame.cy + frame.fy * frame.tilt_deg.to_radians().tan();
+        img.rect(0., 0., CAM_W as f32, CAM_H as f32, [230, 235, 239, 255]);
+        img.rect(
+            0.,
+            horizon as f32,
+            CAM_W as f32,
+            CAM_H as f32,
+            [184, 170, 148, 255],
+        );
+
+        // Draw room and screen walls in layer order. All geometry, including
+        // the visible floor edge of the box, uses the same exposure.
+        let rectangle = |l, b, r, t| {
+            [
+                Point::new(l, b),
+                Point::new(r, b),
+                Point::new(r, t),
+                Point::new(l, t),
+            ]
+        };
+        for (walls, inside) in [
+            (rectangle(-1.65, -1., 1.65, 2.1), true),
+            (
+                rectangle(-0.58, self.screen_y, -0.22, self.screen_y + 0.09),
+                false,
+            ),
+        ] {
+            for (i, &a) in walls.iter().enumerate() {
+                let b = walls[(i + 1) % 4];
+                if !inside && !faces_camera(frame, a, b) {
+                    continue;
+                }
+                let shade = if inside { 135 } else { 171 } + (i % 2) as u8 * 10;
+                face(
+                    &mut img,
+                    frame,
+                    a,
+                    b,
+                    0.,
+                    0.75,
+                    [shade, shade + 8, shade + 16, 255],
+                );
+                face(&mut img, frame, a, b, 0., 0.025, [69, 85, 94, 255]);
+            }
+        }
+
+        for (p, label, fill) in TAGS {
             if !self.visible(p) {
                 continue;
             }
-            let camera = MapPose {
-                heading_deg: self.pose.heading_deg + self.pan_deg,
-                ..self.pose
+            let Some((x, y, d)) = frame.project(p, 0.2) else {
+                continue;
             };
-            let (f, r) = camera.local(p);
-            if f <= 0.09 || r.atan2(f).abs() > FOV.to_radians() / 2. {
+            if d <= 0.06 || x < 0. || x >= CAM_W as f64 {
                 continue;
             }
-            let k = (fx / f) as f32;
-            let x = 240. + r as f32 * k;
-            if label.is_empty() {
-                let y = horizon + 0.10 * k;
-                let w = k * BOX_RADIUS as f32;
-                img.rect(x - w, y, 2. * w, 0.10 * k, fill);
-                img.polygon(
-                    &[
-                        (x - w, y),
-                        (x - w * 0.85, y - 0.024 * k),
-                        (x + w * 0.85, y - 0.024 * k),
-                        (x + w, y),
-                    ],
-                    [241, 96, 68, 255],
-                );
-                img.rect(x - w, y + 0.03 * k, 2. * w, 0.012 * k, [255, 223, 171, 255]);
-            } else {
-                let w = (0.085 * k).clamp(17., 72.);
-                img.rect(x - 3., horizon, 6., 0.20 * k, [34, 47, 68, 255]);
-                img.rect(
-                    x - w - 3.,
-                    horizon - w - 3.,
-                    2. * w + 6.,
-                    2. * w + 6.,
-                    [27, 39, 50, 255],
-                );
-                img.rect(x - w, horizon - w, 2. * w, 2. * w, fill);
-                img.text(
-                    x - 0.4 * w,
-                    horizon + 0.5 * w,
-                    1.6 * w,
-                    label,
-                    [10, 32, 50, 255],
-                );
+            let (x, y) = (x as f32, y as f32);
+            let w = (0.085 * frame.fx / d).clamp(17., 72.) as f32;
+            if let Some((u, v, _)) = frame.project(p, 0.) {
+                img.line((x, y), (u as f32, v as f32), 6., [34, 47, 68, 255]);
+            }
+            img.rect(
+                x - w - 3.,
+                y - w - 3.,
+                2. * w + 6.,
+                2. * w + 6.,
+                [27, 39, 50, 255],
+            );
+            img.rect(x - w, y - w, 2. * w, 2. * w, fill);
+            img.text(x - 0.4 * w, y + 0.5 * w, 1.6 * w, label, [10, 32, 50, 255]);
+        }
+        if self.visible(BOX) {
+            let base = rectangle(
+                BOX.x_m - BOX_HALF,
+                BOX.y_m - BOX_HALF,
+                BOX.x_m + BOX_HALF,
+                BOX.y_m + BOX_HALF,
+            );
+            for (i, &a) in base.iter().enumerate() {
+                let b = base[(i + 1) % 4];
+                if !faces_camera(frame, a, b) {
+                    continue;
+                }
+                let color = if i % 2 == 0 {
+                    [204, 43, 36, 255]
+                } else {
+                    [159, 32, 31, 255]
+                };
+                face(&mut img, frame, a, b, 0., 0.1, color);
+                face(&mut img, frame, a, b, 0.058, 0.07, [255, 223, 171, 255]);
+            }
+            let top = frame.project_face(&base.map(|p| (p, 0.1)));
+            if top.len() >= 3 {
+                img.polygon(&top, [241, 96, 68, 255]);
             }
         }
         img.finish().map_err(Into::into)
+    }
+}
+
+fn faces_camera(frame: CameraFrame, a: Point, b: Point) -> bool {
+    let eye = frame.camera.position;
+    (b.x_m - a.x_m) * (eye.y_m - a.y_m) < (b.y_m - a.y_m) * (eye.x_m - a.x_m)
+}
+
+fn face(
+    img: &mut Canvas,
+    frame: CameraFrame,
+    a: Point,
+    b: Point,
+    lo: f64,
+    hi: f64,
+    color: [u8; 4],
+) {
+    let poly = frame.project_face(&[(a, lo), (b, lo), (b, hi), (a, hi)]);
+    if poly.len() >= 3 {
+        img.polygon(&poly, color);
     }
 }

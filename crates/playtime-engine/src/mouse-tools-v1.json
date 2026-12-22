@@ -61,6 +61,42 @@
   {
     "type": "function",
     "function": {
+      "name": "locate_object",
+      "description": "Estimate a floor contact from a simulated camera image. Use original pixels from the top left, x right, y down. For a square box give BOTH ends of one fully visible bottom edge to get a suggested_pin. Both corners are refined against image edges. On unconfirmed_edge take a clearer view. One point gives the exact clicked ray only. Read-only. Live optics are uncalibrated.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "frame_id": {
+            "type": "integer",
+            "description": "From the latest look or panorama, before rover motion."
+          },
+          "x_px": {
+            "type": "number"
+          },
+          "y_px": {
+            "type": "number"
+          },
+          "x2_px": {
+            "type": "number",
+            "description": "Optional second bottom corner x."
+          },
+          "y2_px": {
+            "type": "number",
+            "description": "Optional second bottom corner y."
+          }
+        },
+        "required": [
+          "frame_id",
+          "x_px",
+          "y_px"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "get_map_state",
       "description": "Read the latest LiDAR clearances, odometer/motion supervisor status, and last step summary.",
       "parameters": {

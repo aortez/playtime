@@ -5,6 +5,7 @@
 
 // draw and landmarks are the portable Mouse renderer, versioned here so a
 // standalone Playtime checkout can run the offline missions. See docs/mouse.md.
+mod contact;
 #[cfg(test)]
 mod contract_tests;
 mod draw;
@@ -79,6 +80,8 @@ struct SimState {
     cells: Vec<u8>,
     revision: u64,
     steps_executed: u64,
+    frame_id: u64,
+    frames: Vec<sim::Exposure>,
 }
 
 pub struct MouseWorkspace {
@@ -128,6 +131,8 @@ impl MouseWorkspace {
                     cells: vec![],
                     revision: 1,
                     steps_executed: 0,
+                    frame_id: 0,
+                    frames: vec![],
                 };
                 state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
@@ -184,7 +189,7 @@ impl MouseWorkspace {
             "Motion is disarmed (stationary inspection mode); all wheel requests are refused."
         };
         format!(
-            "{mode} {motion} Available tools: get_vitals, look, panorama, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, stop. Persistent notes live at {}.",
+            "{mode} {motion} Available tools: get_vitals, look, panorama, locate_object, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, stop. Persistent notes live at {}.",
             self.notes_path.display()
         )
     }
@@ -469,8 +474,11 @@ impl MouseWorkspace {
                 }
                 let pan = sim.pan_deg;
                 let tilt = sim.tilt_deg;
-                let png = sim.camera()?;
-                let label = format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg");
+                let frame = sim.optics();
+                let png = sim.camera(frame)?;
+                sim.frame_id += 1;
+                let id = sim.frame_id;
+                let label = format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}");
                 let img = ImageAttachment::from_bytes(
                     "image/png",
                     &png,
@@ -482,6 +490,7 @@ impl MouseWorkspace {
                 let meta = json!({
                     "ok": true,
                     "source": "simulated",
+                    "frame_id":id,
                     "pan_deg": pan,
                     "tilt_deg": tilt,
                     "width": sim::CAM_W,
@@ -489,6 +498,7 @@ impl MouseWorkspace {
                     "bytes": png.len(),
                     "sha256": img.sha256,
                 });
+                sim.frames.push(sim::Exposure { id, frame, png });
                 Ok((meta, img))
             }
         }
@@ -505,7 +515,13 @@ impl MouseWorkspace {
                 json!({"ok":false,"error":"mouse tool cancelled or deadline expired"}),
             );
         }
+        if matches!(request.name.as_str(), "look" | "panorama")
+            && let Some(sim) = &mut self.sim
+        {
+            sim.frames.clear();
+        }
         let res = match request.name.as_str() {
+            "locate_object" => Ok(Outcome::Tool(self.locate_object(&request.arguments))),
             "get_vitals" => self.fetch_vitals(deadline, cancel).await.map(Outcome::Tool),
             "look" => {
                 let pan = request.arguments.get("pan_deg").and_then(Value::as_f64);
@@ -1251,6 +1267,7 @@ mod tests {
         );
         for name in [
             "get_map_image",
+            "locate_object",
             "record_landmark",
             "move_path",
             "navigate_to_viewpoint",
