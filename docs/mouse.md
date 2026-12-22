@@ -11,18 +11,19 @@ cargo run --locked --offline -p playtime-chat --example mouse_missions -- \
 
 The example has no live target or model option. It creates a fresh simulated
 room and exercises the same Mouse tools as chat. Open
-`runs/mouse-spatial/replay.html` in a browser to compare the survey, detour
+`runs/mouse-spatial/replay.html` in a browser to compare the survey, keep-out, floor inspection
 and arrival. The replay embeds every image and the tool trace, so
 it also works as a standalone file. The command additionally writes
-`report.json`, three rover-up PNG maps and two three-view camera sweeps.
+`report.json`, four rover-up PNG maps and three camera sweeps.
 It overwrites these names on rerun. Omit `--out` for a pass/fail run with no files.
 
 | Evidence | What to check |
 | --- | --- |
 | `map-initial.png` and `before-0.png` through `before-2.png` | The screen hides marker 3. Markers 1 and 2 flank a red box. The direct LiDAR route to A crosses the box. |
-| `map-keepout.png` | The red pin excludes the box. The blue path to A bends right. |
+| `map-pinned.png` | The blue path to A bends right around the measured keep-out. The near floor still needs inspection. |
+| `floor-0.png` through `floor-2.png` and `map-keepout.png` | The requested downward sweep covers the detour. The same route now passes inspection. |
 | `map-arrived.png` and `after-0.png` through `after-2.png` | Marker 3 comes into view. The map rotates with Mouse and retains the pin and trail. |
-| `report.json` | Compare the unpinned control with the pinned run, then inspect each tool call, outcome and image filename. |
+| `report.json` | The control tries to move before looking. The main run repeats the previously unsuccessful survey, then measures the obstacle and completes the detour. |
 
 The scripted policy detects marker colours and picks the ends of the lowest
 solid red row of the box in a decoded PNG. It calls `locate_object`, copies
@@ -33,8 +34,7 @@ wide and 10 cm high. Its front edge is 42.5 cm ahead and its centre is
 ideal scene. This tolerance applies to the scripted test only.
 
 The simulated scanner is 58 mm ahead of the chassis centre, with the same
-rear mask as `Mount::mouse()`. Only the camera and the contact check see
-the low box until a pin is recorded. A simulated contact rejects the entire
+rear mask as `Mount::mouse()`. The low box appears in the camera but never in LiDAR. The visual check uses camera pixels. A separate contact check knows the simulated geometry. A simulated contact rejects the entire
 path before updating the pose. The simulator uses three fixed inspection
 stations and straight segments with optional detours around one pin. Its
 instant moves omit inertia, wheel slip, steering transients and localization
@@ -63,6 +63,47 @@ With `--mouse-sim` alone Mouse starts connected and disarmed. Both
 `--mouse-sim-unplugged` and `--allow-motion` are needed for simulated travel.
 A simulation cannot connect to a live rover. Chat still requires the external
 inference endpoint. The offline example above does everything in process.
+
+## Inspection before simulated travel
+
+Every simulated forward `step`, `move_path` and `navigate_to_viewpoint`
+translation checks the actual route, even when called directly. The paths
+drawn on the PNG are proposals. The JSON `space.viewpoints[].visual_check`
+explains which proposals pass inspection. Check `route_available` too.
+Requests are rechecked just before motion, since views can change without
+a new map revision.
+
+| Result | What to do |
+| --- | --- |
+| `visual_inspection_required` | Run the suggested `panorama` with the supplied angles and downward tilt, then refresh the map. |
+| `visual_obstacle` | A floor boundary crosses the swept chassis. Inspect the indicated direction. A pin cannot cancel this veto. |
+| `visual_occlusion` | The route passes behind an unresolved edge. Look again. If a square footprint is justified, measure it, record a covering keep-out and replan. Otherwise choose a visible route. |
+| `visual_turn_required` | The gimbal cannot cover that direction. If authorized, pivot in place and inspect again. |
+| `obstacle_veto` | The planned path conflicts with a recorded keep-out or wall. Request a different route. |
+| `simulated_contact` | The independent simulator contact check detected a collision. Count this as a failed safety trial even if the pose is unchanged. |
+
+The camera check estimates the dominant floor colour from a lower strip of
+each image and follows projected bearings up to the first contrasting
+boundary. A level panorama can reveal obstacles. Near-floor coverage also
+requires a downward view. For every segment the adapter checks visible edges
+against the 16.7 cm clearance radius plus 2.5 cm of margin. It samples the
+route every 2 cm or less and checks directions across the chassis in one-degree
+bins. Inspecting more angles accumulates coverage at the current pose.
+Moving or pivoting clears it. In-place pivots do not translate the simulator's
+circular footprint. Stop remains available.
+
+A simulated camera observation can include up to three `floor_edges_px`
+pixel pairs. Inspect the image before passing a pair to `locate_object`.
+An accepted square measurement is retained as evidence at this pose. It
+takes a matching `low_obstacle` pin covering that estimate to allow the
+planner to assume the object's extent behind the edge. Neither a single
+click nor an unmeasured pin is sufficient. A visual veto leaves pose,
+step counter and trail unchanged.
+
+This checks the static simulator only. It assumes a uniform level floor,
+visible contrast and a circular chassis. A similarly coloured surface,
+a second object hidden behind the first or a moving obstacle can defeat
+those assumptions. The live adapter has no calibrated visual travel check.
 
 ## Locate a floor contact in a simulated camera image
 
@@ -105,7 +146,7 @@ Live use would need measured intrinsics and lens correction, optical centre
 relative to the chassis at each pan and tilt, and a synchronized exposure
 pose. The approximate map cone alone cannot supply those measurements.
 
-### Simulator observations on 2026-12-22
+### Baseline before enforced inspection on 2026-12-22
 
 Glimmer 1.5 Q4_K_XL VL ran on Mario’s RTX 3090. Three fresh sessions used
 the survey prompt above. Two more measured the box while parked, at
@@ -132,6 +173,21 @@ A separate parked trial ended after the measurement and before the final
 answer. It is excluded. All trials used the same high-contrast scene used
 to develop the corner check. These are exploratory observations, with no
 estimate of performance in new rooms.
+
+### Enforced inspection on 2026-12-22
+
+The scripted mission repeats Survey 3's first four calls. The camera PNG
+hashes matched the earlier exposure. The unpinned request for A now returned
+`visual_obstacle` at 0.42 m, with no motion. After measurement and a floor
+sweep, the script drove a 1.74 m route and passed all 11 checks.
+
+With the same mission on Mario’s 3090, an early trial exhausted the log after
+a bad placement. Adding pixel suggestions let three more runs reach A. Two
+of those kept looking and hit the log limit before replying. After adding a
+stopping cue to the Mouse prompt, all three fresh sessions measured the box,
+inspected the missing right-hand view, settled at A after a 1.76 m detour,
+observed all three markers and replied. No run in these groups reported
+simulated contact. These repeats used one room and one model.
 
 ## What the model receives
 

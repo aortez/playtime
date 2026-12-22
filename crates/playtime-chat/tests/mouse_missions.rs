@@ -11,7 +11,18 @@ async fn scripted_sim_mission() -> playtime_chat::Result<()> {
     let report = result?;
     assert_eq!(report["passed"], report["total"]);
     let html = replay?;
-    assert_eq!(html.matches("data:image/png;base64,").count(), 9);
+    assert_eq!(html.matches("data:image/png;base64,").count(), 13);
+    let actions = report["actions"].as_array().unwrap();
+    assert_eq!(actions[3]["result"]["reason"], "visual_obstacle");
+    assert_eq!(
+        report["control"]["result"]["reason"],
+        "visual_inspection_required"
+    );
+    assert!(
+        actions
+            .iter()
+            .all(|a| a["result"]["reason"] != "simulated_contact")
+    );
     assert!(!html.contains("__MOUSE_DATA__"));
     Ok(())
 }

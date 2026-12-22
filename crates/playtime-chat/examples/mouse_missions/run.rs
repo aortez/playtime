@@ -134,10 +134,20 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
     let (control, _) = trial.call("move_path", straight.clone(), "").await?;
     let baseline = trial.log.pop().unwrap();
     trial.robot = robot()?;
+    // Reproduce the initial decisions in the third Glimmer survey. In
+    // particular, ask for A after seeing the box but before pinning it.
+    trial.call("get_vitals", json!({}), "").await?;
     let (start, first) = trial
         .call("get_map_image", json!({}), "map-initial")
         .await?;
     let (sweep, before) = trial.call("panorama", json!({}), "before").await?;
+    let (unmeasured, _) = trial
+        .call(
+            "navigate_to_viewpoint",
+            json!({"revision":start["space"]["revision"],"id":"A"}),
+            "",
+        )
+        .await?;
     let (i, (left, right, y)) = before
         .iter()
         .enumerate()
@@ -160,6 +170,27 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
     observed_box["name"] = json!("LDROBOT box");
     let (pin, _) = trial.call("record_landmark", observed_box, "").await?;
     let (blocked, _) = trial.call("move_path", straight, "").await?;
+    let (pinned, _) = trial.call("get_map_image", json!({}), "map-pinned").await?;
+    let missing = pinned["space"]["viewpoints"]
+        .as_array()
+        .ok_or("missing candidates")?
+        .iter()
+        .find(|v| v["id"] == "A")
+        .ok_or("missing detour")?["visual_check"]
+        .clone();
+    if missing["reason"] != "visual_inspection_required" {
+        return Err(format!("expected missing detour views, got {missing}").into());
+    }
+    let (preflight, _) = trial
+        .call(
+            "navigate_to_viewpoint",
+            json!({"revision":pinned["space"]["revision"],"id":"A"}),
+            "",
+        )
+        .await?;
+    trial
+        .call("panorama", missing["arguments"].clone(), "floor")
+        .await?;
     let (map, annotated) = trial
         .call("get_map_image", json!({}), "map-keepout")
         .await?;
@@ -211,8 +242,29 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
             !visible(&before, [48, 201, 247]) && visible(&after, [48, 201, 247]),
         ),
         (
-            "Without the pin the same direct route makes contact",
-            control["reason"] == "simulated_contact" && has_route(&start),
+            "Block an uninspected path and report the missing floor views",
+            control["reason"] == "visual_inspection_required"
+                && control["vetoed"] == true
+                && !has_route(&start),
+        ),
+        (
+            "Stop the unmeasured survey route before contact or motion",
+            unmeasured["reason"] == "visual_obstacle"
+                && unmeasured["vetoed"] == true
+                && unmeasured["observed_frame_id"] == sweep["frames"][i]["frame_id"]
+                && pinned["space"]["pose"] == start["space"]["pose"]
+                && pinned["space"]["trail_points"] == start["space"]["trail_points"]
+                && !trial
+                    .log
+                    .iter()
+                    .any(|a| a["result"]["reason"] == "simulated_contact"),
+        ),
+        (
+            "Require a floor sweep for the new detour even with a recorded pin",
+            preflight == missing
+                && !has_route(&pinned)
+                && has_route(&map)
+                && map["space"]["pose"] == start["space"]["pose"],
         ),
         (
             "Veto the direct route once the box is recorded",
@@ -231,6 +283,7 @@ pub async fn run(out: Option<&Path>) -> Result<Value> {
             "Reach A via a detour",
             has_route(&map)
                 && movement["stop_reason"] == "target_reached"
+                && movement["step_id"] == 1
                 && movement["travel_cm"].as_f64().is_some_and(|v| v > 110.)
                 && arrival["space"]["pose"]["y_m"] == 1.05,
         ),

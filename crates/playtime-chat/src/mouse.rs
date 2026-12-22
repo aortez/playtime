@@ -9,6 +9,7 @@ mod contact;
 #[cfg(test)]
 mod contract_tests;
 mod draw;
+mod inspection;
 mod landmarks;
 mod sim;
 mod spatial;
@@ -82,6 +83,7 @@ struct SimState {
     steps_executed: u64,
     frame_id: u64,
     frames: Vec<sim::Exposure>,
+    inspection: inspection::Inspection,
 }
 
 pub struct MouseWorkspace {
@@ -133,6 +135,7 @@ impl MouseWorkspace {
                     steps_executed: 0,
                     frame_id: 0,
                     frames: vec![],
+                    inspection: Default::default(),
                 };
                 state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
@@ -487,10 +490,13 @@ impl MouseWorkspace {
                     Some(label),
                 )
                 .map_err(|e| e.0)?;
+                let pixels = tiny_skia::Pixmap::decode_png(&png)?;
+                let edges = sim.inspection.observe(id, frame, &pixels);
                 let meta = json!({
                     "ok": true,
                     "source": "simulated",
                     "frame_id":id,
+                    "floor_edges_px":edges,
                     "pan_deg": pan,
                     "tilt_deg": tilt,
                     "width": sim::CAM_W,
@@ -498,6 +504,7 @@ impl MouseWorkspace {
                     "bytes": png.len(),
                     "sha256": img.sha256,
                 });
+
                 sim.frames.push(sim::Exposure { id, frame, png });
                 Ok((meta, img))
             }
@@ -1107,7 +1114,7 @@ mod tests {
         };
         assert_ne!(left_imgs[0].sha256, right_imgs[0].sha256);
 
-        // Unplugged rover with explicit tether_state=disconnected and allow_motion=true permits bounded forward step.
+        // Even when unplugged and armed, translations need a near-floor view.
         let mut free_ws = MouseWorkspace::open(
             MouseTarget::Simulated(SimMouseConfig {
                 charging: false,
@@ -1118,17 +1125,28 @@ mod tests {
             notes,
         )
         .unwrap();
-        let Outcome::Tool(moved) = free_ws
-            .execute_tool(
-                &ToolRequest {
-                    name: "step".into(),
-                    arguments: json!({"kind": "forward", "distance_m": 0.15}),
-                },
-                deadline,
-                cancel,
-            )
+        let request = ToolRequest {
+            name: "step".into(),
+            arguments: json!({"kind":"forward","distance_m":0.15}),
+        };
+        let Outcome::Tool(parked) = free_ws
+            .execute_tool(&request, deadline, cancel.clone())
             .await
         else {
+            panic!()
+        };
+        assert_eq!(parked["reason"], "visual_inspection_required");
+        let _ = free_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "panorama".into(),
+                    arguments: parked["arguments"].clone(),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(moved) = free_ws.execute_tool(&request, deadline, cancel).await else {
             panic!("expected tool result");
         };
         assert_eq!(moved["ok"], true);

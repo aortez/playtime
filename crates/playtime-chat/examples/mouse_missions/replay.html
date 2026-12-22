@@ -44,7 +44,7 @@ nav{flex-wrap:wrap}
 </style>
 <header><span>MOUSE &nbsp;/&nbsp; OFFLINE SIMULATION</span><b><span id="score"></span> CHECKS PASSED</b></header>
 <h1>Behind the screen</h1>
-<nav aria-label="Mission stage"><button>1 &nbsp; Survey</button><button>2 &nbsp; Detour</button><button>3 &nbsp; Arrival</button></nav>
+<nav aria-label="Mission stage"><button>1 &nbsp; Survey</button><button>2 &nbsp; Keep-out</button><button>3 &nbsp; Floor check</button><button>4 &nbsp; Arrival</button></nav>
 <main>
 <section><img id="map" width="1024" style="height:auto" alt="Rover-up occupancy map with trail, camera cone and candidate routes">
 <div class="stat"><span id="rev"></span><span id="pose"></span></div></section>
@@ -54,16 +54,18 @@ nav{flex-wrap:wrap}
 </main>
 <details><summary>Mission checks</summary><ul id="checks"></ul></details>
 <details><summary>Tool calls, observations and outcomes</summary><pre id="raw"></pre></details>
-<footer>This replay uses scripted actions and simulated camera images. The script picks the bottom corners by colour. Rust uses those pixels to estimate the front edge and centre on a level floor. Only the scorer knows the box position. The separate unpinned control run starts from the same pose.</footer>
+<footer>This replay uses scripted actions and simulated camera images. The script picks the bottom corners by colour. Rust uses those pixels to estimate the front edge and centre on a level floor. Only the scorer knows the box position. The motion check separately finds floor edges from contrast. The control requests a path before any images are available.</footer>
 <script>
 const {report, files} = __MOUSE_DATA__
 const maps = report.actions.filter(action => action.tool === "get_map_image")
 const sweeps = report.actions.filter(action => action.tool === "panorama")
 const reached = report.actions.find(action => action.result.stop_reason === "target_reached")
+const veto=report.actions.find(action=>action.result.reason==='visual_obstacle')
 const stages=[
-[0,0,'INITIAL SCAN','Two markers and a low box','The red box is visible in the centre camera. It sits below the LiDAR plane, so the blue path to A goes right through it. Select the left and right frames to see markers 1 and 2.'],
-[1,0,'OBSTACLE VETO','A remembered obstacle changes the route','The two bottom corners put the front edge about 43 cm ahead. Assuming a square puts the centre about 52 cm ahead. With the box marked in red, the new blue route bends to the right. The camera view stays the same because Mouse is still at the start.'],
-[2,1,'TARGET REACHED','Marker 3 comes into view','Mouse took a '+(reached.result.travel_cm/100).toFixed(2)+' m detour to a point 1.05 m ahead. The teal trail shows the route. The screen is now to the left and the keep-out remains on the map.']]
+[0,0,'VISUAL OBSTACLE','Mouse stays parked','The blue LiDAR route to A crosses a low box. Before Mouse measures or pins it, the camera check flags a floor boundary '+Math.round(veto.result.range_m*100)+' cm ahead. Mouse refuses the move. Look left and right for markers 1 and 2.'],
+[1,0,'KEEP-OUT RECORDED','The planner proposes a detour','Mouse measures the bottom edge and records a square footprint. The pin rules out the direct route. The new route goes right, but the level panorama misses the near floor. Mouse still refuses to move.'],
+[2,1,'FLOOR INSPECTED','The new route passes inspection','Mouse tilts down and scans the requested directions. The new views cover the detour. An older map revision is still refused. Mouse can now request A on the refreshed map.'],
+[3,2,'TARGET REACHED','Marker 3 comes into view','Mouse travelled '+(reached.result.travel_cm/100).toFixed(2)+' m to a point 1.05 m ahead. The teal trail shows the route. The screen is now to the left and the keep-out remains on the map.']]
 const el=id=>document.getElementById(id)
 const steps=Array.from(document.querySelectorAll('nav button')),cams=Array.from(document.querySelectorAll('#cams button'))
 function show(i){
@@ -74,8 +76,12 @@ function show(i){
  el('pose').textContent='X '+pose.x_m.toFixed(2)+' m  ·  Y '+pose.y_m.toFixed(2)+' m  ·  Yaw '+Math.round(pose.heading_deg)+'°'
  cams.forEach((b,n)=>{
     const img=sweeps[c].images[n]
+    const camera=sweeps[c].result.frames[n]
+    b.lastChild.textContent=(camera.pan_deg>0?'+':'')+camera.pan_deg+'°'
+    b.querySelector('img').alt='Pan '+camera.pan_deg+'°, tilt '+camera.tilt_deg+'°'
+
     b.querySelector('img').src=files[img]
-    b.onclick=()=>{cams.forEach(t=>t.setAttribute('aria-pressed',t===b));el('big').src=files[img];el('caption').textContent=(i===2?'AT A':'AT START')+'  /  CAMERA '+b.textContent}
+    b.onclick=()=>{cams.forEach(t=>t.setAttribute('aria-pressed',t===b));el('big').src=files[img];el('caption').textContent=(i===3?'AT A':'AT START')+'  /  PAN '+b.textContent+'  /  TILT '+camera.tilt_deg+'°'}
  })
  cams[1].click()
 }

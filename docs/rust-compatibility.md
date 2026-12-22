@@ -2332,3 +2332,13 @@ obstacle. Start a fresh Mouse session for the new prompt and observations.
 Live projection is unavailable pending calibration. Existing session records,
 model locks, controller budgets and goldens are unchanged. See
 [Mouse spatial tools](mouse.md).
+
+## MouseV1 visual inspection before simulated travel (2026-12-22)
+
+New simulated Mouse sessions check the swept route against camera
+observations for all translations. Camera results may include pixel suggestions.
+Viewpoints include a visual check and report unavailable while inspection is
+incomplete. The scripted mission now expects a camera veto on the original
+unpinned route. Its replay has four maps and three sweeps. Start a fresh
+session for the new Mouse prompt. Live motion, controller budgets, archived
+records and goldens are unchanged. See [Mouse spatial tools](mouse.md).

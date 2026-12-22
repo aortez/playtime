@@ -15,7 +15,7 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "Aim the camera gimbal within safe bounds and capture a live camera frame. Returns telemetry metadata plus the captured image.",
+      "description": "Aim the camera gimbal within safe bounds and capture a live camera frame. Returns telemetry metadata plus the captured image. Simulated views also check the floor for obstacles.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -36,7 +36,7 @@
     "type": "function",
     "function": {
       "name": "panorama",
-      "description": "Sweep up to 3 safe gimbal pan angles, capture a camera image at each angle, and return the gimbal to center (0 deg).",
+      "description": "Sweep up to 3 pan angles, capture each image and recenter. In simulation use tilt_deg=-20 and the requested angles_deg for floor inspection. A level sweep alone cannot authorize travel.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -178,7 +178,7 @@
     "type": "function",
     "function": {
       "name": "get_map_image",
-      "description": "Get an annotated rover-up map PNG and body, space, experience and purpose JSON. Includes revision, pose, camera cone, trail, candidate routes, pins and recent outcomes. Red pins are keep-outs even in free LiDAR cells.",
+      "description": "Get an annotated rover-up map PNG and body, space, experience and purpose JSON. Includes revision, pose, camera cone, trail, candidate routes, pins and recent outcomes. Red pins are keep-outs even in free LiDAR cells. In simulation each route includes visual_check. For missing views follow its next_tool and arguments, then refresh this map.",
       "parameters": {
         "type": "object",
         "properties": {},

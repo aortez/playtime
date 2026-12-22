@@ -258,6 +258,9 @@ impl SimState {
         if let Some(l) = self.map().blocking_pin(points, CLEARANCE + KEEP_OUT_MARGIN) {
             return json!({"ok":false,"vetoed":true,"reason":"obstacle_veto","blocked_by":l.label});
         }
+        if let Some(blocked) = self.inspection.veto(self.pose, points, &self.pins) {
+            return blocked;
+        }
         let mut from = self.pose.position;
         let mut len = 0.;
         for &p in points {
@@ -292,6 +295,7 @@ impl SimState {
     }
     fn finish(&mut self, len: f64, angle: f64) -> Value {
         self.frames.clear();
+        self.inspection = Default::default();
         self.steps_executed += 1;
         self.revision += 1;
         self.scan();

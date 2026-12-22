@@ -248,6 +248,17 @@ impl MouseWorkspace {
         let map = self.get_scene(deadline, cancel.clone()).await?;
         let mut space = compact_space(&map);
         if let Some(sim) = &self.sim {
+            // Camera coverage changes while stationary, independently of
+            // the map revision. Recheck the actual path again in follow().
+            for (idx, view) in map.viewpoints.iter().enumerate() {
+                let item = &mut space["viewpoints"][idx];
+                if let Some(veto) = sim.inspection.veto(map.pose, &view.path, &map.landmarks) {
+                    item["route_available"] = json!(false);
+                    item["visual_check"] = veto;
+                } else {
+                    item["visual_check"] = json!({"ok":true});
+                }
+            }
             space["scan_age_ms"] = json!(0);
             space["sectors_deg_min_m_masked"] = Value::Array(
                 sim.sectors
@@ -433,13 +444,14 @@ impl MouseWorkspace {
         }
     }
 
-    /// Read-only projection from the most recent camera observation. The
+    /// Project from the latest observation and retain measured footprints
+    /// as camera evidence. This neither writes pins nor arms motion. The
     /// simulator's object list, scan and current gimbal pose are never queried.
-    pub(super) fn locate_object(&self, args: &Value) -> Value {
-        let Some(sim) = &self.sim else {
+    pub(super) fn locate_object(&mut self, args: &Value) -> Value {
+        let Some(sim) = &mut self.sim else {
             return json!({"ok":false,"reason":"uncalibrated_camera"});
         };
-        let project = || -> std::result::Result<Value, &'static str> {
+        let mut project = || -> std::result::Result<Value, &'static str> {
             let id = args["frame_id"].as_u64().ok_or("missing_frame_id")?;
             let exposure = sim
                 .frames
@@ -463,6 +475,7 @@ impl MouseWorkspace {
             let first = frame.floor_hit(u[0], u[1])?;
             let second = frame.floor_hit(v[0], v[1])?;
             let square = frame.square(&first, &second)?;
+            sim.inspection.remember_square(&square);
             Ok(json!({"ok":true,"source":"simulated","frame_id":id,
                 "assumption":"complete bottom edge of a square on a level floor",
                 "refined_pixels":[u,v],"unrefined_center":raw.center,

@@ -421,3 +421,144 @@ async fn approximate_clicks_refine_on_the_captured_pixels_at_different_angles() 
         );
     }
 }
+
+fn parked_sim() -> MouseWorkspace {
+    MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn translation_needs_relevant_floor_views_at_the_current_pose() {
+    let mut ws = parked_sim();
+    let step = json!({"kind":"forward","distance_m":0.15});
+    for args in [
+        json!({"pan_deg":0,"tilt_deg":35}),
+        json!({"pan_deg":-90,"tilt_deg":-20}),
+        json!({"pan_deg":0,"tilt_deg":0}),
+    ] {
+        call(&mut ws, "look", args).await;
+        let blocked = call(&mut ws, "step", step.clone()).await;
+        assert_eq!(blocked["reason"], "visual_inspection_required", "{blocked}");
+    }
+    let rear = call(
+        &mut ws,
+        "move_path",
+        json!({"waypoints":[{"dx_m":-0.3,"dy_m":0}]}),
+    )
+    .await;
+    assert_eq!(rear["reason"], "visual_turn_required");
+    assert_eq!(call(&mut ws, "stop", json!({})).await["ok"], true);
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    let first = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(first["step_id"], 1, "{first}");
+    let blocked = call(&mut ws, "step", step.clone()).await;
+    assert_eq!(blocked["reason"], "visual_inspection_required");
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    assert_eq!(
+        call(&mut ws, "step", step.clone()).await["reason"],
+        "visual_obstacle"
+    );
+    let turn = call(&mut ws, "step", json!({"kind":"pivot","angle_deg":90})).await;
+    assert_eq!(turn["step_id"], 2);
+    assert_eq!(
+        call(&mut ws, "step", step.clone()).await["reason"],
+        "visual_inspection_required"
+    );
+    call(&mut ws, "panorama", json!({"tilt_deg":-20})).await;
+    let moved = call(&mut ws, "step", step).await;
+    assert_eq!(moved["step_id"], 3, "{moved}");
+}
+
+#[tokio::test]
+async fn observed_edges_block_later_segments_and_survive_unrelated_looks_and_pins() {
+    let mut ws = parked_sim();
+    let map = call(&mut ws, "get_map_image", json!({})).await;
+    let nav = json!({"id":"A","revision":map["space"]["revision"]});
+    assert_eq!(
+        call(&mut ws, "navigate_to_viewpoint", nav.clone()).await["reason"],
+        "visual_inspection_required"
+    );
+    let pano = call(&mut ws, "panorama", json!({})).await;
+    let blocked = call(
+        &mut ws,
+        "move_path",
+        json!({"waypoints":[
+        {"dx_m":0.12,"dy_m":0.05},{"dx_m":0.8,"dy_m":0.05}]}),
+    )
+    .await;
+    assert_eq!(blocked["reason"], "visual_obstacle", "{blocked}");
+    assert_eq!(blocked["observed_frame_id"], pano["frames"][1]["frame_id"]);
+    call(&mut ws, "look", json!({"pan_deg":-90,"tilt_deg":-20})).await;
+    let unrelated = json!({"name":"other","low_obstacle":true,"x_m":1.,"y_m":1.,"radius_m":0.06});
+    assert_eq!(
+        call(&mut ws, "record_landmark", unrelated).await["ok"],
+        true
+    );
+    let offered = call(&mut ws, "get_map_image", json!({})).await;
+    let candidate = &offered["space"]["viewpoints"][0];
+    assert_eq!(candidate["id"], "A");
+    assert_eq!(candidate["route_available"], false);
+    assert_eq!(candidate["visual_check"]["reason"], "visual_obstacle");
+    let blocked = call(
+        &mut ws,
+        "navigate_to_viewpoint",
+        json!({"id":"A","revision":offered["space"]["revision"]}),
+    )
+    .await;
+    assert_eq!(blocked, candidate["visual_check"]);
+    let sim = ws.sim.as_ref().unwrap();
+    assert_eq!(sim.pose, MapPose::default());
+    assert_eq!(sim.steps_executed, 0);
+    assert_eq!(sim.trail.len(), 1);
+    assert_eq!(sim.revision, 2);
+}
+
+#[tokio::test]
+async fn hidden_side_needs_a_measured_footprint_even_with_clear_waypoints() {
+    let mut ws = parked_sim();
+    let pano = call(
+        &mut ws,
+        "panorama",
+        json!({"angles_deg":[0,60,120],"tilt_deg":-20}),
+    )
+    .await;
+    // This path misses the front edge by 29.5 cm. Its last segment would
+    // hit the hidden back of the box. An arbitrary tiny pin is insufficient.
+    let path = json!({"waypoints":[{"dx_m":0.18,"dy_m":0.5},
+        {"dx_m":0.72,"dy_m":0.5},{"dx_m":0.72,"dy_m":0.0}]});
+    let occluded = call(&mut ws, "move_path", path.clone()).await;
+    assert_eq!(occluded["reason"], "visual_occlusion", "{occluded}");
+    let safe = json!({"waypoints":[{"dx_m":0.18,"dy_m":0.5},
+        {"dx_m":0.87,"dy_m":0.5},{"dx_m":1.05,"dy_m":0.0}]});
+    let pin = json!({"name":"guess","x_m":0.,"y_m":0.52,"radius_m":0.05,"low_obstacle":true});
+    call(&mut ws, "record_landmark", pin).await;
+    assert_eq!(
+        call(&mut ws, "move_path", safe.clone()).await["reason"],
+        "visual_occlusion"
+    );
+    let candidate = pano["frames"][0]["floor_edges_px"][0].clone();
+    assert_eq!(candidate["frame_id"], pano["frames"][0]["frame_id"]);
+    let estimate = call(&mut ws, "locate_object", candidate).await;
+    assert_eq!(estimate["ok"], true, "{estimate}");
+    assert_eq!(
+        call(&mut ws, "move_path", safe.clone()).await["reason"],
+        "visual_occlusion"
+    );
+    let mut pin = estimate["suggested_pin"].clone();
+    pin["name"] = json!("measured box");
+    assert_eq!(call(&mut ws, "record_landmark", pin).await["ok"], true);
+    assert_eq!(
+        call(&mut ws, "move_path", path).await["reason"],
+        "obstacle_veto"
+    );
+    let movement = call(&mut ws, "move_path", safe).await;
+    assert_eq!(movement["step_id"], 1, "{movement}");
+}
