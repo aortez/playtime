@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Read live rover vitals: measured battery voltage, battery level, measured DC-DC electrical load watts, inferred charging_estimate, separate physical tether_state (connected, disconnected, unknown), gimbal pan/tilt, CPU temperature, forward LiDAR clearance, and whether motion is armed.",
+      "description": "Read rover vitals: battery_v, level, bus_load_w, charging_estimate, tether_state, gimbal, CPU temp, clearance, motion_armed.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -15,17 +15,17 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "Aim the camera gimbal within safe bounds and capture a live camera frame. Returns telemetry metadata plus the captured image. Simulated views also check the floor for obstacles.",
+      "description": "Aim gimbal and capture a camera frame. Simulated views also inspect the floor.",
       "parameters": {
         "type": "object",
         "properties": {
           "pan_deg": {
             "type": "number",
-            "description": "Optional horizontal gimbal pan angle in degrees (-90 to +90, negative=left, positive=right). Omit to keep current pan."
+            "description": "Pan deg (-90..+90, +right)."
           },
           "tilt_deg": {
             "type": "number",
-            "description": "Optional vertical gimbal tilt angle in degrees (-20 to +45, negative=down, positive=up). Omit to keep current tilt."
+            "description": "Tilt deg (-20..+45, +up)."
           }
         },
         "additionalProperties": false
@@ -36,7 +36,7 @@
     "type": "function",
     "function": {
       "name": "panorama",
-      "description": "Sweep up to 3 pan angles, capture each image and recenter. In simulation use tilt_deg=-20 and the requested angles_deg for floor inspection. A level sweep alone cannot authorize travel.",
+      "description": "Sweep 1-3 pan angles, capture images, recenter. In sim use tilt_deg=-20 for floor checks.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -47,11 +47,11 @@
             },
             "minItems": 1,
             "maxItems": 3,
-            "description": "Pan angles in degrees (-90 to +90). Defaults to [-60, 0, 60]."
+            "description": "Pan angles (-90..+90), default [-60,0,60]."
           },
           "tilt_deg": {
             "type": "number",
-            "description": "Tilt angle in degrees (-20 to +45). Defaults to 0."
+            "description": "Tilt (-20..+45), default 0."
           }
         },
         "additionalProperties": false
@@ -62,13 +62,13 @@
     "type": "function",
     "function": {
       "name": "locate_object",
-      "description": "Estimate a floor contact from a simulated camera image. Use original pixels from the top left, x right, y down. For a square box give BOTH ends of one fully visible bottom edge to get a suggested_pin. Both corners are refined against image edges. On unconfirmed_edge take a clearer view. One point gives the exact clicked ray only. Read-only. Live optics are uncalibrated.",
+      "description": "Estimate floor contact from a sim image (original pixels, x right, y down). Give both ends of one visible bottom edge for suggested_pin. Read-only.",
       "parameters": {
         "type": "object",
         "properties": {
           "frame_id": {
             "type": "integer",
-            "description": "From the latest look or panorama, before rover motion."
+            "description": "Latest look/panorama frame_id."
           },
           "x_px": {
             "type": "number"
@@ -77,12 +77,10 @@
             "type": "number"
           },
           "x2_px": {
-            "type": "number",
-            "description": "Optional second bottom corner x."
+            "type": "number"
           },
           "y2_px": {
-            "type": "number",
-            "description": "Optional second bottom corner y."
+            "type": "number"
           }
         },
         "required": [
@@ -98,7 +96,7 @@
     "type": "function",
     "function": {
       "name": "get_map_state",
-      "description": "Read the latest LiDAR clearances, odometer/motion supervisor status, and last step summary.",
+      "description": "Read LiDAR clearances, motion/queue status, and last step.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -110,7 +108,7 @@
     "type": "function",
     "function": {
       "name": "read_notes",
-      "description": "Read your persistent room and session notes file.",
+      "description": "Read persistent room/session notes.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -122,13 +120,12 @@
     "type": "function",
     "function": {
       "name": "update_notes",
-      "description": "Overwrite your persistent room and session notes (landmarks, layout observations, charging notes) so they survive compaction and future turns. Max 16 KiB.",
+      "description": "Overwrite persistent Markdown notes (max 16 KiB).",
       "parameters": {
         "type": "object",
         "properties": {
           "content": {
-            "type": "string",
-            "description": "Complete updated Markdown notes."
+            "type": "string"
           }
         },
         "required": [
@@ -142,7 +139,7 @@
     "type": "function",
     "function": {
       "name": "step",
-      "description": "Execute one bounded supervised wheel move (forward or pivot). Strictly refused unless motion is armed AND live vitals confirm tether_state == 'disconnected' and charging_estimate is not charging/full.",
+      "description": "Bounded forward or pivot move (requires armed, untethered, idle).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -151,18 +148,16 @@
             "enum": [
               "forward",
               "pivot"
-            ],
-            "description": "Type of bounded step."
+            ]
           },
           "distance_m": {
             "type": "number",
-            "description": "Forward distance in metres, required for forward.",
             "minimum": 0.05,
             "maximum": 0.25
           },
           "angle_deg": {
             "type": "number",
-            "description": "Pivot 5 to 90 degrees in magnitude, positive=right/CW, negative=left/CCW. Required for pivot.",
+            "description": "5..90 deg mag (+right/CW).",
             "minimum": -90,
             "maximum": 90
           }
@@ -178,7 +173,7 @@
     "type": "function",
     "function": {
       "name": "get_map_image",
-      "description": "Get an annotated rover-up map PNG and body, space, experience and purpose JSON. Includes revision, pose, camera cone, trail, candidate routes, pins and recent outcomes. Red pins are keep-outs even in free LiDAR cells. In simulation each route includes visual_check. For missing views follow its next_tool and arguments, then refresh this map.",
+      "description": "Get rover-up map PNG + body/space/experience/purpose JSON (pose, viewpoints, keep-out pins, visual_check).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -190,17 +185,15 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin a visual observation. Give exactly one pair (world x_m/y_m, body dx_m/dy_m, or body bearing_deg/range_m). Use low_obstacle=true to exclude a below-scan hazard from routes. Refresh get_map_image afterwards.",
+      "description": "Pin landmark with one pair: (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m). low_obstacle=true marks a keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
           "name": {
-            "type": "string",
-            "description": "Short unique name."
+            "type": "string"
           },
           "radius_m": {
             "type": "number",
-            "description": "Footprint radius in metres.",
             "minimum": 0.04,
             "maximum": 0.5
           },
@@ -212,30 +205,24 @@
             "maxLength": 240
           },
           "dx_m": {
-            "type": "number",
-            "description": "Forward from the current pose, metres."
+            "type": "number"
           },
           "dy_m": {
-            "type": "number",
-            "description": "Right from the current pose, metres."
+            "type": "number"
           },
           "x_m": {
-            "type": "number",
-            "description": "Map X, metres."
+            "type": "number"
           },
           "y_m": {
-            "type": "number",
-            "description": "Map Y, metres."
+            "type": "number"
           },
           "bearing_deg": {
             "type": "number",
-            "description": "Relative to chassis forward, positive right.",
             "minimum": -180,
             "maximum": 180
           },
           "range_m": {
             "type": "number",
-            "description": "Estimated distance in metres.",
             "minimum": 0.05,
             "maximum": 8
           }
@@ -253,7 +240,7 @@
     "type": "function",
     "function": {
       "name": "move_path",
-      "description": "Request one supervised blended path. All waypoints are relative to the SAME starting pose, +dx forward, +dy right. Max 1.2 m from start, segments at least 0.05 m, total at most 2.4 m. Requires armed, untethered, idle rover.",
+      "description": "Blended path of 1-12 start-frame points (+dx fwd, +dy right; <=1.2m rad, >=0.05m seg, <=2.4m total).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -263,12 +250,10 @@
               "type": "object",
               "properties": {
                 "dx_m": {
-                  "type": "number",
-                  "description": "Forward from the current pose, metres."
+                  "type": "number"
                 },
                 "dy_m": {
-                  "type": "number",
-                  "description": "Right from the current pose, metres."
+                  "type": "number"
                 }
               },
               "additionalProperties": false,
@@ -292,7 +277,7 @@
     "type": "function",
     "function": {
       "name": "navigate_to_viewpoint",
-      "description": "Request the latest checked route to a previously shown candidate using its id and map revision. Requires armed, untethered, idle rover. Refresh the map after any veto or motion.",
+      "description": "Drive to a checked viewpoint by id and revision from get_map_image.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -316,7 +301,7 @@
     "type": "function",
     "function": {
       "name": "goto",
-      "description": "Plan and execute a Pi clearance-centered route. Give one target: (x_m,y_m), (dx_m,dy_m), or landmark. dry_run=true previews without moving.",
+      "description": "Pi clearance planner route to (x_m,y_m), (dx_m,dy_m), or landmark. dry_run=true previews.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -355,7 +340,7 @@
     "type": "function",
     "function": {
       "name": "orbit_landmark",
-      "description": "Plan and execute a 360-deg orbit around a landmark or (x_m,y_m). dry_run=true previews without moving.",
+      "description": "360-deg orbit around landmark or (x_m,y_m). dry_run=true previews.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -388,7 +373,7 @@
     "type": "function",
     "function": {
       "name": "stop",
-      "description": "Immediately send a zero-velocity emergency stop to the drive motors.",
+      "description": "Immediate zero-velocity emergency stop.",
       "parameters": {
         "type": "object",
         "properties": {},

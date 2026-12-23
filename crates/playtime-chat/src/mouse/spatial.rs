@@ -147,6 +147,15 @@ fn pi_map(m: PiMap, v: PiViews, pan_deg: f64) -> Result<SpatialMap> {
 fn veto(reason: &str) -> Value {
     json!({"ok":false,"vetoed":true,"reason":reason})
 }
+
+fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("{key} must be a boolean").into()),
+    }
+}
 enum Route {
     Pivot(f64),
     Path(Vec<Waypoint>),
@@ -357,6 +366,8 @@ impl MouseWorkspace {
             "tilt_deg",
             "blocked_by",
             "replanned",
+            "partial_segment",
+            "destination_reached",
             "nudge_ticks",
             "path_splices",
             "dry_run",
@@ -416,11 +427,13 @@ impl MouseWorkspace {
         &mut self,
         endpoint: &str,
         payload: Value,
+        allow_replan: bool,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
         // One request, no retry on ambiguous response. Track the accepted Pi step ID
-        // through at most one bounded Pi-side `replaced_by_step_id` replan handoff.
+        // through at most one bounded Pi-side `replaced_by_step_id` replan handoff when
+        // explicitly eligible (opted-in `/goto` after a settled `obstacle_veto`).
         self.motion_dispatched = true;
         let resp = self
             .live_post_json(endpoint, Some(&payload), deadline, cancel.clone())
@@ -444,13 +457,34 @@ impl MouseWorkspace {
                 .await?;
             let done = &status["last_step"];
             if done["step_id"] == id {
-                if !replanned
-                    && let Some(next_id) = done["replaced_by_step_id"].as_u64()
-                    && next_id != id
-                {
-                    id = next_id;
-                    replanned = true;
-                    continue;
+                if let Some(raw_next) = done.get("replaced_by_step_id").filter(|v| !v.is_null()) {
+                    let valid_handoff = allow_replan
+                        && !replanned
+                        && done["stop_reason"] == "obstacle_veto"
+                        && done["settled_at_rest"] == true
+                        && raw_next
+                            .as_u64()
+                            .is_some_and(|n| n != id && status["active_step_id"] == n);
+                    if valid_handoff {
+                        id = raw_next.as_u64().unwrap();
+                        replanned = true;
+                        continue;
+                    }
+                    // Contradictory, unauthorized, chained, or malformed replan handoff.
+                    // Release cleanup responsibility ONLY when the supervisor is idle or an
+                    // identifiable unrelated driver owns `active_step_id`; otherwise keep
+                    // `motion_dispatched = true` so bounded `/stop` halts our runaway/ambiguous step.
+                    let unrelated_driver = status["mode"] == "idle"
+                        || raw_next.as_u64().is_some_and(|next_id| {
+                            status["active_step_id"]
+                                .as_u64()
+                                .is_some_and(|act| act != id && act != initial_id && act != next_id)
+                        });
+                    self.motion_dispatched = !unrelated_driver;
+                    return Err(
+                        "inconsistent or unauthorized replan handoff from supervisor; inspect motion state before continuing"
+                            .into(),
+                    );
                 }
                 self.motion_dispatched = false;
                 let success =
@@ -461,6 +495,7 @@ impl MouseWorkspace {
                 if replanned {
                     result["replanned"] = json!(true);
                     result["initial_step_id"] = json!(initial_id);
+                    result["destination_reached"] = json!(false);
                 }
                 if let Some(n) = done["nudge_ticks"].as_u64().filter(|&n| n > 0) {
                     result["nudge_ticks"] = json!(n);
@@ -469,7 +504,18 @@ impl MouseWorkspace {
                     result["path_splices"] = json!(s);
                 }
                 if let Some(p) = plan {
-                    result["plan"] = p;
+                    let truncated = p["truncated"].as_bool().unwrap_or(false);
+                    if truncated {
+                        result["partial_segment"] = json!(true);
+                        result["destination_reached"] = json!(false);
+                    } else if !replanned && success {
+                        result["destination_reached"] = json!(true);
+                    }
+                    if replanned {
+                        result["initial_plan"] = p;
+                    } else {
+                        result["plan"] = p;
+                    }
                 }
                 return Ok(result);
             }
@@ -483,6 +529,37 @@ impl MouseWorkspace {
                 );
             }
         }
+    }
+
+    async fn dispatch_live_dry_run(
+        &mut self,
+        endpoint: &str,
+        payload: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let resp = self
+            .live_post_json(endpoint, Some(payload), deadline, cancel)
+            .await?;
+        if resp["vetoed"] == true {
+            return Ok(resp);
+        }
+        if resp.get("step_id").is_some_and(|v| !v.is_null()) {
+            // Positive evidence that a preview unexpectedly accepted live motion. Mark dispatched
+            // so execute_tool and session cleanup immediately issue bounded emergency `/stop`.
+            self.motion_dispatched = true;
+            return Err(format!(
+                "supervisor accepted unexpected live step on {endpoint} dry_run; stopping motion"
+            )
+            .into());
+        }
+        if resp["ok"] != true || resp["dry_run"] != true {
+            return Err(format!(
+                "supervisor returned invalid dry_run preview response for {endpoint}"
+            )
+            .into());
+        }
+        Ok(resp)
     }
 
     /// Project from the latest observation and retain measured footprints
@@ -683,7 +760,7 @@ impl MouseWorkspace {
         if let Some(sim) = &mut self.sim {
             return Ok(sim.follow(&world));
         }
-        self.dispatch_motion("/path", json!({"waypoints":path}), deadline, cancel)
+        self.dispatch_motion("/path", json!({"waypoints":path}), false, deadline, cancel)
             .await
     }
 
@@ -693,14 +770,8 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let dry_run = args
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let replan_on_veto = args
-            .get("replan_on_veto")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let dry_run = parse_opt_bool(args, "dry_run", false)?;
+        let replan_on_veto = parse_opt_bool(args, "replan_on_veto", true)?;
         let standoff_m = match args.get("standoff_m") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -787,7 +858,8 @@ impl MouseWorkspace {
                             json!({"ok":false,"vetoed":true,"reason":"unknown_landmark","landmark":name}),
                         );
                     };
-                    (pin.position, standoff_m.unwrap_or(pin.radius_m + 0.25))
+                    let default_standoff = pin.radius_m + CLEARANCE + KEEP_OUT_MARGIN + 0.03;
+                    (pin.position, standoff_m.unwrap_or(default_standoff))
                 }
             };
             let goal = if eff_standoff > 0.02 {
@@ -844,11 +916,11 @@ impl MouseWorkspace {
 
         if dry_run {
             return self
-                .live_post_json("/goto", Some(&payload), deadline, cancel)
+                .dispatch_live_dry_run("/goto", &payload, deadline, cancel)
                 .await;
         }
         self.offered = None;
-        self.dispatch_motion("/goto", payload, deadline, cancel)
+        self.dispatch_motion("/goto", payload, replan_on_veto, deadline, cancel)
             .await
     }
 
@@ -858,14 +930,8 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let dry_run = args
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let clockwise = args
-            .get("clockwise")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let dry_run = parse_opt_bool(args, "dry_run", false)?;
+        let clockwise = parse_opt_bool(args, "clockwise", true)?;
         let radius_m = match args.get("radius_m") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -978,11 +1044,11 @@ impl MouseWorkspace {
 
         if dry_run {
             return self
-                .live_post_json("/orbit", Some(&payload), deadline, cancel)
+                .dispatch_live_dry_run("/orbit", &payload, deadline, cancel)
                 .await;
         }
         self.offered = None;
-        self.dispatch_motion("/orbit", payload, deadline, cancel)
+        self.dispatch_motion("/orbit", payload, false, deadline, cancel)
             .await
     }
 }

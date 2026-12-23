@@ -644,8 +644,10 @@ async fn goto_tracks_replan_handoff_and_dry_run_preview_without_spurious_stop() 
     assert_eq!(arrived["step_id"], 12);
     assert_eq!(arrived["initial_step_id"], 11);
     assert_eq!(arrived["replanned"], true);
+    assert_eq!(arrived["destination_reached"], false);
     assert_eq!(arrived["nudge_ticks"], 3);
-    assert_eq!(arrived["plan"]["min_clearance_m"], 0.25);
+    assert!(arrived.get("plan").is_none());
+    assert_eq!(arrived["initial_plan"]["min_clearance_m"], 0.25);
     assert!(!ws.motion_dispatched);
 
     let bodies = server.await.unwrap();
@@ -689,7 +691,6 @@ async fn orbit_landmark_and_vitals_queue_telemetry_match_moused_contract() {
                     "soc_calibrated": true
                 },
                 "esp32": {"power_w": 5.4, "current_a": 0.45, "fw": 6, "ina219_overflow": false},
-                "devices": {"esp32_reboots_total": 0},
                 "motion": {
                     "motion_enabled": true, "mode": "step", "active_step_id": 21,
                     "active_move": "path:4(+0.20,+0.00;+0.40,+0.10)",
@@ -826,4 +827,353 @@ async fn simulated_goto_and_orbit_enforce_tether_inspection_and_single_step_orbi
     .await;
     assert_eq!(valid_orbit["ok"], true, "{valid_orbit}");
     assert_eq!(valid_orbit["dry_run"], true);
+
+    // N1: Default simulated goto standoff stays safely outside keep-out radius.
+    let approach = call(&mut ws, "goto", json!({"landmark":"bottle","dry_run":true})).await;
+    assert_eq!(
+        approach["ok"], true,
+        "default landmark standoff should plan cleanly outside keep-out: {approach}"
+    );
+
+    // B4: Large landmark (> 7.85 cm radius -> min_safe_r > 0.36 m) with default radius and
+    // extreme finite coordinates both return clean orbit_unavailable without panicking.
+    assert_eq!(
+        call(
+            &mut ws,
+            "record_landmark",
+            json!({"name":"wide_box","x_m":0.45,"y_m":0.80,"radius_m":0.10,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let large_default = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"wide_box","dry_run":true}),
+    )
+    .await;
+    assert_eq!(large_default["vetoed"], true, "{large_default}");
+    assert_eq!(large_default["reason"], "orbit_unavailable");
+
+    let huge_coords = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"x_m":1.0e10,"y_m":0.0,"radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(huge_coords["vetoed"], true, "{huge_coords}");
+    assert_eq!(huge_coords["reason"], "orbit_unavailable");
+
+    // B3: Malformed optional boolean strings are rejected before dispatch.
+    let bad_bool = call(
+        &mut ws,
+        "goto",
+        json!({"dx_m":0.20,"dy_m":0.35,"dry_run":"true"}),
+    )
+    .await;
+    assert_eq!(bad_bool["ok"], false, "{bad_bool}");
+    assert!(
+        bad_bool["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("dry_run must be a boolean"),
+        "{bad_bool}"
+    );
+
+    // N4: When rover is within 5 cm of ring[0], preview validates actual pose -> ring[1] chord.
+    let mut chord_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..SimMouseConfig::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let _ = call(
+        &mut chord_ws,
+        "step",
+        json!({"kind":"pivot","angle_deg":90.0}),
+    )
+    .await;
+    let _ = call(
+        &mut chord_ws,
+        "step",
+        json!({"kind":"pivot","angle_deg":-90.0}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &mut chord_ws,
+            "record_landmark",
+            json!({"name":"pin","x_m":0.1824,"y_m":0.2432,"radius_m":0.04,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let chord_preview = call(
+        &mut chord_ws,
+        "orbit_landmark",
+        json!({"landmark":"pin","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(
+        chord_preview["reason"], "orbit_unavailable",
+        "preview must reject obstructed entry-omitted chord: {chord_preview}"
+    );
+}
+
+#[tokio::test]
+async fn rejected_409_with_truncated_or_stalled_body_never_triggers_stop() {
+    for (tool, route, args) in [
+        ("goto", "POST /goto", json!({"x_m":0.2,"y_m":0.6})),
+        (
+            "orbit_landmark",
+            "POST /orbit",
+            json!({"landmark":"bottle","radius_m":0.32}),
+        ),
+    ] {
+        for mode in ["truncated", "stalled"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_srv = seen.clone();
+            let server = tokio::spawn(async move {
+                // Accept GET /status, POST <route>, and fail if an unexpected POST /stop arrives.
+                for idx in 0..2 {
+                    let (stream, _) =
+                        tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).await.unwrap();
+                    let head = req_line.trim_end().to_owned();
+                    seen_srv.lock().unwrap().push(head.clone());
+                    let mut len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        assert!(reader.read_line(&mut h).await.unwrap() > 0);
+                        if h == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    if idx == 0 {
+                        let status_body = status().bytes;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            status_body.len()
+                        );
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        reader.write_all(&status_body).await.unwrap();
+                    } else if mode == "truncated" {
+                        // Advertise 120 bytes but close immediately after 12 bytes.
+                        let hdr = "HTTP/1.1 409 Conflict\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"error\":\"tr";
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        let _ = reader.shutdown().await;
+                    } else {
+                        // Advertise 120 bytes and stall beyond the 250 ms bounded read window.
+                        let hdr = "HTTP/1.1 409 Conflict\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"error\":\"st";
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        let _ = reader.flush().await;
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                }
+                // Brief wait to ensure no unexpected POST /stop arrives.
+                if let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(120), listener.accept()).await
+                {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line).await;
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push(req_line.trim_end().to_owned());
+                }
+            });
+
+            let mut ws =
+                MouseWorkspace::open(MouseTarget::Live { base_url }, true, "unused".into())
+                    .unwrap();
+            let res = call(&mut ws, tool, args.clone()).await;
+            assert_eq!(res["vetoed"], true, "{tool} ({mode}): {res}");
+            assert_eq!(
+                res["reason"], "supervisor_rejected",
+                "{tool} ({mode}): {res}"
+            );
+            assert_eq!(res["status"], 409, "{tool} ({mode}): {res}");
+            assert!(
+                !ws.motion_dispatched,
+                "{tool} ({mode}) must clear motion_dispatched"
+            );
+            server.await.unwrap();
+            let log = seen.lock().unwrap().clone();
+            assert_eq!(
+                log.len(),
+                2,
+                "{tool} ({mode}) must never send /stop: {log:?}"
+            );
+            assert_eq!(log[0], "GET /status HTTP/1.1");
+            assert_eq!(log[1], format!("{route} HTTP/1.1"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_handled_safely() {
+    // 1. Step 11 names replacement 12 while unrelated step 99 is active -> error, NO /stop!
+    let (mut ws1, srv1) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":99,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+    ])
+    .await;
+    let r1 = call(&mut ws1, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r1["ok"], false, "{r1}");
+    assert!(
+        !ws1.motion_dispatched,
+        "must not claim ownership of step 99"
+    );
+    srv1.await.unwrap();
+
+    // 2. replan_on_veto:false reports replacement 12 active -> protocol error + bounded /stop!
+    let (mut ws2, srv2) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r2 = call(
+        &mut ws2,
+        "goto",
+        json!({"x_m":0.1,"y_m":0.6,"replan_on_veto":false}),
+    )
+    .await;
+    assert_eq!(r2["ok"], false, "{r2}");
+    assert!(!ws2.motion_dispatched);
+    srv2.await.unwrap();
+
+    // 3. Replacement chain 11 -> 12 -> 13 with 13 active -> error + bounded /stop!
+    let (mut ws3, srv3) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":13,"last_step":{
+                "step_id":12,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":13
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r3 = call(&mut ws3, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r3["ok"], false, "{r3}");
+    assert!(!ws3.motion_dispatched);
+    srv3.await.unwrap();
+
+    // 4. Malformed replaced_by_step_id while mode=="step" -> error + bounded /stop!
+    let (mut ws4, srv4) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":"twelve"
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r4 = call(&mut ws4, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r4["ok"], false, "{r4}");
+    assert!(!ws4.motion_dispatched);
+    srv4.await.unwrap();
+
+    // 5. B3: Disarmed live dry_run that unexpectedly receives a live step_id triggers /stop!
+    let (mut ws5, srv5) = fixture(vec![
+        reply(
+            "POST /orbit",
+            json!({"ok":true,"step_id":11,"plan":{"truncated":false}}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    ws5.allow_motion = false;
+    let r5 = call(
+        &mut ws5,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r5["ok"], false, "{r5}");
+    assert!(!ws5.motion_dispatched);
+    srv5.await.unwrap();
+
+    // 6. N5: Truncated bounded goto leg marks partial_segment=true and destination_reached=false.
+    let (mut ws6, srv6) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":25,"plan":{"total_length_m":2.35,"truncated":true}}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":25,"move_spec":"path:8(...)","stop_reason":"target_reached",
+                "settled_at_rest":true,"travel_cm":235.0,"gyro_deg":0.0,"duration_ms":9000
+            }}),
+        ),
+    ])
+    .await;
+    let r6 = call(&mut ws6, "goto", json!({"x_m":0.0,"y_m":3.2})).await;
+    assert_eq!(r6["ok"], true, "{r6}");
+    assert_eq!(r6["partial_segment"], true);
+    assert_eq!(r6["destination_reached"], false);
+    assert_eq!(r6["plan"]["truncated"], true);
+    srv6.await.unwrap();
 }

@@ -180,22 +180,15 @@ impl MouseWorkspace {
 
     pub fn inventory(&self) -> String {
         let mode = match &self.target {
-            MouseTarget::Live { base_url } => {
-                format!("Live Mouse rover HTTP supervisor at {base_url}.")
-            }
-            MouseTarget::Simulated(_) => {
-                "Deterministic simulated Mouse rover for offline multimodal experiments.".into()
-            }
+            MouseTarget::Live { base_url } => format!("Live Mouse rover at {base_url}."),
+            MouseTarget::Simulated(_) => "Simulated Mouse rover.".into(),
         };
         let motion = if self.allow_motion {
-            "Bounded wheel requests are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
+            "Motion armed (--allow-motion); refused unless tether_state=='disconnected' and not charging/full."
         } else {
-            "Motion is disarmed (stationary inspection mode); all wheel requests are refused."
+            "Motion disarmed (inspection only); wheel moves refused."
         };
-        format!(
-            "{mode} {motion} Available tools: get_vitals, look, panorama, locate_object, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, goto, orbit_landmark, stop. Persistent notes live at {}.",
-            self.notes_path.display()
-        )
+        format!("{mode} {motion} Notes: {}.", self.notes_path.display())
     }
 
     pub fn target_label(&self) -> String {
@@ -267,33 +260,63 @@ impl MouseWorkspace {
         };
         let client = self.http.as_ref().ok_or("missing HTTP client")?;
         let url = format!("{base_url}{path}");
-        let fut = async {
+        let is_motion_post = matches!(path, "/step" | "/path" | "/goto" | "/orbit");
+        let send_fut = async {
             let mut req = client.post(&url);
             if let Some(body) = payload {
                 req = req.json(body);
             }
-            let resp = req.send().await?;
-            let status = resp.status();
-            let text = resp.text().await?;
-            if matches!(path, "/step" | "/path" | "/goto" | "/orbit") && status.is_client_error() {
-                // The supervisor explicitly declined this request. A /stop here
-                // could interrupt somebody else's already active command.
-                let reason = serde_json::from_str::<Value>(&text).unwrap_or_default();
-                let mut rejected = json!({"ok":false,"vetoed":true,"reason":"supervisor_rejected",
-                    "status":status.as_u16(),"error":reason["error"]});
-                if let Some(plan) = reason.get("plan").filter(|v| !v.is_null()) {
-                    rejected["plan"] = plan.clone();
-                }
-                return Ok(rejected);
-            }
-            if !status.is_success() {
-                return Err(format!("POST {path} returned HTTP {status}: {text}").into());
-            }
-            Ok::<Value, crate::Error>(
-                serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})),
-            )
+            Ok::<reqwest::Response, crate::Error>(req.send().await?)
         };
-        bounded(deadline, &cancel, fut).await
+        let mut resp = bounded(deadline, &cancel, send_fut).await?;
+        let status = resp.status();
+        if is_motion_post && status.is_client_error() {
+            // The 4xx response headers already confirm the supervisor explicitly declined this
+            // motion request. Read optional error details best-effort with a strict byte and time
+            // bound so a truncated, delayed, or cancelled rejection body never triggers a global
+            // `/stop` that could interrupt another driver's active motion.
+            const MAX_REJECT_BODY_BYTES: usize = 8192;
+            let mut raw = Vec::new();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let budget = remaining.min(Duration::from_millis(250));
+            if !budget.is_zero() && !cancel.is_cancelled() {
+                let read_body = async {
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        let take =
+                            (MAX_REJECT_BODY_BYTES.saturating_sub(raw.len())).min(chunk.len());
+                        raw.extend_from_slice(&chunk[..take]);
+                        if raw.len() >= MAX_REJECT_BODY_BYTES {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::timeout(budget, read_body) => {}
+                }
+            }
+            let reason = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
+            let mut rejected = json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "supervisor_rejected",
+                "status": status.as_u16(),
+                "error": reason["error"],
+            });
+            if let Some(plan) = reason.get("plan").filter(|v| !v.is_null()) {
+                rejected["plan"] = plan.clone();
+            }
+            return Ok(rejected);
+        }
+        let text = bounded(deadline, &cancel, async {
+            Ok::<String, crate::Error>(resp.text().await?)
+        })
+        .await?;
+        if !status.is_success() {
+            return Err(format!("POST {path} returned HTTP {status}: {text}").into());
+        }
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
     }
 
     async fn fetch_vitals(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
@@ -340,10 +363,6 @@ impl MouseWorkspace {
                     ("soc_calibrated", &status["power"]["soc_calibrated"]),
                     ("esp32_fw", &status["esp32"]["fw"]),
                     ("ina219_overflow", &status["esp32"]["ina219_overflow"]),
-                    (
-                        "esp32_reboots_total",
-                        &status["devices"]["esp32_reboots_total"],
-                    ),
                 ] {
                     if !src.is_null() {
                         out[dst] = src.clone();
@@ -847,7 +866,7 @@ impl MouseWorkspace {
             }
             return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
         }
-        self.dispatch_motion("/step", json!({"move":move_spec}), deadline, cancel)
+        self.dispatch_motion("/step", json!({"move":move_spec}), false, deadline, cancel)
             .await
     }
 
@@ -1355,6 +1374,110 @@ mod tests {
         // Reopen the saved session cleanly from disk to verify checkpoint integrity.
         let reopened = Session::open(&session_dir, &config).unwrap();
         assert!(reopened.checkpoint().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn armed_32k_mouse_admission_and_whole_batch_planner_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-32k-armed-session-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let session_dir = dir.join("session");
+        // Realistic long notes path and 340+ byte operator mission under armed 32K + 1024/1024/16384 reserves.
+        let notes = dir
+            .join("workspaces")
+            .join("living-room-arena")
+            .join("persistent-mouse-observations.md");
+        let sim_cfg = SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..SimMouseConfig::default()
+        };
+        let ws = Arc::new(Mutex::new(
+            MouseWorkspace::open(MouseTarget::Simulated(sim_cfg), true, notes.clone()).unwrap(),
+        ));
+        let config = ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("1".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.mouse_instructions(),
+            inventory: ws.lock().await.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::MouseV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 42,
+                limits: CommonLimits {
+                    wall_seconds: 120.try_into().unwrap(),
+                    generated_tokens: 4096.try_into().unwrap(),
+                    tokens_per_call: 1024.try_into().unwrap(),
+                    context_tokens: 32768.try_into().unwrap(),
+                    model_seconds: 60.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 1024.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        let session = Session::create(&session_dir, config).unwrap();
+        // Batch 1 contains an invalid planner call (radius_m > 0.6) alongside a valid pivot step.
+        // Engine admission must reject the entire batch so ZERO wheel motion executes!
+        let scripted = ScriptedModel {
+            replies: VecDeque::from([
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "orbit_landmark", "arguments": {"landmark": "bottle", "radius_m": 1.0, "dry_run": true}}},
+                            {"function": {"name": "step", "arguments": {"kind": "pivot", "angle_deg": 30.0}}}
+                        ]
+                    }),
+                    done: true,
+                    generated_tokens: Some(30),
+                    prompt_tokens: Some(1200),
+                },
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "Understood; staying parked after invalid tool arguments."
+                    }),
+                    done: true,
+                    generated_tokens: Some(16),
+                    prompt_tokens: Some(1300),
+                },
+            ]),
+            seen_requests: Vec::new(),
+        };
+        let effects = Arc::new(Mutex::new(MouseEffects {
+            inner: scripted,
+            workspace: ws.clone(),
+        }));
+        let long_mission = "Survey the living room floor carefully around the coffee table, inspect any low cardboard boxes or bottles before planning a route, check battery voltage and tether status first, record any hazards you measure as keep-outs, and report your observations clearly without touching obstacles or driving blindly into uninspected floor areas.";
+        assert!(long_mission.len() >= 300);
+        let (tx, _rx) = runtime::events();
+        let completed = runtime::run_turn(
+            session,
+            long_mission.into(),
+            effects,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.result.reason, StopReason::AgentFinished);
+        assert_eq!(
+            ws.lock().await.sim.as_ref().unwrap().steps_executed,
+            0,
+            "invalid planner call in mixed batch must reject whole batch before executing valid pivot"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
