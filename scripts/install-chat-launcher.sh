@@ -77,7 +77,9 @@ install -m 600 scripts/chat/presets.json models/framework-strata-gyro-m-fast-v2.
     models/bird-basalt-q5-256k-v2.lock.json models/bird-basalt-deepseek-1214-v1.lock.json \
     models/bird-basalt-mistral5-nano-v1.lock.json \
     models/bird-basalt-mistral5-nano-v2.lock.json \
+    models/bird-basalt-mistral5-nano-v3.lock.json \
     models/bird-basalt-glimmer15-v1.lock.json \
+    models/bird-basalt-glimmer15-v2.lock.json \
     models/local-llama-lfm2.5-350m-v1.lock.json \
     models/local-llama-qwen3-1.7b-v1.lock.json models/local-llama-qwen3.5-0.8b-v1.lock.json \
     environments/general.lock.json "$destination/"

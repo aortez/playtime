@@ -7,16 +7,16 @@ policy, private conversation storage, server ownership, tools and presentation
 remain outside the adapter. The live developer example connects it to
 `playtime-harness::Session` and the existing isolated Docker workshop.
 
-Supported profiles are a single-slot Strata server or a one/two-slot Basalt server reached through
-loopback HTTP, normally an independently owned SSH forward. Only an
-[in-place worker](rust-inplace-tools.md#endpoint) may instead name one private
-IPv4 address, such as a container network's gateway. Requests use the
-stateless `/v1/responses` dialect with complete history, `store:false`, streaming
-and a strictly positive output limit. No Responses state is stored remotely;
-`previous_response_id`, hosted tools, images and background responses are not
-supported. No ambient proxy, redirect, HTTP retry or implicit authentication is
-used. A local [llama-server](#llama-server-chat-completions) uses Chat Completions
-instead. Other serving dialects remain future adapters.
+Supported profiles are a single-slot Strata server or a Basalt server with one
+to four slots reached through loopback HTTP, normally an independently owned
+SSH forward. Only an [in-place worker](rust-inplace-tools.md#endpoint) may
+instead name one private IPv4 address, such as a container network's gateway.
+Requests use stateless `/v1/responses` with complete history, `store:false`,
+streaming and a strictly positive output limit. Image parts use `input_image`.
+The client keeps conversation history locally and does not use
+`previous_response_id`, hosted tools or background responses. It uses no
+ambient proxy, redirects, HTTP retries or implicit authentication.
+A local [llama-server](#llama-server-chat-completions) uses Chat Completions. Other serving dialects remain future adapters.
 
 ## Identity and settings
 
@@ -26,9 +26,9 @@ records `shared_settings: null`. `ModelLock` freezes model/path, engine version,
 capabilities, context, generation defaults and shared settings. Before every POST,
 `Client` rechecks these and the process start identity. Strata refuses any
 in-flight request. Basalt permits an occupied peer slot and refuses a full
-endpoint. Activity checks do not reserve capacity: the caller must retain the
-external owner lease, with at most two clients sharing one Basalt model. The
-owner retains the exclusive host lock against other serving runtimes.
+endpoint. The caller must retain the external owner lease. The profile limits
+how many clients can share one loaded model. The owner holds the exclusive
+host lock against other serving runtimes.
 
 The caller also supplies `HostIdentity`: backend, quantization, executable hash,
 artifact-manifest hash, launch-configuration hash, Responses-source hash and, for
@@ -81,6 +81,16 @@ The reviewed CUDA Basalt runtimes are:
 | --- | --- | --- |
 | 0.4.1 | `5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8` | `c1ba29dd88ac98f052b34e75de46106737a559871c75eb565fb852930e7bcf23` |
 | 0.7.3 | `f68650d11dade472a1214d088317205b3f1526a61160388fab43bdf06055e5ce` | `869bb3b514a2a61d8acc3555f3a6fb9d9ef3db5a41be0af4bdd6d94fbfad3a7d` |
+| 0.8.0 | `1fdb5f84289a67e703add4ab7c04630fc7b9697ef357ea162d9eea73a41d8e19` | `bf417297616e98fc66aa33ef2bea5bc6140f82495daa0142d5f4871880c0288c` |
+| 0.9.0 | `6e9f3faa09e02a6a82585713fab0e3370f6ace1e75219c24dd49dfcf05dfecd2` | `f63d3dabcbff6cec90c8c3a30a5fc3b21f9d60d2e9ae66217cf1fd83c2715cda` |
+| 0.10.0 | `9f9d68c2c240eda08e487700414e8cc1d847e246f4e3be6ff6a292a618785fc7` | `394598e2fb639fb743fa86d9b2b456922ef7ecafa8959c23ee19a941fb78b43e` |
+| 0.11.0 | `a800521d84f2d1353120210d5892ebb39d31cfc3e5059e9d5976f3b122c44eb7` | `5c4cd9f18328e0b78db172ff18bf5a952b4b734670e38f436ec7a22325c42e9a` |
+
+On Bird, `bird-basalt-glimmer15-v2.lock.json` and
+`bird-basalt-mistral5-nano-v3.lock.json` pin Basalt 0.11.0. Both record four
+slots, a 262,144-token context and the server's advertised vision capability.
+The model packs, templates and sampling settings match the 0.10.0 profiles.
+Start a new session when changing locks.
 
 The host verifier checks the API process, its CUDA child, selected GPU, complete
 model pack, serving Python/templates and launch configuration before lending it.

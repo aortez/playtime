@@ -142,7 +142,7 @@
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
       "drafting": "mtp4",
-      "model_lock": "bird-basalt-mistral5-nano-v2.lock.json",
+      "model_lock": "bird-basalt-mistral5-nano-v3.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },
@@ -156,7 +156,7 @@
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
       "drafting": "dflash16",
-      "model_lock": "bird-basalt-glimmer15-v1.lock.json",
+      "model_lock": "bird-basalt-glimmer15-v2.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },

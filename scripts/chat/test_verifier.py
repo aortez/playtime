@@ -598,7 +598,7 @@ class LlamaVerificationTests(unittest.TestCase):
 
     def test_basalt_release_must_be_versioned_under_local_share_basalt(self):
         base = self.root / '.local/share/basalt'
-        for version in ('0.4.1', '0.7.3', '0.10.0'):
+        for version in ('0.4.1', '0.7.3', '0.10.0', '0.11.0'):
             release = base / version / f'basalt-v{version}-linux-x64'
             release.mkdir(parents=True)
             self.assertEqual(verifier.basalt_release(release, home=self.root), release.resolve())

@@ -155,8 +155,16 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             "1be920f5c05798dcf119b7add0ebf6d113fa7bf6b254d4c267cbae0d841e4e0e",
         ),
         (
+            include_str!("../../../models/bird-basalt-mistral5-nano-v3.lock.json"),
+            "16686e92b341ecf4c0d61c81fe6d183d3bfac03a523eb982c7437f28be6b1863",
+        ),
+        (
             include_str!("../../../models/bird-basalt-glimmer15-v1.lock.json"),
             "13ec545e27345bb68e0b883d71f63093eb506a4d9342d973c51f4c9208c99f42",
+        ),
+        (
+            include_str!("../../../models/bird-basalt-glimmer15-v2.lock.json"),
+            "b62b630b12bac2549e56d11a3dddcb534011d3414883a0f5bbff0d287d03fcc6",
         ),
     ] {
         let basalt = lock(text);

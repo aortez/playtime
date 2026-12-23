@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "identity": {
+    "service": "basalt",
+    "parallel": 4,
+    "model": "bird-mistral5-nano-mxfp4-basalt",
+    "engine": "0.11.0",
+    "context_tokens": 262144,
+    "model_path": "/home/oldman/Basalt-data/models/Mistral-5-Nano-Preview-MXFP4.basalt",
+    "template_sha256": "ed55b5426057a39b4f082956688c83db2d2879b8d6f4875a7ae86b3235274033",
+    "defaults": {
+      "min_p": 0.005,
+      "n_predict": -1,
+      "temperature": 1.0,
+      "top_p": 1.0
+    },
+    "template_capabilities": {
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true,
+      "supports_reasoning_effort": true,
+      "supports_system_role": true,
+      "supports_tool_calls": true
+    },
+    "shared_settings": null,
+    "vision": true
+  },
+  "host": {
+    "backend": "cuda",
+    "quantization": "MXFP4",
+    "engine_sha256": "a800521d84f2d1353120210d5892ebb39d31cfc3e5059e9d5976f3b122c44eb7",
+    "artifacts_manifest_sha256": "25e9413e4a70fac8d4a64ea87219160fbafd3d28bb59540735373180a920b22c",
+    "launch_configuration_sha256": "278dd5e32b9f204ef6ff7a34e6022f89300eb41ff9d3b95e2da1b01051313425",
+    "responses_source_sha256": "5c4cd9f18328e0b78db172ff18bf5a952b4b734670e38f436ec7a22325c42e9a"
+  },
+  "settings": {
+    "thinking": "high",
+    "summary_thinking": "low",
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.005,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "penalty_last_n": 64
+  }
+}
