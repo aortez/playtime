@@ -323,6 +323,8 @@ impl MouseWorkspace {
             "step"
                 | "move_path"
                 | "navigate_to_viewpoint"
+                | "goto"
+                | "orbit_landmark"
                 | "stop"
                 | "look"
                 | "panorama"
@@ -354,12 +356,25 @@ impl MouseWorkspace {
             "pan_deg",
             "tilt_deg",
             "blocked_by",
+            "replanned",
+            "nudge_ticks",
+            "path_splices",
+            "dry_run",
         ] {
             if let Some(v) = res.get(k) {
                 item[k] = v.clone();
             }
         }
-        for k in ["id", "frame_id", "name", "kind", "angle_deg", "distance_m"] {
+        for k in [
+            "id",
+            "frame_id",
+            "name",
+            "landmark",
+            "kind",
+            "angle_deg",
+            "distance_m",
+            "radius_m",
+        ] {
             if let Some(v) = req
                 .arguments
                 .get(k)
@@ -404,7 +419,8 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        // One request, no retry on ambiguous response. The same Pi step ID must settle.
+        // One request, no retry on ambiguous response. Track the accepted Pi step ID
+        // through at most one bounded Pi-side `replaced_by_step_id` replan handoff.
         self.motion_dispatched = true;
         let resp = self
             .live_post_json(endpoint, Some(&payload), deadline, cancel.clone())
@@ -413,7 +429,10 @@ impl MouseWorkspace {
             self.motion_dispatched = false;
             return Ok(resp);
         }
-        let id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
+        let initial_id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
+        let plan = resp.get("plan").filter(|v| !v.is_null()).cloned();
+        let mut id = initial_id;
+        let mut replanned = false;
         loop {
             bounded(deadline, &cancel, async {
                 tokio::time::sleep(Duration::from_millis(80)).await;
@@ -425,12 +444,34 @@ impl MouseWorkspace {
                 .await?;
             let done = &status["last_step"];
             if done["step_id"] == id {
+                if !replanned
+                    && let Some(next_id) = done["replaced_by_step_id"].as_u64()
+                    && next_id != id
+                {
+                    id = next_id;
+                    replanned = true;
+                    continue;
+                }
                 self.motion_dispatched = false;
                 let success =
                     done["stop_reason"] == "target_reached" && done["settled_at_rest"] == true;
-                return Ok(json!({"ok":success,"step_id":id,"move":done["move_spec"],
+                let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
-                    "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]}));
+                    "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
+                if replanned {
+                    result["replanned"] = json!(true);
+                    result["initial_step_id"] = json!(initial_id);
+                }
+                if let Some(n) = done["nudge_ticks"].as_u64().filter(|&n| n > 0) {
+                    result["nudge_ticks"] = json!(n);
+                }
+                if let Some(s) = done["path_splices"].as_u64().filter(|&s| s > 0) {
+                    result["path_splices"] = json!(s);
+                }
+                if let Some(p) = plan {
+                    result["plan"] = p;
+                }
+                return Ok(result);
             }
             if status["active_step_id"] != id {
                 // Only release responsibility if we can see an idle supervisor
@@ -643,6 +684,305 @@ impl MouseWorkspace {
             return Ok(sim.follow(&world));
         }
         self.dispatch_motion("/path", json!({"waypoints":path}), deadline, cancel)
+            .await
+    }
+
+    pub(super) async fn goto_tool(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let replan_on_veto = args
+            .get("replan_on_veto")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let standoff_m = match args.get("standoff_m") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v.as_f64().ok_or("standoff_m must be a finite number")?;
+                if !s.is_finite() || !(0.0..=1.2).contains(&s) {
+                    return Err("standoff_m must be in [0, 1.2]".into());
+                }
+                Some(s)
+            }
+        };
+
+        let has_world = !args["x_m"].is_null() || !args["y_m"].is_null();
+        let has_local = !args["dx_m"].is_null() || !args["dy_m"].is_null();
+        let has_landmark = !args["landmark"].is_null();
+        let target_kinds =
+            usize::from(has_world) + usize::from(has_local) + usize::from(has_landmark);
+        if target_kinds != 1 {
+            return Err("provide exactly one target: (x_m, y_m), (dx_m, dy_m), or landmark".into());
+        }
+
+        let mut payload = json!({
+            "dry_run": dry_run,
+            "replan_on_veto": replan_on_veto,
+        });
+        if let Some(s) = standoff_m {
+            payload["standoff_m"] = json!(s);
+        }
+
+        enum GotoTarget {
+            World(Point),
+            Local(f64, f64),
+            Landmark(String),
+        }
+        let target = if has_world {
+            let x = args["x_m"].as_f64().ok_or("x_m must be finite")?;
+            let y = args["y_m"].as_f64().ok_or("y_m must be finite")?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err("x_m and y_m must be finite".into());
+            }
+            payload["x_m"] = json!(x);
+            payload["y_m"] = json!(y);
+            GotoTarget::World(Point::new(x, y))
+        } else if has_local {
+            let dx = args["dx_m"].as_f64().ok_or("dx_m must be finite")?;
+            let dy = args["dy_m"].as_f64().ok_or("dy_m must be finite")?;
+            if !dx.is_finite() || !dy.is_finite() {
+                return Err("dx_m and dy_m must be finite".into());
+            }
+            payload["dx_m"] = json!(dx);
+            payload["dy_m"] = json!(dy);
+            GotoTarget::Local(dx, dy)
+        } else {
+            let name = args["landmark"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .ok_or("landmark must be a non-empty string (<= 80 chars)")?
+                .to_owned();
+            payload["landmark"] = json!(name);
+            GotoTarget::Landmark(name)
+        };
+
+        if !dry_run {
+            if !self.allow_motion {
+                return Ok(veto("motion_disabled"));
+            }
+            let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+            if let Some(v) = self.motion_veto(&body) {
+                return Ok(v);
+            }
+        }
+
+        if let Some(sim) = &mut self.sim {
+            let (raw_goal, eff_standoff) = match target {
+                GotoTarget::World(pt) => (pt, standoff_m.unwrap_or(0.0)),
+                GotoTarget::Local(dx, dy) => (sim.pose.world(dx, dy), standoff_m.unwrap_or(0.0)),
+                GotoTarget::Landmark(name) => {
+                    let Some(pin) = sim
+                        .pins
+                        .iter()
+                        .find(|p| p.label.eq_ignore_ascii_case(&name))
+                    else {
+                        return Ok(
+                            json!({"ok":false,"vetoed":true,"reason":"unknown_landmark","landmark":name}),
+                        );
+                    };
+                    (pin.position, standoff_m.unwrap_or(pin.radius_m + 0.25))
+                }
+            };
+            let goal = if eff_standoff > 0.02 {
+                let d = sim.pose.position.distance(raw_goal);
+                if d <= eff_standoff + 0.03 {
+                    return Ok(
+                        json!({"ok":false,"vetoed":true,"reason":"already_within_standoff"}),
+                    );
+                }
+                let scale = (d - eff_standoff) / d;
+                Point::new(
+                    sim.pose.position.x_m + (raw_goal.x_m - sim.pose.position.x_m) * scale,
+                    sim.pose.position.y_m + (raw_goal.y_m - sim.pose.position.y_m) * scale,
+                )
+            } else {
+                raw_goal
+            };
+            let Some(world_pts) = sim.plan(goal) else {
+                return Ok(json!({"ok":false,"vetoed":true,"reason":"unreachable"}));
+            };
+            if dry_run {
+                let visual = sim
+                    .inspection
+                    .veto(sim.pose, &world_pts, &sim.pins)
+                    .unwrap_or_else(|| json!({"ok": true}));
+                let local: Vec<_> = world_pts
+                    .iter()
+                    .map(|&p| {
+                        let (dx_m, dy_m) = sim.pose.local(p);
+                        json!({"dx_m": (dx_m * 1000.).round() / 1000., "dy_m": (dy_m * 1000.).round() / 1000.})
+                    })
+                    .collect();
+                let mut total_m = 0.0;
+                let mut prev = sim.pose.position;
+                for &p in &world_pts {
+                    total_m += prev.distance(p);
+                    prev = p;
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "source": "simulated",
+                    "plan": {
+                        "goal_world": [goal.x_m, goal.y_m],
+                        "local_waypoints": local,
+                        "total_length_m": (total_m * 1000.).round() / 1000.,
+                    },
+                    "visual_check": visual,
+                }));
+            }
+            self.offered = None;
+            return Ok(sim.follow(&world_pts));
+        }
+
+        if dry_run {
+            return self
+                .live_post_json("/goto", Some(&payload), deadline, cancel)
+                .await;
+        }
+        self.offered = None;
+        self.dispatch_motion("/goto", payload, deadline, cancel)
+            .await
+    }
+
+    pub(super) async fn orbit_tool(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let clockwise = args
+            .get("clockwise")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let radius_m = match args.get("radius_m") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let r = v.as_f64().ok_or("radius_m must be a finite number")?;
+                if !r.is_finite() || !(0.24..=0.60).contains(&r) {
+                    return Err("radius_m must be in [0.24, 0.60]".into());
+                }
+                Some(r)
+            }
+        };
+
+        let has_world = !args["x_m"].is_null() || !args["y_m"].is_null();
+        let has_landmark = !args["landmark"].is_null();
+        if usize::from(has_world) + usize::from(has_landmark) != 1 {
+            return Err("provide either landmark or world (x_m, y_m)".into());
+        }
+
+        let mut payload = json!({
+            "clockwise": clockwise,
+            "dry_run": dry_run,
+        });
+        if let Some(r) = radius_m {
+            payload["radius_m"] = json!(r);
+        }
+
+        enum OrbitCenter {
+            World(Point),
+            Landmark(String),
+        }
+        let center_arg = if has_landmark {
+            let name = args["landmark"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .ok_or("landmark must be a non-empty string (<= 80 chars)")?
+                .to_owned();
+            payload["landmark"] = json!(name);
+            OrbitCenter::Landmark(name)
+        } else {
+            let x = args["x_m"].as_f64().ok_or("x_m must be finite")?;
+            let y = args["y_m"].as_f64().ok_or("y_m must be finite")?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err("x_m and y_m must be finite".into());
+            }
+            payload["x_m"] = json!(x);
+            payload["y_m"] = json!(y);
+            OrbitCenter::World(Point::new(x, y))
+        };
+
+        if !dry_run {
+            if !self.allow_motion {
+                return Ok(veto("motion_disabled"));
+            }
+            let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+            if let Some(v) = self.motion_veto(&body) {
+                return Ok(v);
+            }
+        }
+
+        if let Some(sim) = &mut self.sim {
+            let (center, obj_r) = match center_arg {
+                OrbitCenter::World(pt) => (pt, 0.032),
+                OrbitCenter::Landmark(name) => {
+                    let Some(pin) = sim
+                        .pins
+                        .iter()
+                        .find(|p| p.label.eq_ignore_ascii_case(&name))
+                    else {
+                        return Ok(
+                            json!({"ok":false,"vetoed":true,"reason":"unknown_landmark","landmark":name}),
+                        );
+                    };
+                    (pin.position, pin.radius_m)
+                }
+            };
+            let world_pts = match sim.plan_orbit(center, obj_r, radius_m, clockwise) {
+                Ok(pts) => pts,
+                Err(msg) => {
+                    return Ok(
+                        json!({"ok":false,"vetoed":true,"reason":"orbit_unavailable","error":msg}),
+                    );
+                }
+            };
+            if dry_run {
+                let visual = sim
+                    .inspection
+                    .veto(sim.pose, &world_pts, &sim.pins)
+                    .unwrap_or_else(|| json!({"ok": true}));
+                let mut total_m = 0.0;
+                let mut prev = sim.pose.position;
+                for &p in &world_pts {
+                    total_m += prev.distance(p);
+                    prev = p;
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "source": "simulated",
+                    "plan": {
+                        "waypoints": world_pts.len(),
+                        "total_length_m": (total_m * 1000.).round() / 1000.,
+                        "clockwise": clockwise,
+                    },
+                    "visual_check": visual,
+                }));
+            }
+            self.offered = None;
+            return Ok(sim.follow(&world_pts));
+        }
+
+        if dry_run {
+            return self
+                .live_post_json("/orbit", Some(&payload), deadline, cancel)
+                .await;
+        }
+        self.offered = None;
+        self.dispatch_motion("/orbit", payload, deadline, cancel)
             .await
     }
 }

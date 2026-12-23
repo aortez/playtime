@@ -564,3 +564,266 @@ async fn hidden_side_needs_a_measured_footprint_even_with_clear_waypoints() {
     let movement = call(&mut ws, "move_path", safe).await;
     assert_eq!(movement["step_id"], 1, "{movement}");
 }
+
+#[tokio::test]
+async fn goto_tracks_replan_handoff_and_dry_run_preview_without_spurious_stop() {
+    let plan = json!({
+        "goal_world": [0.0, 0.75],
+        "move_spec": "path:+0.30,+0.00;+0.75,+0.00",
+        "total_length_m": 0.75,
+        "min_clearance_m": 0.25,
+        "truncated": false
+    });
+    let (mut ws, server) = fixture(vec![
+        // 1. Read-only dry_run preview works without fetching motion-arm status.
+        reply(
+            "POST /goto",
+            json!({"ok":true,"dry_run":true,"move":"path:+0.30,+0.00;+0.75,+0.00","plan":plan}),
+        ),
+        // 2. Explicit 409 from POST /goto returns structured veto without sending /stop.
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /goto", json!({"error":"goal unreachable"}))
+        },
+        // 3. Live POST /goto -> step 11 vetoes and hands off to replan step 12 -> step 12 succeeds!
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":11,"move":"path:+0.30,+0.00;+0.75,+0.00","plan":plan}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":11,"last_step":{"step_id":10,"stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12,"replaced_by_move":"path:+0.10,+0.30;+0.75,+0.00"
+            }}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":12,"move_spec":"path:+0.10,+0.30;+0.75,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":92.4,"gyro_deg":2.1,"duration_ms":4200,"nudge_ticks":3
+            }}),
+        ),
+    ])
+    .await;
+
+    // Preview works even while disarmed.
+    ws.allow_motion = false;
+    let preview = call(
+        &mut ws,
+        "goto",
+        json!({"x_m":0.0,"y_m":0.75,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["plan"]["min_clearance_m"], 0.25);
+
+    // Live execution refuses while disarmed before touching the network.
+    let disarmed = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":0.75})).await;
+    assert_eq!(disarmed["reason"], "motion_disabled");
+
+    ws.allow_motion = true;
+    let refused = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":3.5})).await;
+    assert_eq!(refused["vetoed"], true);
+    assert_eq!(refused["reason"], "supervisor_rejected");
+    assert!(!ws.motion_dispatched);
+
+    let arrived = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":0.75})).await;
+    assert_eq!(arrived["ok"], true, "{arrived}");
+    assert_eq!(arrived["step_id"], 12);
+    assert_eq!(arrived["initial_step_id"], 11);
+    assert_eq!(arrived["replanned"], true);
+    assert_eq!(arrived["nudge_ticks"], 3);
+    assert_eq!(arrived["plan"]["min_clearance_m"], 0.25);
+    assert!(!ws.motion_dispatched);
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["dry_run"], true);
+    assert_eq!(bodies[2]["replan_on_veto"], true);
+}
+
+#[tokio::test]
+async fn orbit_landmark_and_vitals_queue_telemetry_match_moused_contract() {
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "POST /orbit",
+            json!({"ok":true,"dry_run":true,"move":"path:+0.10,+0.20;+0.30,+0.20","plan":{"total_length_m":1.84,"min_clearance_m":0.22}}),
+        ),
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /orbit", json!({"error":"full 360-deg orbit at radius 0.45 m exceeds single-step path limits"}))
+        },
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /orbit", json!({"ok":true,"step_id":20,"move":"path:+0.10,+0.20;+0.30,+0.20"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":20,"move_spec":"path:+0.10,+0.20;+0.30,+0.20",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":184.0,"gyro_deg":359.0,"duration_ms":9100,"path_splices":1
+            }}),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "power": {
+                    "v_volts": 11.95, "level": "ok", "state": "discharging",
+                    "tether_state": "disconnected", "tether_source": "gpio_switch",
+                    "soc_pct": 78.5, "remaining_wh": 21.6, "remaining_minutes": 182.0,
+                    "soc_calibrated": true
+                },
+                "esp32": {"power_w": 5.4, "current_a": 0.45, "fw": 6, "ina219_overflow": false},
+                "devices": {"esp32_reboots_total": 0},
+                "motion": {
+                    "motion_enabled": true, "mode": "step", "active_step_id": 21,
+                    "active_move": "path:4(+0.20,+0.00;+0.40,+0.10)",
+                    "path_waypoints_remaining": 3, "path_waypoints_total": 4,
+                    "path_active_segment": 1, "path_remaining_m": 0.85,
+                    "path_splices": 2, "path_lease_remaining_ms": 3400,
+                    "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                    "lidar": {"forward_clearance_m": 1.1, "forward_coverage_ok": true, "reflex_veto": false}
+                }
+            }),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "motion": {
+                    "mode": "step", "active_step_id": 21, "active_move": "path:4(+0.20,+0.00;+0.40,+0.10)",
+                    "path_waypoints_remaining": 3, "path_waypoints_total": 4,
+                    "path_active_segment": 1, "path_remaining_m": 0.85,
+                    "path_splices": 2, "path_lease_remaining_ms": 3400,
+                    "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                    "lidar": {"forward_clearance_m": 1.1, "forward_coverage_ok": true, "reflex_veto": false},
+                    "last_step": {
+                        "step_id": 20, "move_spec": "path:8(...)", "stop_reason": "target_reached",
+                        "settled_at_rest": true, "travel_cm": 184.0, "gyro_deg": 359.0,
+                        "nudge_ticks": 2, "path_splices": 1
+                    }
+                },
+                "last_telemetry": {"odl_cm": 100.0, "odr_cm": 100.0},
+                "esp32": {"ticks_l": 1000, "ticks_r": 1000}
+            }),
+        ),
+    ])
+    .await;
+
+    let preview = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.30,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+
+    let oversized = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.45}),
+    )
+    .await;
+    assert_eq!(oversized["reason"], "supervisor_rejected");
+
+    let orbited = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.30,"clockwise":false}),
+    )
+    .await;
+    assert_eq!(orbited["ok"], true, "{orbited}");
+    assert_eq!(orbited["step_id"], 20);
+    assert_eq!(orbited["path_splices"], 1);
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["soc_pct"], 78.5);
+    assert_eq!(vitals["remaining_minutes"], 182.0);
+    assert_eq!(vitals["esp32_fw"], 6);
+    assert_eq!(vitals["ina219_overflow"], false);
+
+    let map_state = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(map_state["path_waypoints_remaining"], 3);
+    assert_eq!(map_state["path_splices"], 2);
+    assert_eq!(map_state["path_lease_remaining_ms"], 3400);
+    assert_eq!(map_state["last_step"]["nudge_ticks"], 2);
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[2]["clockwise"], false);
+}
+
+#[tokio::test]
+async fn simulated_goto_and_orbit_enforce_tether_inspection_and_single_step_orbit_cap() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    // Dry-run goto works even while tethered, and reports visual_check.
+    let preview = call(
+        &mut ws,
+        "goto",
+        json!({"dx_m":0.20,"dy_m":0.35,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(
+        preview["visual_check"]["reason"],
+        "visual_inspection_required"
+    );
+    // Live goto is strictly vetoed while tethered.
+    let tethered = call(&mut ws, "goto", json!({"dx_m":0.20,"dy_m":0.35})).await;
+    assert_eq!(tethered["reason"], "tether_not_disconnected");
+
+    // Unplug: goto still enforces visual inspection before moving.
+    ws.sim.as_mut().unwrap().charging = false;
+    ws.sim.as_mut().unwrap().tether_state = "disconnected".into();
+    let needs_look = call(&mut ws, "goto", json!({"dx_m":0.20,"dy_m":0.35})).await;
+    assert_eq!(needs_look["reason"], "visual_inspection_required");
+
+    // Pin a bottle in open forward-right scanned floor and verify oversized 45 cm orbit is
+    // rejected while 32 cm dry-run succeeds.
+    assert_eq!(
+        call(
+            &mut ws,
+            "record_landmark",
+            json!({"name":"bottle","x_m":0.45,"y_m":0.35,"radius_m":0.04,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let oversized = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.45,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(oversized["vetoed"], true, "{oversized}");
+    assert_eq!(oversized["reason"], "orbit_unavailable");
+
+    let valid_orbit = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(valid_orbit["ok"], true, "{valid_orbit}");
+    assert_eq!(valid_orbit["dry_run"], true);
+}

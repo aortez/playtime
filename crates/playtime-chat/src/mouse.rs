@@ -188,12 +188,12 @@ impl MouseWorkspace {
             }
         };
         let motion = if self.allow_motion {
-            "Bounded step, move_path and navigate_to_viewpoint requests are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
+            "Bounded wheel requests are armed via --allow-motion, but are still strictly refused unless live vitals confirm tether_state == 'disconnected' and charging_estimate is not 'charging'/'full'."
         } else {
             "Motion is disarmed (stationary inspection mode); all wheel requests are refused."
         };
         format!(
-            "{mode} {motion} Available tools: get_vitals, look, panorama, locate_object, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, stop. Persistent notes live at {}.",
+            "{mode} {motion} Available tools: get_vitals, look, panorama, locate_object, get_map_state, get_map_image, record_landmark, read_notes, update_notes, step, move_path, navigate_to_viewpoint, goto, orbit_landmark, stop. Persistent notes live at {}.",
             self.notes_path.display()
         )
     }
@@ -275,14 +275,16 @@ impl MouseWorkspace {
             let resp = req.send().await?;
             let status = resp.status();
             let text = resp.text().await?;
-            if matches!(path, "/step" | "/path") && status.is_client_error() {
+            if matches!(path, "/step" | "/path" | "/goto" | "/orbit") && status.is_client_error() {
                 // The supervisor explicitly declined this request. A /stop here
                 // could interrupt somebody else's already active command.
                 let reason = serde_json::from_str::<Value>(&text).unwrap_or_default();
-                return Ok(
-                    json!({"ok":false,"vetoed":true,"reason":"supervisor_rejected",
-                    "status":status.as_u16(),"error":reason["error"]}),
-                );
+                let mut rejected = json!({"ok":false,"vetoed":true,"reason":"supervisor_rejected",
+                    "status":status.as_u16(),"error":reason["error"]});
+                if let Some(plan) = reason.get("plan").filter(|v| !v.is_null()) {
+                    rejected["plan"] = plan.clone();
+                }
+                return Ok(rejected);
             }
             if !status.is_success() {
                 return Err(format!("POST {path} returned HTTP {status}: {text}").into());
@@ -306,7 +308,7 @@ impl MouseWorkspace {
                     .as_str()
                     .unwrap_or("unknown");
                 let on_charger = matches!(charging_estimate, "charging" | "full");
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "source": "live",
                     "battery_v": status["power"]["v_volts"],
@@ -330,7 +332,24 @@ impl MouseWorkspace {
                     "motion_mode": status["motion"]["mode"],
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
-                }))
+                });
+                for (dst, src) in [
+                    ("soc_pct", &status["power"]["soc_pct"]),
+                    ("remaining_wh", &status["power"]["remaining_wh"]),
+                    ("remaining_minutes", &status["power"]["remaining_minutes"]),
+                    ("soc_calibrated", &status["power"]["soc_calibrated"]),
+                    ("esp32_fw", &status["esp32"]["fw"]),
+                    ("ina219_overflow", &status["esp32"]["ina219_overflow"]),
+                    (
+                        "esp32_reboots_total",
+                        &status["devices"]["esp32_reboots_total"],
+                    ),
+                ] {
+                    if !src.is_null() {
+                        out[dst] = src.clone();
+                    }
+                }
+                Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
                 let charging_estimate = if sim.charging {
@@ -558,6 +577,14 @@ impl MouseWorkspace {
                 .path_tool(request, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "goto" => self
+                .goto_tool(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "orbit_landmark" => self
+                .orbit_tool(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
             "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
             "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
             "step" => self
@@ -576,7 +603,7 @@ impl MouseWorkspace {
             && res.is_err()
             && matches!(
                 request.name.as_str(),
-                "move_path" | "step" | "navigate_to_viewpoint"
+                "move_path" | "step" | "navigate_to_viewpoint" | "goto" | "orbit_landmark"
             )
         {
             let _ = self.cleanup(Instant::now() + Duration::from_secs(1)).await;
@@ -656,7 +683,7 @@ impl MouseWorkspace {
         match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
                 let status = self.live_get_json("/status", deadline, cancel).await?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "source": "live",
                     "lidar": status["motion"]["lidar"],
@@ -664,10 +691,18 @@ impl MouseWorkspace {
                     "telemetry_age_ms": status["motion"]["telemetry_age_ms"],
                     "gimbal": status["motion"]["gimbal"],
                     "mode": status["motion"]["mode"],
-                    "last_step": status["motion"]["last_step"].as_object().map(|s|json!({
-                        "step_id":s.get("step_id"),"move":s.get("move_spec"),"stop_reason":s.get("stop_reason"),
-                        "settled":s.get("settled_at_rest"),"travel_cm":s.get("travel_cm"),"gyro_deg":s.get("gyro_deg")
-                    })),
+                    "last_step": status["motion"]["last_step"].as_object().map(|s|{
+                        let mut ls = json!({
+                            "step_id":s.get("step_id"),"move":s.get("move_spec"),"stop_reason":s.get("stop_reason"),
+                            "settled":s.get("settled_at_rest"),"travel_cm":s.get("travel_cm"),"gyro_deg":s.get("gyro_deg")
+                        });
+                        for k in ["nudge_ticks", "path_splices", "replaced_by_step_id"] {
+                            if let Some(v) = s.get(k).filter(|v| !v.is_null()) {
+                                ls[k] = v.clone();
+                            }
+                        }
+                        ls
+                    }),
                     "odometer_cm": {
                         "left": status["last_telemetry"]["odl_cm"],
                         "right": status["last_telemetry"]["odr_cm"],
@@ -676,7 +711,22 @@ impl MouseWorkspace {
                         "left": status["esp32"]["ticks_l"],
                         "right": status["esp32"]["ticks_r"],
                     },
-                }))
+                });
+                for k in [
+                    "active_step_id",
+                    "active_move",
+                    "path_waypoints_remaining",
+                    "path_waypoints_total",
+                    "path_active_segment",
+                    "path_remaining_m",
+                    "path_splices",
+                    "path_lease_remaining_ms",
+                ] {
+                    if let Some(v) = status["motion"].get(k).filter(|v| !v.is_null()) {
+                        out[k] = v.clone();
+                    }
+                }
+                Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
                 "ok": true,
@@ -1290,6 +1340,8 @@ mod tests {
             "record_landmark",
             "move_path",
             "navigate_to_viewpoint",
+            "goto",
+            "orbit_landmark",
         ] {
             assert!(
                 ToolProfile::MouseV1

@@ -101,5 +101,34 @@ mod tests {
         assert!(!accepts(json!([{"dx_m":0.3}])));
         assert!(!accepts(json!([{"dx_m":"0.3","dy_m":0.1}])));
         assert!(!accepts(json!([{"dx_m":0.3,"dy_m":0.1,"speed":1}])));
+
+        // New Pi-side clearance planner and orbit tools validate cleanly.
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"landmark":"bottle","standoff_m":0.35,"dry_run":true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"x_m":0.5,"y_m":0.8,"replan_on_veto":false})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "goto", &json!({"x_m":"bad"})).is_some());
+        assert!(validate_call(&tools, "goto", &json!({"unknown_key":1})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "orbit_landmark",
+                &json!({"landmark":"bottle","radius_m":0.32,"clockwise":true,"dry_run":false})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "orbit_landmark", &json!({"clockwise":"yes"})).is_some());
     }
 }

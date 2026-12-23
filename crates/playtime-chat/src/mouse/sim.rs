@@ -164,7 +164,7 @@ impl SimState {
     }
 
     // Small visibility graph for a single bend or a pair of bends around a pin.
-    fn plan(&self, goal: Point) -> Option<Vec<Point>> {
+    pub(super) fn plan(&self, goal: Point) -> Option<Vec<Point>> {
         let start = self.pose.position;
         if !(0.05..=1.2).contains(&start.distance(goal)) {
             return None;
@@ -195,6 +195,72 @@ impl SimState {
             }
         }
         paths.into_iter().next()
+    }
+
+    pub(super) fn plan_orbit(
+        &self,
+        center: Point,
+        object_radius_m: f64,
+        requested_radius_m: Option<f64>,
+        clockwise: bool,
+    ) -> std::result::Result<Vec<Point>, String> {
+        const SAMPLES: usize = 10;
+        let chord_cos = (std::f64::consts::PI / SAMPLES as f64).cos();
+        let min_safe_r =
+            ((object_radius_m + CLEARANCE + KEEP_OUT_MARGIN) / chord_cos + 0.002).clamp(0.24, 0.70);
+        let radius = match requested_radius_m {
+            Some(r) if !r.is_finite() || r <= 0.0 => {
+                return Err("orbit radius_m must be positive and finite".into());
+            }
+            Some(r) if r < min_safe_r => {
+                return Err(format!(
+                    "requested orbit radius {r:.2} m is below minimum safe clearance ({min_safe_r:.2} m)"
+                ));
+            }
+            Some(r) => r,
+            None => (object_radius_m + 0.30).clamp(min_safe_r, 0.36),
+        };
+        let entry_ang =
+            (self.pose.position.y_m - center.y_m).atan2(self.pose.position.x_m - center.x_m);
+        let dir_sign = if clockwise { -1.0 } else { 1.0 };
+        let mut ring = Vec::with_capacity(SAMPLES + 1);
+        for step in 0..=SAMPLES {
+            let ang = entry_ang + dir_sign * (step as f64 / SAMPLES as f64) * std::f64::consts::TAU;
+            let pt = Point::new(
+                center.x_m + radius * ang.cos(),
+                center.y_m + radius * ang.sin(),
+            );
+            if let Some(&prev) = ring.last()
+                && !self.route_clear(prev, pt)
+            {
+                return Err("orbit ring obstructed along segment".into());
+            }
+            ring.push(pt);
+        }
+        let mut full = Vec::new();
+        let entry = ring[0];
+        if self.pose.position.distance(entry) > 0.05 {
+            if !self.route_clear(self.pose.position, entry) {
+                return Err("orbit entry approach obstructed".into());
+            }
+            full.push(entry);
+        }
+        full.extend(ring.into_iter().skip(1));
+        let mut prev = self.pose.position;
+        let mut total = 0.0;
+        for &pt in &full {
+            if self.pose.position.distance(pt) > 1.2 {
+                return Err("full 360-deg orbit exceeds single-step 1.2 m radius limit".into());
+            }
+            total += prev.distance(pt);
+            prev = pt;
+        }
+        if total > 2.4 {
+            return Err(format!(
+                "full 360-deg orbit at radius {radius:.2} m ({total:.2} m) exceeds single-step 2.4 m path limit"
+            ));
+        }
+        Ok(full)
     }
     pub(super) fn map(&self) -> SpatialMap {
         let mut viewpoints = Vec::new();

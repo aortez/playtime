@@ -315,6 +315,78 @@
   {
     "type": "function",
     "function": {
+      "name": "goto",
+      "description": "Plan and execute a Pi clearance-centered route. Give one target: (x_m,y_m), (dx_m,dy_m), or landmark. dry_run=true previews without moving.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "x_m": {
+            "type": "number"
+          },
+          "y_m": {
+            "type": "number"
+          },
+          "dx_m": {
+            "type": "number"
+          },
+          "dy_m": {
+            "type": "number"
+          },
+          "landmark": {
+            "type": "string"
+          },
+          "standoff_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1.2
+          },
+          "replan_on_veto": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "orbit_landmark",
+      "description": "Plan and execute a 360-deg orbit around a landmark or (x_m,y_m). dry_run=true previews without moving.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "landmark": {
+            "type": "string"
+          },
+          "x_m": {
+            "type": "number"
+          },
+          "y_m": {
+            "type": "number"
+          },
+          "radius_m": {
+            "type": "number",
+            "minimum": 0.24,
+            "maximum": 0.6
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "stop",
       "description": "Immediately send a zero-velocity emergency stop to the drive motors.",
       "parameters": {
