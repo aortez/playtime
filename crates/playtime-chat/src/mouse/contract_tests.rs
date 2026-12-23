@@ -168,8 +168,8 @@ async fn map_refresh_rejects_recycled_label_and_checks_motion_completion() {
     script.extend(snapshot(2, 0.3));
     script.extend(snapshot(3, 0.6));
     script.extend([status(),Reply{status:202,..reply("POST /path",json!({"ok":true,"step_id":7}))},
-        reply("GET /motion",json!({"active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
-        reply("GET /motion",json!({"last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
+        reply("GET /motion",json!({"mode":"step","active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
+        reply("GET /motion",json!({"mode":"idle","last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
     script.extend(snapshot(4, 0.6));
     script.push(reply("POST /landmarks", json!({"ok":true})));
     let (mut ws, server) = fixture(script).await;
@@ -563,4 +563,1034 @@ async fn hidden_side_needs_a_measured_footprint_even_with_clear_waypoints() {
     );
     let movement = call(&mut ws, "move_path", safe).await;
     assert_eq!(movement["step_id"], 1, "{movement}");
+}
+
+#[tokio::test]
+async fn goto_tracks_replan_handoff_and_dry_run_preview_without_spurious_stop() {
+    let plan = json!({
+        "goal_world": [0.0, 0.75],
+        "move_spec": "path:+0.30,+0.00;+0.75,+0.00",
+        "total_length_m": 0.75,
+        "min_clearance_m": 0.25,
+        "truncated": false
+    });
+    let (mut ws, server) = fixture(vec![
+        // 1. Read-only dry_run preview works without fetching motion-arm status.
+        reply(
+            "POST /goto",
+            json!({"ok":true,"dry_run":true,"move":"path:+0.30,+0.00;+0.75,+0.00","plan":plan}),
+        ),
+        // 2. Explicit 409 from POST /goto returns structured veto without sending /stop.
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /goto", json!({"error":"goal unreachable"}))
+        },
+        // 3. Live POST /goto -> step 11 vetoes and hands off to replan step 12 -> step 12 succeeds!
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":11,"move":"path:+0.30,+0.00;+0.75,+0.00","plan":plan}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":11,"last_step":{"step_id":10,"stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12,"replaced_by_move":"path:+0.10,+0.30;+0.75,+0.00"
+            }}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":12,"move_spec":"path:+0.10,+0.30;+0.75,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":92.4,"gyro_deg":2.1,"duration_ms":4200,"nudge_ticks":3
+            }}),
+        ),
+    ])
+    .await;
+
+    // Preview works even while disarmed.
+    ws.allow_motion = false;
+    let preview = call(
+        &mut ws,
+        "goto",
+        json!({"x_m":0.0,"y_m":0.75,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["plan"]["min_clearance_m"], 0.25);
+
+    // Live execution refuses while disarmed before touching the network.
+    let disarmed = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":0.75})).await;
+    assert_eq!(disarmed["reason"], "motion_disabled");
+
+    ws.allow_motion = true;
+    let refused = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":3.5})).await;
+    assert_eq!(refused["vetoed"], true);
+    assert_eq!(refused["reason"], "supervisor_rejected");
+    assert!(!ws.motion_dispatched);
+
+    let arrived = call(&mut ws, "goto", json!({"x_m":0.0,"y_m":0.75})).await;
+    assert_eq!(arrived["ok"], true, "{arrived}");
+    assert_eq!(arrived["step_id"], 12);
+    assert_eq!(arrived["initial_step_id"], 11);
+    assert_eq!(arrived["replanned"], true);
+    assert_eq!(arrived["destination_reached"], false);
+    assert_eq!(arrived["nudge_ticks"], 3);
+    assert!(arrived.get("plan").is_none());
+    assert_eq!(arrived["initial_plan"]["min_clearance_m"], 0.25);
+    assert!(!ws.motion_dispatched);
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["dry_run"], true);
+    assert_eq!(bodies[2]["replan_on_veto"], true);
+}
+
+#[tokio::test]
+async fn orbit_landmark_and_vitals_queue_telemetry_match_moused_contract() {
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "POST /orbit",
+            json!({"ok":true,"dry_run":true,"move":"path:+0.10,+0.20;+0.30,+0.20","plan":{"total_length_m":1.84,"min_clearance_m":0.22}}),
+        ),
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /orbit", json!({"error":"full 360-deg orbit at radius 0.45 m exceeds single-step path limits"}))
+        },
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /orbit", json!({"ok":true,"step_id":20,"move":"path:+0.10,+0.20;+0.30,+0.20"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":20,"move_spec":"path:+0.10,+0.20;+0.30,+0.20",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":184.0,"gyro_deg":359.0,"duration_ms":9100,"path_splices":1
+            }}),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "power": {
+                    "v_volts": 11.95, "level": "ok", "state": "discharging",
+                    "tether_state": "disconnected", "tether_source": "gpio_switch",
+                    "soc_pct": 78.5, "remaining_wh": 21.6, "remaining_minutes": 182.0,
+                    "soc_calibrated": true
+                },
+                "esp32": {"power_w": 5.4, "current_a": 0.45, "fw": 6, "ina219_overflow": false},
+                "motion": {
+                    "motion_enabled": true, "mode": "step", "active_step_id": 21,
+                    "active_move": "path:4(+0.20,+0.00;+0.40,+0.10)",
+                    "path_waypoints_remaining": 3, "path_waypoints_total": 4,
+                    "path_active_segment": 1, "path_remaining_m": 0.85,
+                    "path_splices": 2, "path_lease_remaining_ms": 3400,
+                    "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                    "lidar": {"forward_clearance_m": 1.1, "forward_coverage_ok": true, "reflex_veto": false}
+                }
+            }),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "motion": {
+                    "mode": "step", "active_step_id": 21, "active_move": "path:4(+0.20,+0.00;+0.40,+0.10)",
+                    "path_waypoints_remaining": 3, "path_waypoints_total": 4,
+                    "path_active_segment": 1, "path_remaining_m": 0.85,
+                    "path_splices": 2, "path_lease_remaining_ms": 3400,
+                    "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                    "lidar": {"forward_clearance_m": 1.1, "forward_coverage_ok": true, "reflex_veto": false},
+                    "last_step": {
+                        "step_id": 20, "move_spec": "path:8(...)", "stop_reason": "target_reached",
+                        "settled_at_rest": true, "travel_cm": 184.0, "gyro_deg": 359.0,
+                        "nudge_ticks": 2, "path_splices": 1
+                    }
+                },
+                "last_telemetry": {"odl_cm": 100.0, "odr_cm": 100.0},
+                "esp32": {"ticks_l": 1000, "ticks_r": 1000}
+            }),
+        ),
+    ])
+    .await;
+
+    let preview = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.30,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+
+    let oversized = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.45}),
+    )
+    .await;
+    assert_eq!(oversized["reason"], "supervisor_rejected");
+
+    let orbited = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.30,"clockwise":false}),
+    )
+    .await;
+    assert_eq!(orbited["ok"], true, "{orbited}");
+    assert_eq!(orbited["step_id"], 20);
+    assert_eq!(orbited["path_splices"], 1);
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["soc_pct"], 78.5);
+    assert_eq!(vitals["remaining_minutes"], 182.0);
+    assert_eq!(vitals["esp32_fw"], 6);
+    assert_eq!(vitals["ina219_overflow"], false);
+
+    let map_state = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(map_state["path_waypoints_remaining"], 3);
+    assert_eq!(map_state["path_splices"], 2);
+    assert_eq!(map_state["path_lease_remaining_ms"], 3400);
+    assert_eq!(map_state["last_step"]["nudge_ticks"], 2);
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[2]["clockwise"], false);
+}
+
+#[tokio::test]
+async fn simulated_goto_and_orbit_enforce_tether_inspection_and_single_step_orbit_cap() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    // Dry-run goto works even while tethered, and reports visual_check.
+    let preview = call(
+        &mut ws,
+        "goto",
+        json!({"dx_m":0.20,"dy_m":0.35,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(
+        preview["visual_check"]["reason"],
+        "visual_inspection_required"
+    );
+    // Live goto is strictly vetoed while tethered.
+    let tethered = call(&mut ws, "goto", json!({"dx_m":0.20,"dy_m":0.35})).await;
+    assert_eq!(tethered["reason"], "tether_not_disconnected");
+
+    // Unplug: goto still enforces visual inspection before moving.
+    ws.sim.as_mut().unwrap().charging = false;
+    ws.sim.as_mut().unwrap().tether_state = "disconnected".into();
+    let needs_look = call(&mut ws, "goto", json!({"dx_m":0.20,"dy_m":0.35})).await;
+    assert_eq!(needs_look["reason"], "visual_inspection_required");
+
+    // Pin a bottle in open forward-right scanned floor and verify oversized 45 cm orbit is
+    // rejected while 32 cm dry-run succeeds.
+    assert_eq!(
+        call(
+            &mut ws,
+            "record_landmark",
+            json!({"name":"bottle","x_m":0.45,"y_m":0.35,"radius_m":0.04,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let oversized = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.45,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(oversized["vetoed"], true, "{oversized}");
+    assert_eq!(oversized["reason"], "orbit_unavailable");
+
+    let valid_orbit = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(valid_orbit["ok"], true, "{valid_orbit}");
+    assert_eq!(valid_orbit["dry_run"], true);
+
+    // N1: Default simulated goto standoff stays safely outside keep-out radius.
+    let approach = call(&mut ws, "goto", json!({"landmark":"bottle","dry_run":true})).await;
+    assert_eq!(
+        approach["ok"], true,
+        "default landmark standoff should plan cleanly outside keep-out: {approach}"
+    );
+
+    // B4: Large landmark (> 7.85 cm radius -> min_safe_r > 0.36 m) with default radius and
+    // extreme finite coordinates both return clean orbit_unavailable without panicking.
+    assert_eq!(
+        call(
+            &mut ws,
+            "record_landmark",
+            json!({"name":"wide_box","x_m":0.45,"y_m":0.80,"radius_m":0.10,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let large_default = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"landmark":"wide_box","dry_run":true}),
+    )
+    .await;
+    assert_eq!(large_default["vetoed"], true, "{large_default}");
+    assert_eq!(large_default["reason"], "orbit_unavailable");
+
+    let huge_coords = call(
+        &mut ws,
+        "orbit_landmark",
+        json!({"x_m":1.0e10,"y_m":0.0,"radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(huge_coords["vetoed"], true, "{huge_coords}");
+    assert_eq!(huge_coords["reason"], "orbit_unavailable");
+
+    // B3 / N6: Malformed optional boolean strings AND explicit JSON null are rejected before dispatch.
+    for bad_val in [json!("true"), Value::Null] {
+        let bad_bool = call(
+            &mut ws,
+            "goto",
+            json!({"dx_m":0.20,"dy_m":0.35,"dry_run":bad_val}),
+        )
+        .await;
+        assert_eq!(bad_bool["ok"], false, "{bad_bool}");
+        assert!(
+            bad_bool["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dry_run must be a boolean"),
+            "{bad_bool}"
+        );
+    }
+
+    // N4: When rover is within 5 cm of ring[0], preview validates actual pose -> ring[1] chord.
+    let mut chord_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..SimMouseConfig::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let _ = call(
+        &mut chord_ws,
+        "step",
+        json!({"kind":"pivot","angle_deg":90.0}),
+    )
+    .await;
+    let _ = call(
+        &mut chord_ws,
+        "step",
+        json!({"kind":"pivot","angle_deg":-90.0}),
+    )
+    .await;
+    assert_eq!(
+        call(
+            &mut chord_ws,
+            "record_landmark",
+            json!({"name":"pin","x_m":0.1824,"y_m":0.2432,"radius_m":0.04,"low_obstacle":true}),
+        )
+        .await["ok"],
+        true
+    );
+    let chord_preview = call(
+        &mut chord_ws,
+        "orbit_landmark",
+        json!({"landmark":"pin","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(
+        chord_preview["reason"], "orbit_unavailable",
+        "preview must reject obstructed entry-omitted chord: {chord_preview}"
+    );
+}
+
+#[tokio::test]
+async fn rejected_409_with_truncated_or_stalled_body_never_triggers_stop() {
+    for (tool, route, args) in [
+        ("goto", "POST /goto", json!({"x_m":0.2,"y_m":0.6})),
+        (
+            "orbit_landmark",
+            "POST /orbit",
+            json!({"landmark":"bottle","radius_m":0.32}),
+        ),
+    ] {
+        for mode in ["truncated", "stalled"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_srv = seen.clone();
+            let server = tokio::spawn(async move {
+                // Accept GET /status, POST <route>, and fail if an unexpected POST /stop arrives.
+                for idx in 0..2 {
+                    let (stream, _) =
+                        tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).await.unwrap();
+                    let head = req_line.trim_end().to_owned();
+                    seen_srv.lock().unwrap().push(head.clone());
+                    let mut len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        assert!(reader.read_line(&mut h).await.unwrap() > 0);
+                        if h == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).await.unwrap();
+                    if idx == 0 {
+                        let status_body = status().bytes;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            status_body.len()
+                        );
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        reader.write_all(&status_body).await.unwrap();
+                    } else if mode == "truncated" {
+                        // Advertise 120 bytes but close immediately after 12 bytes.
+                        let hdr = "HTTP/1.1 409 Conflict\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"error\":\"tr";
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        let _ = reader.shutdown().await;
+                    } else {
+                        // Advertise 120 bytes and stall beyond the 250 ms bounded read window.
+                        let hdr = "HTTP/1.1 409 Conflict\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"error\":\"st";
+                        reader.write_all(hdr.as_bytes()).await.unwrap();
+                        let _ = reader.flush().await;
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                }
+                // Brief wait to ensure no unexpected POST /stop arrives.
+                if let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(120), listener.accept()).await
+                {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line).await;
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push(req_line.trim_end().to_owned());
+                }
+            });
+
+            let mut ws =
+                MouseWorkspace::open(MouseTarget::Live { base_url }, true, "unused".into())
+                    .unwrap();
+            let res = call(&mut ws, tool, args.clone()).await;
+            assert_eq!(res["vetoed"], true, "{tool} ({mode}): {res}");
+            assert_eq!(
+                res["reason"], "supervisor_rejected",
+                "{tool} ({mode}): {res}"
+            );
+            assert_eq!(res["status"], 409, "{tool} ({mode}): {res}");
+            assert!(
+                !ws.motion_dispatched,
+                "{tool} ({mode}) must clear motion_dispatched"
+            );
+            server.await.unwrap();
+            let log = seen.lock().unwrap().clone();
+            assert_eq!(
+                log.len(),
+                2,
+                "{tool} ({mode}) must never send /stop: {log:?}"
+            );
+            assert_eq!(log[0], "GET /status HTTP/1.1");
+            assert_eq!(log[1], format!("{route} HTTP/1.1"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_handled_safely() {
+    // 1. Step 11 names replacement 12 while unrelated step 99 is active -> error, NO /stop!
+    let (mut ws1, srv1) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":99,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+    ])
+    .await;
+    let r1 = call(&mut ws1, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r1["ok"], false, "{r1}");
+    assert!(
+        !ws1.motion_dispatched,
+        "must not claim ownership of step 99"
+    );
+    srv1.await.unwrap();
+
+    // 2. replan_on_veto:false reports replacement 12 active -> protocol error + bounded /stop!
+    let (mut ws2, srv2) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r2 = call(
+        &mut ws2,
+        "goto",
+        json!({"x_m":0.1,"y_m":0.6,"replan_on_veto":false}),
+    )
+    .await;
+    assert_eq!(r2["ok"], false, "{r2}");
+    assert!(!ws2.motion_dispatched);
+    srv2.await.unwrap();
+
+    // 3. Replacement chain 11 -> 12 -> 13 with 13 active -> error + bounded /stop!
+    let (mut ws3, srv3) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":12
+            }}),
+        ),
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":13,"last_step":{
+                "step_id":12,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":13
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r3 = call(&mut ws3, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r3["ok"], false, "{r3}");
+    assert!(!ws3.motion_dispatched);
+    srv3.await.unwrap();
+
+    // 4. Malformed replaced_by_step_id while mode=="step" -> error + bounded /stop!
+    let (mut ws4, srv4) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":12,"last_step":{
+                "step_id":11,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":"twelve"
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r4 = call(&mut ws4, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r4["ok"], false, "{r4}");
+    assert!(!ws4.motion_dispatched);
+    srv4.await.unwrap();
+
+    // 5. B3: Disarmed live dry_run that unexpectedly receives a live step_id triggers /stop!
+    let (mut ws5, srv5) = fixture(vec![
+        reply(
+            "POST /orbit",
+            json!({"ok":true,"step_id":11,"plan":{"truncated":false}}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    ws5.allow_motion = false;
+    let r5 = call(
+        &mut ws5,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r5["ok"], false, "{r5}");
+    assert!(!ws5.motion_dispatched);
+    srv5.await.unwrap();
+
+    // 6. N5 / N5.1: Truncated, spliced, or malformed-truncated plans never claim destination_reached=true.
+    let (mut ws6, srv6) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":25,"move":"path:8(...)","plan":{"total_length_m":2.35,"truncated":true}}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":25,"move_spec":"path:8(...)","stop_reason":"target_reached",
+                "settled_at_rest":true,"travel_cm":235.0,"gyro_deg":0.0,"duration_ms":9000
+            }}),
+        ),
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":26,"move":"path:2(+0.3,+0.0;+0.6,+0.0)","plan":{"total_length_m":0.6,"truncated":false}}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":26,"move_spec":"path:2(+0.3,+0.0;+0.4,+0.3)","stop_reason":"target_reached",
+                "settled_at_rest":true,"travel_cm":70.0,"gyro_deg":30.0,"duration_ms":4000,"path_splices":1
+            }}),
+        ),
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({"ok":true,"step_id":27,"move":"path:1(+0.4,+0.0)","plan":{"total_length_m":0.4,"truncated":"true"}}),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":27,"move_spec":"path:1(+0.4,+0.0)","stop_reason":"target_reached",
+                "settled_at_rest":true,"travel_cm":40.0,"gyro_deg":0.0,"duration_ms":2000
+            }}),
+        ),
+    ])
+    .await;
+    let r6 = call(&mut ws6, "goto", json!({"x_m":0.0,"y_m":3.2})).await;
+    assert_eq!(r6["ok"], true, "{r6}");
+    assert_eq!(r6["partial_segment"], true);
+    assert_eq!(r6["destination_reached"], false);
+    assert_eq!(r6["plan"]["truncated"], true);
+
+    let r6_spliced = call(&mut ws6, "goto", json!({"x_m":0.0,"y_m":0.6})).await;
+    assert_eq!(r6_spliced["ok"], true, "{r6_spliced}");
+    assert_eq!(r6_spliced["destination_reached"], false);
+    assert!(r6_spliced.get("plan").is_none());
+    assert_eq!(r6_spliced["initial_plan"]["truncated"], false);
+
+    let r6_malformed = call(&mut ws6, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r6_malformed["ok"], true, "{r6_malformed}");
+    assert_eq!(r6_malformed["destination_reached"], false);
+    srv6.await.unwrap();
+
+    // 7. B2.1: Contradictory mode/active_step_id snapshots trigger /stop instead of succeeding.
+    let (mut ws7, srv7) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":30}))
+        },
+        // Contradiction A: mode="idle" alongside active_step_id=31 on replan handoff.
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","active_step_id":31,"last_step":{
+                "step_id":30,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":31
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+        // Contradiction B: active_step_id=32 simultaneously with completed last_step=32.
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":32}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"step","active_step_id":32,"last_step":{
+                "step_id":32,"stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r7a = call(&mut ws7, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r7a["ok"], false, "{r7a}");
+    assert!(!ws7.motion_dispatched);
+    let r7b = call(&mut ws7, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r7b["ok"], false, "{r7b}");
+    assert!(!ws7.motion_dispatched);
+    srv7.await.unwrap();
+
+    // 8. B2.2: Missed handoff followed by independent manual `/drive` (mode="drive", no active_step_id)
+    // must NOT send `/stop`!
+    let (mut ws8, srv8) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":40}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"drive","last_step":{
+                "step_id":41,"stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+    ])
+    .await;
+    let r8 = call(&mut ws8, "goto", json!({"x_m":0.1,"y_m":0.6})).await;
+    assert_eq!(r8["ok"], false, "{r8}");
+    assert!(
+        !ws8.motion_dispatched,
+        "manual drive belongs to another driver"
+    );
+    srv8.await.unwrap();
+
+    // 9. B3.1: HTTP 202 on dry_run with truncated body OR spoofed vetoed=true triggers /stop!
+    let (mut ws9, srv9) = fixture(vec![
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"vetoed":true,"step_id":50}))
+        },
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    ws9.allow_motion = false;
+    let r9 = call(
+        &mut ws9,
+        "goto",
+        json!({"x_m":0.1,"y_m":0.5,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r9["ok"], false, "{r9}");
+    assert!(!ws9.motion_dispatched);
+    srv9.await.unwrap();
+
+    // Also test HTTP 202 with truncated body on disarmed dry_run -> still sends POST /stop!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_seen.clone();
+    let trunc_srv = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                assert!(reader.read_line(&mut h).await.unwrap() > 0);
+                if h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).await.unwrap();
+            if idx == 0 {
+                assert_eq!(req_line.trim_end(), "POST /goto HTTP/1.1");
+                let hdr = "HTTP/1.1 202 Accepted\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":true,\"step";
+                reader.write_all(hdr.as_bytes()).await.unwrap();
+                let _ = reader.shutdown().await;
+            } else {
+                assert_eq!(req_line.trim_end(), "POST /stop HTTP/1.1");
+                stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                reader.write_all(resp.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let mut ws10 =
+        MouseWorkspace::open(MouseTarget::Live { base_url }, false, "unused".into()).unwrap();
+    let r10 = call(
+        &mut ws10,
+        "goto",
+        json!({"x_m":0.1,"y_m":0.5,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r10["ok"], false, "{r10}");
+    assert!(!ws10.motion_dispatched);
+    trunc_srv.await.unwrap();
+    assert!(
+        stop_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "truncated HTTP 202 preview must trigger emergency POST /stop"
+    );
+
+    // 10. B3.2: A rejected 409 dry_run preview must NOT clear an existing unresolved
+    // `motion_dispatched` flag from an earlier failed move!
+    let (mut ws11, srv11) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":60}))
+        },
+        Reply {
+            status: 503,
+            ..reply("GET /motion", json!({"error":"transient failure"}))
+        },
+        Reply {
+            status: 503,
+            ..reply("POST /stop", json!({"error":"stop failed once"}))
+        },
+        Reply {
+            status: 409,
+            ..reply("POST /orbit", json!({"error":"orbit blocked"}))
+        },
+        // Follow-up live step checks vitals and is vetoed as previous_motion_unconfirmed without
+        // dispatching POST /step; then session cleanup retries POST /stop and succeeds.
+        status(),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r11_fail = call(&mut ws11, "goto", json!({"x_m":0.1,"y_m":0.5})).await;
+    assert_eq!(r11_fail["ok"], false, "{r11_fail}");
+    assert!(
+        ws11.motion_dispatched,
+        "failed stop must leave motion_dispatched set"
+    );
+    let r11_preview = call(
+        &mut ws11,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r11_preview["reason"], "supervisor_rejected");
+    assert!(
+        ws11.motion_dispatched,
+        "rejected dry_run must preserve unresolved motion_dispatched"
+    );
+    let r11_next = call(&mut ws11, "step", json!({"kind":"pivot","angle_deg":20.0})).await;
+    assert_eq!(r11_next["reason"], "previous_motion_unconfirmed");
+    let residuals = ws11.cleanup(Instant::now() + Duration::from_secs(2)).await;
+    assert!(
+        residuals.is_empty(),
+        "cleanup should retry /stop: {residuals:?}"
+    );
+    assert!(!ws11.motion_dispatched);
+    srv11.await.unwrap();
+
+    // 11. B2.3: Missing mode (`{}` or omitted `mode` on handoff) retains cleanup -> sends `/stop`!
+    let (mut ws12, srv12) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":70}))
+        },
+        reply("GET /motion", json!({})),
+        reply("POST /stop", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":71}))
+        },
+        reply(
+            "GET /motion",
+            json!({"active_step_id":72,"last_step":{
+                "step_id":71,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":72
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    assert_eq!(
+        call(&mut ws12, "goto", json!({"x_m":0.1,"y_m":0.5})).await["ok"],
+        false
+    );
+    assert_eq!(
+        call(&mut ws12, "goto", json!({"x_m":0.1,"y_m":0.5})).await["ok"],
+        false
+    );
+    srv12.await.unwrap();
+
+    // 12. N5.2 / N5.3: Real moused multi-waypoint path format (`path:+0.39,...` vs `path:2(+0.39,...)`)
+    // confirms destination_reached=true, while missing/contradictory route evidence or malformed
+    // string path_splices returns destination_reached=false!
+    let (mut ws13, srv13) = fixture(vec![
+        // Real moused 2-waypoint goto: planner move_spec vs completion path:2(...)
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({
+                    "ok": true, "step_id": 80,
+                    "move": "path:+0.39,+0.01;+0.78,+0.03",
+                    "plan": {"move_spec": "path:+0.39,+0.01;+0.78,+0.03", "truncated": false},
+                    "status": {"mode": "step", "active_step_id": 80, "active_move": "path:2(+0.39,+0.01;+0.78,+0.03)"}
+                }),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":80,"move_spec":"path:2(+0.39,+0.01;+0.78,+0.03)",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":78.0,"gyro_deg":2.0,"duration_ms":4500
+            }}),
+        ),
+        // Missing move & plan.move_spec -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":81,"plan":{"truncated":false}}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":81,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+        // Contradictory move vs plan.move_spec -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({
+                "ok":true,"step_id":82,
+                "move":"waypoint:+0.40,+0.00",
+                "plan":{"move_spec":"waypoint:+0.55,+0.00","truncated":false}
+            }))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":82,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+        // Malformed string path_splices:"1" -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({
+                "ok":true,"step_id":83,
+                "move":"waypoint:+0.40,+0.00",
+                "plan":{"move_spec":"waypoint:+0.40,+0.00","truncated":false}
+            }))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":83,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "path_splices":"1"
+            }}),
+        ),
+        // N5.4 / Q4: Unknown spec, NaN waypoint, sub-cm mismatch, extreme float, and omitted
+        // completion move_spec all report destination_reached=false and label `initial_plan`.
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":84,"move":"unknown","plan":{"move_spec":"unknown","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":84,"move_spec":"unknown","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":85,"move":"waypoint:NaN,+0.03","plan":{"move_spec":"waypoint:NaN,+0.03","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":85,"move_spec":"waypoint:NaN,+0.03","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":86,"move":"path:+0.39,+0.01;+0.78,+0.03","plan":{"move_spec":"path:+0.39,+0.01;+0.78,+0.03","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":86,"move_spec":"path:2(+0.39,+0.01;+0.784,+0.03)","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":87,"move":"path:+1e120,+0.00","plan":{"move_spec":"path:+1e120,+0.00","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":87,"move_spec":"path:1(+2e120,+0.00)","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":88,"move":"waypoint:+0.40,+0.00","plan":{"move_spec":"waypoint:+0.40,+0.00","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":88,"stop_reason":"target_reached","settled_at_rest":true}})),
+    ])
+    .await;
+    let r13_real = call(&mut ws13, "goto", json!({"x_m":0.03,"y_m":0.78})).await;
+    assert_eq!(r13_real["ok"], true, "{r13_real}");
+    assert_eq!(r13_real["destination_reached"], true, "{r13_real}");
+    assert!(r13_real.get("plan").is_some(), "{r13_real}");
+
+    let r13_missing = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_missing["ok"], true, "{r13_missing}");
+    assert_eq!(r13_missing["destination_reached"], false, "{r13_missing}");
+    assert!(r13_missing.get("initial_plan").is_some(), "{r13_missing}");
+
+    let r13_conflict = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_conflict["ok"], true, "{r13_conflict}");
+    assert_eq!(r13_conflict["destination_reached"], false, "{r13_conflict}");
+    assert!(r13_conflict.get("initial_plan").is_some(), "{r13_conflict}");
+
+    let r13_bad_splice = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_bad_splice["ok"], true, "{r13_bad_splice}");
+    assert_eq!(
+        r13_bad_splice["destination_reached"], false,
+        "{r13_bad_splice}"
+    );
+    assert!(
+        r13_bad_splice.get("initial_plan").is_some(),
+        "{r13_bad_splice}"
+    );
+
+    for label in [
+        "unknown",
+        "nan_waypoint",
+        "sub_cm_mismatch",
+        "huge_float",
+        "missing_done_move",
+    ] {
+        let r = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+        assert_eq!(r["ok"], true, "{label}: {r}");
+        assert_eq!(r["destination_reached"], false, "{label}: {r}");
+        assert!(r.get("plan").is_none(), "{label}: {r}");
+        assert!(r.get("initial_plan").is_some(), "{label}: {r}");
+    }
+    srv13.await.unwrap();
 }

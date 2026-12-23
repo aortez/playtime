@@ -221,6 +221,20 @@ any others. Every pin participates in path checks.
 * `move_path` accepts 1–12 waypoints relative to the same starting frame,
   with +dx forward and +dy right. Segments must be at least 5 cm, each point
   within 1.2 m of the start, and total travel at most 2.4 m.
+* `goto` plans and executes a Pi-side clearance-centered route to world
+  `(x_m, y_m)`, body `(dx_m, dy_m)`, or a recorded `landmark`, with optional
+  `standoff_m`, `replan_on_veto`, and read-only `dry_run` preview. When
+  `replan_on_veto` is true on a live `goto` and the supervisor settles on an
+  `obstacle_veto` with a consistent `replaced_by_step_id`, the adapter follows
+  at most one bounded replacement step and reports `initial_plan` alongside
+  `destination_reached: false` so the agent refreshes its pose before claiming
+  arrival; truncated bounded legs similarly report `partial_segment: true` and
+  `destination_reached: false`.
+* `orbit_landmark` plans and executes a full 360° loop around a recorded
+  landmark or world `(x_m, y_m)` with optional `radius_m`, `clockwise`, and
+  read-only `dry_run` preview. Live `dry_run` previews reject responses without
+  `dry_run: true` and trigger bounded `/stop` cleanup if a supervisor
+  unexpectedly returns a `step_id`.
 * `step` accepts 5–25 cm forward or pivots of 5–90° either way. All wheel
   requests require an idle supervisor, explicit motion permission and a
   confirmed disconnected tether. Charging and full estimates veto motion.
@@ -242,10 +256,12 @@ On the Pi, the daemon owns landmark storage and the final collision veto.
 
 The live adapter reads `/status`, `/motion`, `/snapshot.jpg`, `/map?cells=1`,
 `/viewpoints` and `/lidar/sectors`. It posts to `/gimbal`, `/landmarks`,
-`/step`, `/path` and `/stop`. Path acceptance starts polling for the
-matching completed step. Ambiguous dispatch errors trigger bounded stop
-cleanup. There is no automatic move retry or model tool for changing
-tether or arming state.
+`/step`, `/path`, `/goto`, `/orbit` and `/stop`. Path/goto/orbit acceptance
+starts polling for the matching completed step (following at most one eligible
+`goto` replan handoff). Explicit 4xx motion rejections clear dispatch ownership
+immediately on headers so truncated or delayed error bodies never send a global
+`/stop`. Ambiguous dispatch errors trigger bounded stop cleanup. There is no
+automatic move retry or model tool for changing tether or arming state.
 
 The standalone Mouse advisor can pair a frozen
 `mouse_sim::map_render::snapshot` with

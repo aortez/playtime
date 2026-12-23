@@ -6,7 +6,52 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
     let (Some(tool), Some(arguments)) = (schema, arguments.as_object()) else {
         return Some("Unknown tool or invalid arguments object".into());
     };
-    validate_object(&tool["function"]["parameters"], arguments)
+    if let Some(err) = validate_object(&tool["function"]["parameters"], arguments) {
+        return Some(err);
+    }
+    match name {
+        "goto" => {
+            let has_x = arguments.contains_key("x_m");
+            let has_y = arguments.contains_key("y_m");
+            let has_dx = arguments.contains_key("dx_m");
+            let has_dy = arguments.contains_key("dy_m");
+            let has_lm = arguments.contains_key("landmark");
+            if has_x != has_y || has_dx != has_dy {
+                return Some("Incomplete coordinate pair for goto".into());
+            }
+            let targets = usize::from(has_x) + usize::from(has_dx) + usize::from(has_lm);
+            if targets != 1 {
+                return Some("goto requires exactly one target".into());
+            }
+            if has_lm
+                && arguments["landmark"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.trim().len() > 80)
+            {
+                return Some("Invalid landmark name for goto".into());
+            }
+        }
+        "orbit_landmark" => {
+            let has_x = arguments.contains_key("x_m");
+            let has_y = arguments.contains_key("y_m");
+            let has_lm = arguments.contains_key("landmark");
+            if has_x != has_y {
+                return Some("Incomplete coordinate pair for orbit_landmark".into());
+            }
+            if usize::from(has_x) + usize::from(has_lm) != 1 {
+                return Some("orbit_landmark requires either landmark or (x_m, y_m)".into());
+            }
+            if has_lm
+                && arguments["landmark"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.trim().len() > 80)
+            {
+                return Some("Invalid landmark name for orbit_landmark".into());
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -> Option<String> {
@@ -60,6 +105,14 @@ fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -
         if !valid {
             return Some(format!("Invalid type for {key}"));
         }
+        if matches!(property["type"].as_str(), Some("integer" | "number"))
+            && let Some(num) = value.as_f64()
+            && (!num.is_finite()
+                || property["minimum"].as_f64().is_some_and(|min| num < min)
+                || property["maximum"].as_f64().is_some_and(|max| num > max))
+        {
+            return Some(format!("Out-of-range value for {key}"));
+        }
         if let Some(allowed) = property.get("enum").and_then(Value::as_array)
             && !allowed.contains(value)
         {
@@ -101,5 +154,62 @@ mod tests {
         assert!(!accepts(json!([{"dx_m":0.3}])));
         assert!(!accepts(json!([{"dx_m":"0.3","dy_m":0.1}])));
         assert!(!accepts(json!([{"dx_m":0.3,"dy_m":0.1,"speed":1}])));
+
+        // New Pi-side clearance planner and orbit tools validate cleanly.
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"landmark":"bottle","standoff_m":0.35,"dry_run":true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"x_m":0.5,"y_m":0.8,"replan_on_veto":false})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "goto", &json!({"x_m":"bad"})).is_some());
+        assert!(validate_call(&tools, "goto", &json!({"unknown_key":1})).is_some());
+        assert!(validate_call(&tools, "goto", &json!({})).is_some());
+        assert!(validate_call(&tools, "goto", &json!({"x_m":1.0})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"landmark":"a","dx_m":0.1,"dy_m":0.1})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "goto", &json!({"landmark":"a","standoff_m":1.5})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "orbit_landmark",
+                &json!({"landmark":"bottle","radius_m":0.32,"clockwise":true,"dry_run":false})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "orbit_landmark", &json!({"clockwise":"yes"})).is_some());
+        assert!(validate_call(&tools, "orbit_landmark", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "orbit_landmark",
+                &json!({"landmark":"bottle","radius_m":1.0})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "orbit_landmark",
+                &json!({"landmark":"bottle","x_m":0.2,"y_m":0.2})
+            )
+            .is_some()
+        );
     }
 }

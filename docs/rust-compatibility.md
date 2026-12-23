@@ -1,5 +1,19 @@
 # Rust compatibility and goldens
 
+## Mouse planner, orbit, and replan-handoff tools (2026-12-22)
+
+`ToolProfile::MouseV1` adds two spatial navigation tools, `goto` (`POST /goto`)
+and `orbit_landmark` (`POST /orbit`), supporting both read-only `dry_run` route
+previews and live/simulated execution under the existing tether, charger,
+motion-arm, and simulated visual-inspection gates. Live motion polling in
+`playtime-chat` follows `moused`'s bounded 1-shot `replaced_by_step_id` replan
+handoff when eligible (`goto` with `replan_on_veto=true` after a settled
+`obstacle_veto`), and `get_vitals` / `get_map_state` expose optional fuel-gauge
+and rolling path queue telemetry when reported by `moused`. Adding tools and
+tightening the `MouseV1` schema changes the Mouse session fingerprint, so
+existing saved Mouse sessions cannot resume; start a fresh session. Non-Mouse
+profiles, archived runs, and behavioral goldens are unchanged.
+
 ## Continuous compaction recipes on Strata targets (2026-12-12)
 
 Saved `continuous_compaction_v1` recipes now freeze, preview, hold, and execute
