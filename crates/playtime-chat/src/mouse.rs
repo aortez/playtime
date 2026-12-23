@@ -291,9 +291,11 @@ impl MouseWorkspace {
         let status = resp.status();
         if status.is_client_error() {
             // Headers already confirm the supervisor declined this request; clear dispatch
-            // responsibility immediately before reading optional error details so a truncated,
-            // delayed, or cancelled rejection body never triggers a global `/stop`.
-            self.motion_dispatched = false;
+            // responsibility ONLY when this request acquired it (never let a rejected read-only
+            // dry_run clear an earlier unresolved motion_dispatched flag!).
+            if !is_dry_run {
+                self.motion_dispatched = false;
+            }
             const MAX_REJECT_BODY_BYTES: usize = 8192;
             let mut raw = Vec::new();
             let remaining = deadline.saturating_duration_since(Instant::now());

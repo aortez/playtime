@@ -158,11 +158,7 @@ fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
 }
 
 fn is_consistent_idle(status: &Value) -> bool {
-    let idle_mode = match status.get("mode") {
-        None => true,
-        Some(v) => v == "idle",
-    };
-    idle_mode && status.get("active_step_id").is_none_or(Value::is_null)
+    status["mode"] == "idle" && status.get("active_step_id").is_none_or(Value::is_null)
 }
 
 fn is_consistent_manual_drive(status: &Value) -> bool {
@@ -170,15 +166,88 @@ fn is_consistent_manual_drive(status: &Value) -> bool {
 }
 
 fn consistent_active_step_id(status: &Value) -> Option<u64> {
-    let active_mode = match status.get("mode") {
-        None => true,
-        Some(v) => matches!(v.as_str(), Some("step" | "settling")),
-    };
-    if active_mode {
+    if matches!(status["mode"].as_str(), Some("step" | "settling")) {
         status["active_step_id"].as_u64()
     } else {
         None
     }
+}
+
+/// Normalize planner (`path:+0.39,+0.01;+0.78,+0.03`) and supervisor completion
+/// (`path:2(+0.39,+0.01;+0.78,+0.03)`) move specifications so unchanged multi-waypoint routes
+/// match reliably while truncated (`;...`) or malformed specs return `None`.
+fn canonical_move_spec(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(rest) = trimmed.strip_prefix("path:") else {
+        return Some(trimmed.to_owned());
+    };
+    let body = if let Some((count_s, paren)) = rest.split_once('(') {
+        let count: usize = count_s.parse().ok()?;
+        let inner = paren.strip_suffix(')')?;
+        if count == 0 || inner.is_empty() || inner.contains("...") {
+            return None;
+        }
+        let seg_count = inner.split(';').filter(|s| !s.trim().is_empty()).count();
+        if seg_count != count {
+            return None;
+        }
+        inner
+    } else {
+        if rest.is_empty() || rest.contains("...") {
+            return None;
+        }
+        rest
+    };
+    let mut pts = Vec::new();
+    for pair in body.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (x_s, y_s) = pair.split_once(',')?;
+        let x: f64 = x_s.trim().parse().ok()?;
+        let y: f64 = y_s.trim().parse().ok()?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let nx = (x * 100.0).round() as i64;
+        let ny = (y * 100.0).round() as i64;
+        pts.push(format!("{nx},{ny}"));
+    }
+    if pts.is_empty() {
+        return None;
+    }
+    Some(format!("path:{}", pts.join(";")))
+}
+
+/// Extract a single canonical route signature from the accepted motion response, verifying that
+/// all present route strings (`move`, `plan.move_spec`, and matching `status.active_move`) agree.
+fn accepted_route_signature(resp: &Value, plan: Option<&Value>, initial_id: u64) -> Option<String> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(m) = resp.get("move").filter(|v| !v.is_null()) {
+        candidates.push(m.as_str()?);
+    }
+    if let Some(m) = plan
+        .and_then(|p| p.get("move_spec"))
+        .filter(|v| !v.is_null())
+    {
+        candidates.push(m.as_str()?);
+    }
+    if resp["status"]["active_step_id"] == initial_id
+        && let Some(m) = resp["status"].get("active_move").filter(|v| !v.is_null())
+    {
+        candidates.push(m.as_str()?);
+    }
+    let first = canonical_move_spec(candidates.first()?)?;
+    for &raw in &candidates[1..] {
+        if canonical_move_spec(raw)? != first {
+            return None;
+        }
+    }
+    Some(first)
 }
 enum Route {
     Pivot(f64),
@@ -467,10 +536,7 @@ impl MouseWorkspace {
         };
         let initial_id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
         let plan = resp.get("plan").filter(|v| !v.is_null()).cloned();
-        let initial_move = resp["move"].as_str().map(ToOwned::to_owned).or_else(|| {
-            plan.as_ref()
-                .and_then(|p| p["move_spec"].as_str().map(ToOwned::to_owned))
-        });
+        let initial_route_sig = accepted_route_signature(&resp, plan.as_ref(), initial_id);
         let mut id = initial_id;
         let mut replanned = false;
         loop {
@@ -528,11 +594,21 @@ impl MouseWorkspace {
                 self.motion_dispatched = false;
                 let success =
                     done["stop_reason"] == "target_reached" && done["settled_at_rest"] == true;
-                let splices = done["path_splices"].as_u64().unwrap_or(0);
-                let move_changed = initial_move
-                    .as_deref()
-                    .is_some_and(|m| done["move_spec"].as_str() != Some(m));
-                let route_modified = replanned || splices > 0 || move_changed;
+                let splices_opt = match done.get("path_splices") {
+                    None | Some(Value::Null) => Some(0u64),
+                    Some(v) => v.as_u64(),
+                };
+                let done_route_sig = done["move_spec"].as_str().and_then(canonical_move_spec);
+                let route_unchanged_confirmed = !replanned
+                    && splices_opt == Some(0)
+                    && initial_route_sig.is_some()
+                    && done_route_sig.is_some()
+                    && initial_route_sig == done_route_sig;
+                let move_explicitly_changed = initial_route_sig.is_some()
+                    && done_route_sig.is_some()
+                    && initial_route_sig != done_route_sig;
+                let route_modified =
+                    replanned || splices_opt.is_none_or(|n| n > 0) || move_explicitly_changed;
                 let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
                     "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
@@ -543,8 +619,8 @@ impl MouseWorkspace {
                 if let Some(n) = done["nudge_ticks"].as_u64().filter(|&n| n > 0) {
                     result["nudge_ticks"] = json!(n);
                 }
-                if splices > 0 {
-                    result["path_splices"] = json!(splices);
+                if let Some(s) = splices_opt.filter(|&s| s > 0) {
+                    result["path_splices"] = json!(s);
                 }
                 if let Some(p) = plan {
                     match p.get("truncated").and_then(Value::as_bool) {
@@ -552,7 +628,7 @@ impl MouseWorkspace {
                             result["partial_segment"] = json!(true);
                             result["destination_reached"] = json!(false);
                         }
-                        Some(false) if success && !route_modified => {
+                        Some(false) if success && route_unchanged_confirmed => {
                             result["destination_reached"] = json!(true);
                         }
                         _ => {

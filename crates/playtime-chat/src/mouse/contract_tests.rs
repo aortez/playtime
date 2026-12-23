@@ -168,8 +168,8 @@ async fn map_refresh_rejects_recycled_label_and_checks_motion_completion() {
     script.extend(snapshot(2, 0.3));
     script.extend(snapshot(3, 0.6));
     script.extend([status(),Reply{status:202,..reply("POST /path",json!({"ok":true,"step_id":7}))},
-        reply("GET /motion",json!({"active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
-        reply("GET /motion",json!({"last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
+        reply("GET /motion",json!({"mode":"step","active_step_id":7,"last_step":{"step_id":6,"stop_reason":"target_reached","settled_at_rest":true}})),
+        reply("GET /motion",json!({"mode":"idle","last_step":{"step_id":7,"stop_reason":"obstacle_veto","settled_at_rest":true}}))]);
     script.extend(snapshot(4, 0.6));
     script.push(reply("POST /landmarks", json!({"ok":true})));
     let (mut ws, server) = fixture(script).await;
@@ -1357,4 +1357,188 @@ async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_
         stop_seen.load(std::sync::atomic::Ordering::SeqCst),
         "truncated HTTP 202 preview must trigger emergency POST /stop"
     );
+
+    // 10. B3.2: A rejected 409 dry_run preview must NOT clear an existing unresolved
+    // `motion_dispatched` flag from an earlier failed move!
+    let (mut ws11, srv11) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":60}))
+        },
+        Reply {
+            status: 503,
+            ..reply("GET /motion", json!({"error":"transient failure"}))
+        },
+        Reply {
+            status: 503,
+            ..reply("POST /stop", json!({"error":"stop failed once"}))
+        },
+        Reply {
+            status: 409,
+            ..reply("POST /orbit", json!({"error":"orbit blocked"}))
+        },
+        // Follow-up live step checks vitals and is vetoed as previous_motion_unconfirmed without
+        // dispatching POST /step; then session cleanup retries POST /stop and succeeds.
+        status(),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    let r11_fail = call(&mut ws11, "goto", json!({"x_m":0.1,"y_m":0.5})).await;
+    assert_eq!(r11_fail["ok"], false, "{r11_fail}");
+    assert!(
+        ws11.motion_dispatched,
+        "failed stop must leave motion_dispatched set"
+    );
+    let r11_preview = call(
+        &mut ws11,
+        "orbit_landmark",
+        json!({"landmark":"bottle","radius_m":0.32,"dry_run":true}),
+    )
+    .await;
+    assert_eq!(r11_preview["reason"], "supervisor_rejected");
+    assert!(
+        ws11.motion_dispatched,
+        "rejected dry_run must preserve unresolved motion_dispatched"
+    );
+    let r11_next = call(&mut ws11, "step", json!({"kind":"pivot","angle_deg":20.0})).await;
+    assert_eq!(r11_next["reason"], "previous_motion_unconfirmed");
+    let residuals = ws11.cleanup(Instant::now() + Duration::from_secs(2)).await;
+    assert!(
+        residuals.is_empty(),
+        "cleanup should retry /stop: {residuals:?}"
+    );
+    assert!(!ws11.motion_dispatched);
+    srv11.await.unwrap();
+
+    // 11. B2.3: Missing mode (`{}` or omitted `mode` on handoff) retains cleanup -> sends `/stop`!
+    let (mut ws12, srv12) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":70}))
+        },
+        reply("GET /motion", json!({})),
+        reply("POST /stop", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":71}))
+        },
+        reply(
+            "GET /motion",
+            json!({"active_step_id":72,"last_step":{
+                "step_id":71,"stop_reason":"obstacle_veto","settled_at_rest":true,
+                "replaced_by_step_id":72
+            }}),
+        ),
+        reply("POST /stop", json!({"ok":true})),
+    ])
+    .await;
+    assert_eq!(
+        call(&mut ws12, "goto", json!({"x_m":0.1,"y_m":0.5})).await["ok"],
+        false
+    );
+    assert_eq!(
+        call(&mut ws12, "goto", json!({"x_m":0.1,"y_m":0.5})).await["ok"],
+        false
+    );
+    srv12.await.unwrap();
+
+    // 12. N5.2 / N5.3: Real moused multi-waypoint path format (`path:+0.39,...` vs `path:2(+0.39,...)`)
+    // confirms destination_reached=true, while missing/contradictory route evidence or malformed
+    // string path_splices returns destination_reached=false!
+    let (mut ws13, srv13) = fixture(vec![
+        // Real moused 2-waypoint goto: planner move_spec vs completion path:2(...)
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({
+                    "ok": true, "step_id": 80,
+                    "move": "path:+0.39,+0.01;+0.78,+0.03",
+                    "plan": {"move_spec": "path:+0.39,+0.01;+0.78,+0.03", "truncated": false},
+                    "status": {"mode": "step", "active_step_id": 80, "active_move": "path:2(+0.39,+0.01;+0.78,+0.03)"}
+                }),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":80,"move_spec":"path:2(+0.39,+0.01;+0.78,+0.03)",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "travel_cm":78.0,"gyro_deg":2.0,"duration_ms":4500
+            }}),
+        ),
+        // Missing move & plan.move_spec -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":81,"plan":{"truncated":false}}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":81,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+        // Contradictory move vs plan.move_spec -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({
+                "ok":true,"step_id":82,
+                "move":"waypoint:+0.40,+0.00",
+                "plan":{"move_spec":"waypoint:+0.55,+0.00","truncated":false}
+            }))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":82,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true
+            }}),
+        ),
+        // Malformed string path_splices:"1" -> cannot confirm arrival
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({
+                "ok":true,"step_id":83,
+                "move":"waypoint:+0.40,+0.00",
+                "plan":{"move_spec":"waypoint:+0.40,+0.00","truncated":false}
+            }))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{
+                "step_id":83,"move_spec":"waypoint:+0.40,+0.00",
+                "stop_reason":"target_reached","settled_at_rest":true,
+                "path_splices":"1"
+            }}),
+        ),
+    ])
+    .await;
+    let r13_real = call(&mut ws13, "goto", json!({"x_m":0.03,"y_m":0.78})).await;
+    assert_eq!(r13_real["ok"], true, "{r13_real}");
+    assert_eq!(r13_real["destination_reached"], true, "{r13_real}");
+    assert!(r13_real.get("plan").is_some(), "{r13_real}");
+
+    let r13_missing = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_missing["ok"], true, "{r13_missing}");
+    assert_eq!(r13_missing["destination_reached"], false, "{r13_missing}");
+
+    let r13_conflict = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_conflict["ok"], true, "{r13_conflict}");
+    assert_eq!(r13_conflict["destination_reached"], false, "{r13_conflict}");
+
+    let r13_bad_splice = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+    assert_eq!(r13_bad_splice["ok"], true, "{r13_bad_splice}");
+    assert_eq!(
+        r13_bad_splice["destination_reached"], false,
+        "{r13_bad_splice}"
+    );
+    srv13.await.unwrap();
 }
