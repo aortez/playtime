@@ -150,10 +150,34 @@ fn veto(reason: &str) -> Value {
 
 fn parse_opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(v) => v
             .as_bool()
             .ok_or_else(|| format!("{key} must be a boolean").into()),
+    }
+}
+
+fn is_consistent_idle(status: &Value) -> bool {
+    let idle_mode = match status.get("mode") {
+        None => true,
+        Some(v) => v == "idle",
+    };
+    idle_mode && status.get("active_step_id").is_none_or(Value::is_null)
+}
+
+fn is_consistent_manual_drive(status: &Value) -> bool {
+    status["mode"] == "drive" && status.get("active_step_id").is_none_or(Value::is_null)
+}
+
+fn consistent_active_step_id(status: &Value) -> Option<u64> {
+    let active_mode = match status.get("mode") {
+        None => true,
+        Some(v) => matches!(v.as_str(), Some("step" | "settling")),
+    };
+    if active_mode {
+        status["active_step_id"].as_u64()
+    } else {
+        None
     }
 }
 enum Route {
@@ -434,16 +458,19 @@ impl MouseWorkspace {
         // One request, no retry on ambiguous response. Track the accepted Pi step ID
         // through at most one bounded Pi-side `replaced_by_step_id` replan handoff when
         // explicitly eligible (opted-in `/goto` after a settled `obstacle_veto`).
-        self.motion_dispatched = true;
-        let resp = self
-            .live_post_json(endpoint, Some(&payload), deadline, cancel.clone())
-            .await?;
-        if resp["vetoed"] == true {
-            self.motion_dispatched = false;
-            return Ok(resp);
-        }
+        let resp = match self
+            .live_post_motion(endpoint, &payload, false, deadline, cancel.clone())
+            .await?
+        {
+            LivePostOutcome::Rejected(v) => return Ok(v),
+            LivePostOutcome::Accepted { body, .. } => body,
+        };
         let initial_id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
         let plan = resp.get("plan").filter(|v| !v.is_null()).cloned();
+        let initial_move = resp["move"].as_str().map(ToOwned::to_owned).or_else(|| {
+            plan.as_ref()
+                .and_then(|p| p["move_spec"].as_str().map(ToOwned::to_owned))
+        });
         let mut id = initial_id;
         let mut replanned = false;
         loop {
@@ -462,22 +489,21 @@ impl MouseWorkspace {
                         && !replanned
                         && done["stop_reason"] == "obstacle_veto"
                         && done["settled_at_rest"] == true
-                        && raw_next
-                            .as_u64()
-                            .is_some_and(|n| n != id && status["active_step_id"] == n);
+                        && raw_next.as_u64().is_some_and(|n| {
+                            n != id && consistent_active_step_id(&status) == Some(n)
+                        });
                     if valid_handoff {
                         id = raw_next.as_u64().unwrap();
                         replanned = true;
                         continue;
                     }
                     // Contradictory, unauthorized, chained, or malformed replan handoff.
-                    // Release cleanup responsibility ONLY when the supervisor is idle or an
-                    // identifiable unrelated driver owns `active_step_id`; otherwise keep
-                    // `motion_dispatched = true` so bounded `/stop` halts our runaway/ambiguous step.
-                    let unrelated_driver = status["mode"] == "idle"
+                    // Release cleanup responsibility ONLY when the supervisor is consistently idle,
+                    // in independent manual `/drive`, or running an identifiable unrelated step.
+                    let unrelated_driver = is_consistent_idle(&status)
+                        || is_consistent_manual_drive(&status)
                         || raw_next.as_u64().is_some_and(|next_id| {
-                            status["active_step_id"]
-                                .as_u64()
+                            consistent_active_step_id(&status)
                                 .is_some_and(|act| act != id && act != initial_id && act != next_id)
                         });
                     self.motion_dispatched = !unrelated_driver;
@@ -486,44 +512,72 @@ impl MouseWorkspace {
                             .into(),
                     );
                 }
+                // Reject contradictory snapshots where the tracked step is reported BOTH completed
+                // and still active (or mode/active_step_id disagree with supervisor invariants).
+                let consistent_terminal = is_consistent_idle(&status)
+                    || is_consistent_manual_drive(&status)
+                    || consistent_active_step_id(&status)
+                        .is_some_and(|act| act != id && act != initial_id);
+                if !consistent_terminal {
+                    self.motion_dispatched = true;
+                    return Err(
+                        "contradictory motion snapshot: tracked step reported both active and completed"
+                            .into(),
+                    );
+                }
                 self.motion_dispatched = false;
                 let success =
                     done["stop_reason"] == "target_reached" && done["settled_at_rest"] == true;
+                let splices = done["path_splices"].as_u64().unwrap_or(0);
+                let move_changed = initial_move
+                    .as_deref()
+                    .is_some_and(|m| done["move_spec"].as_str() != Some(m));
+                let route_modified = replanned || splices > 0 || move_changed;
                 let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
                     "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
                 if replanned {
                     result["replanned"] = json!(true);
                     result["initial_step_id"] = json!(initial_id);
-                    result["destination_reached"] = json!(false);
                 }
                 if let Some(n) = done["nudge_ticks"].as_u64().filter(|&n| n > 0) {
                     result["nudge_ticks"] = json!(n);
                 }
-                if let Some(s) = done["path_splices"].as_u64().filter(|&s| s > 0) {
-                    result["path_splices"] = json!(s);
+                if splices > 0 {
+                    result["path_splices"] = json!(splices);
                 }
                 if let Some(p) = plan {
-                    let truncated = p["truncated"].as_bool().unwrap_or(false);
-                    if truncated {
-                        result["partial_segment"] = json!(true);
-                        result["destination_reached"] = json!(false);
-                    } else if !replanned && success {
-                        result["destination_reached"] = json!(true);
+                    match p.get("truncated").and_then(Value::as_bool) {
+                        Some(true) => {
+                            result["partial_segment"] = json!(true);
+                            result["destination_reached"] = json!(false);
+                        }
+                        Some(false) if success && !route_modified => {
+                            result["destination_reached"] = json!(true);
+                        }
+                        _ => {
+                            result["destination_reached"] = json!(false);
+                        }
                     }
-                    if replanned {
+                    if route_modified {
                         result["initial_plan"] = p;
                     } else {
                         result["plan"] = p;
                     }
+                } else if replanned {
+                    result["destination_reached"] = json!(false);
                 }
                 return Ok(result);
             }
-            if status["active_step_id"] != id {
-                // Only release responsibility if we can see an idle supervisor
-                // or another identified step. Malformed status needs cleanup.
-                self.motion_dispatched =
-                    status["mode"] != "idle" && !status["active_step_id"].is_u64();
+            if consistent_active_step_id(&status) != Some(id) {
+                // Release cleanup responsibility ONLY when we see a consistent idle supervisor,
+                // independent manual `/drive`, or another identified step. Malformed or ambiguous
+                // snapshots retain cleanup responsibility.
+                let unrelated_or_idle = is_consistent_idle(&status)
+                    || is_consistent_manual_drive(&status)
+                    || consistent_active_step_id(&status)
+                        .is_some_and(|act| act != id && act != initial_id);
+                self.motion_dispatched = !unrelated_or_idle;
                 return Err(
                     "step completion unconfirmed, inspect motion state before continuing".into(),
                 );
@@ -538,13 +592,14 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let resp = self
-            .live_post_json(endpoint, Some(payload), deadline, cancel)
-            .await?;
-        if resp["vetoed"] == true {
-            return Ok(resp);
-        }
-        if resp.get("step_id").is_some_and(|v| !v.is_null()) {
+        let (status, resp) = match self
+            .live_post_motion(endpoint, payload, true, deadline, cancel)
+            .await?
+        {
+            LivePostOutcome::Rejected(v) => return Ok(v),
+            LivePostOutcome::Accepted { status, body } => (status, body),
+        };
+        if status == 202 || resp.get("step_id").is_some_and(|v| !v.is_null()) {
             // Positive evidence that a preview unexpectedly accepted live motion. Mark dispatched
             // so execute_tool and session cleanup immediately issue bounded emergency `/stop`.
             self.motion_dispatched = true;
@@ -553,7 +608,7 @@ impl MouseWorkspace {
             )
             .into());
         }
-        if resp["ok"] != true || resp["dry_run"] != true {
+        if status != 200 || resp["ok"] != true || resp["dry_run"] != true {
             return Err(format!(
                 "supervisor returned invalid dry_run preview response for {endpoint}"
             )
@@ -773,7 +828,7 @@ impl MouseWorkspace {
         let dry_run = parse_opt_bool(args, "dry_run", false)?;
         let replan_on_veto = parse_opt_bool(args, "replan_on_veto", true)?;
         let standoff_m = match args.get("standoff_m") {
-            None | Some(Value::Null) => None,
+            None => None,
             Some(v) => {
                 let s = v.as_f64().ok_or("standoff_m must be a finite number")?;
                 if !s.is_finite() || !(0.0..=1.2).contains(&s) {
@@ -933,7 +988,7 @@ impl MouseWorkspace {
         let dry_run = parse_opt_bool(args, "dry_run", false)?;
         let clockwise = parse_opt_bool(args, "clockwise", true)?;
         let radius_m = match args.get("radius_m") {
-            None | Some(Value::Null) => None,
+            None => None,
             Some(v) => {
                 let r = v.as_f64().ok_or("radius_m must be a finite number")?;
                 if !r.is_finite() || !(0.24..=0.60).contains(&r) {

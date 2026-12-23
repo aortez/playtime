@@ -99,6 +99,26 @@ pub struct MouseWorkspace {
     offered: Option<SpatialMap>,
 }
 
+pub(super) enum LivePostOutcome {
+    Rejected(Value),
+    Accepted { status: u16, body: Value },
+}
+
+fn format_rejected_motion(status: u16, raw: &[u8]) -> Value {
+    let reason = serde_json::from_slice::<Value>(raw).unwrap_or_default();
+    let mut rejected = json!({
+        "ok": false,
+        "vetoed": true,
+        "reason": "supervisor_rejected",
+        "status": status,
+        "error": reason["error"],
+    });
+    if let Some(plan) = reason.get("plan").filter(|v| !v.is_null()) {
+        rejected["plan"] = plan.clone();
+    }
+    rejected
+}
+
 impl MouseWorkspace {
     pub fn open(target: MouseTarget, allow_motion: bool, notes_path: PathBuf) -> Result<Self> {
         let (target, http, sim) = match target {
@@ -248,33 +268,32 @@ impl MouseWorkspace {
         bounded(deadline, &cancel, fut).await
     }
 
-    async fn live_post_json(
-        &self,
+    pub(super) async fn live_post_motion(
+        &mut self,
         path: &str,
-        payload: Option<&Value>,
+        payload: &Value,
+        is_dry_run: bool,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<Value> {
+    ) -> Result<LivePostOutcome> {
         let MouseTarget::Live { base_url } = &self.target else {
-            return Err("live_post_json called in simulated mode".into());
+            return Err("live_post_motion called in simulated mode".into());
         };
         let client = self.http.as_ref().ok_or("missing HTTP client")?;
         let url = format!("{base_url}{path}");
-        let is_motion_post = matches!(path, "/step" | "/path" | "/goto" | "/orbit");
+        if !is_dry_run {
+            self.motion_dispatched = true;
+        }
         let send_fut = async {
-            let mut req = client.post(&url);
-            if let Some(body) = payload {
-                req = req.json(body);
-            }
-            Ok::<reqwest::Response, crate::Error>(req.send().await?)
+            Ok::<reqwest::Response, crate::Error>(client.post(&url).json(payload).send().await?)
         };
         let mut resp = bounded(deadline, &cancel, send_fut).await?;
         let status = resp.status();
-        if is_motion_post && status.is_client_error() {
-            // The 4xx response headers already confirm the supervisor explicitly declined this
-            // motion request. Read optional error details best-effort with a strict byte and time
-            // bound so a truncated, delayed, or cancelled rejection body never triggers a global
-            // `/stop` that could interrupt another driver's active motion.
+        if status.is_client_error() {
+            // Headers already confirm the supervisor declined this request; clear dispatch
+            // responsibility immediately before reading optional error details so a truncated,
+            // delayed, or cancelled rejection body never triggers a global `/stop`.
+            self.motion_dispatched = false;
             const MAX_REJECT_BODY_BYTES: usize = 8192;
             let mut raw = Vec::new();
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -296,18 +315,19 @@ impl MouseWorkspace {
                     _ = tokio::time::timeout(budget, read_body) => {}
                 }
             }
-            let reason = serde_json::from_slice::<Value>(&raw).unwrap_or_default();
-            let mut rejected = json!({
-                "ok": false,
-                "vetoed": true,
-                "reason": "supervisor_rejected",
-                "status": status.as_u16(),
-                "error": reason["error"],
-            });
-            if let Some(plan) = reason.get("plan").filter(|v| !v.is_null()) {
-                rejected["plan"] = plan.clone();
-            }
-            return Ok(rejected);
+            return Ok(LivePostOutcome::Rejected(format_rejected_motion(
+                status.as_u16(),
+                &raw,
+            )));
+        }
+        if is_dry_run && status.as_u16() == 202 {
+            // HTTP 202 on a preview indicates unexpected live motion acceptance. Retain emergency
+            // cleanup responsibility immediately before awaiting any body.
+            self.motion_dispatched = true;
+            return Err(format!(
+                "supervisor returned HTTP 202 (live motion accepted) on {path} dry_run; stopping motion"
+            )
+            .into());
         }
         let text = bounded(deadline, &cancel, async {
             Ok::<String, crate::Error>(resp.text().await?)
@@ -316,7 +336,41 @@ impl MouseWorkspace {
         if !status.is_success() {
             return Err(format!("POST {path} returned HTTP {status}: {text}").into());
         }
-        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
+        let body = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+        Ok(LivePostOutcome::Accepted {
+            status: status.as_u16(),
+            body,
+        })
+    }
+
+    async fn live_post_json(
+        &self,
+        path: &str,
+        payload: Option<&Value>,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return Err("live_post_json called in simulated mode".into());
+        };
+        let client = self.http.as_ref().ok_or("missing HTTP client")?;
+        let url = format!("{base_url}{path}");
+        let fut = async {
+            let mut req = client.post(&url);
+            if let Some(body) = payload {
+                req = req.json(body);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(format!("POST {path} returned HTTP {status}: {text}").into());
+            }
+            Ok::<Value, crate::Error>(
+                serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})),
+            )
+        };
+        bounded(deadline, &cancel, fut).await
     }
 
     async fn fetch_vitals(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
@@ -1460,8 +1514,8 @@ mod tests {
             inner: scripted,
             workspace: ws.clone(),
         }));
-        let long_mission = "Survey the living room floor carefully around the coffee table, inspect any low cardboard boxes or bottles before planning a route, check battery voltage and tether status first, record any hazards you measure as keep-outs, and report your observations clearly without touching obstacles or driving blindly into uninspected floor areas.";
-        assert!(long_mission.len() >= 300);
+        let long_mission = "Survey the living room floor carefully around the coffee table, inspect any low cardboard boxes or glass bottles before planning a route, check battery voltage and physical tether status first, record any hazards you measure as keep-outs on the map, and report your observations clearly without touching obstacles or driving blindly into uninspected floor areas.";
+        assert!(long_mission.len() >= 340);
         let (tx, _rx) = runtime::events();
         let completed = runtime::run_turn(
             session,
