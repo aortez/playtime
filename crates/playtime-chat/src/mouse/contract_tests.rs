@@ -1519,6 +1519,38 @@ async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_
                 "path_splices":"1"
             }}),
         ),
+        // N5.4 / Q4: Unknown spec, NaN waypoint, sub-cm mismatch, extreme float, and omitted
+        // completion move_spec all report destination_reached=false and label `initial_plan`.
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":84,"move":"unknown","plan":{"move_spec":"unknown","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":84,"move_spec":"unknown","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":85,"move":"waypoint:NaN,+0.03","plan":{"move_spec":"waypoint:NaN,+0.03","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":85,"move_spec":"waypoint:NaN,+0.03","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":86,"move":"path:+0.39,+0.01;+0.78,+0.03","plan":{"move_spec":"path:+0.39,+0.01;+0.78,+0.03","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":86,"move_spec":"path:2(+0.39,+0.01;+0.784,+0.03)","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":87,"move":"path:+1e120,+0.00","plan":{"move_spec":"path:+1e120,+0.00","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":87,"move_spec":"path:1(+2e120,+0.00)","stop_reason":"target_reached","settled_at_rest":true}})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /goto", json!({"ok":true,"step_id":88,"move":"waypoint:+0.40,+0.00","plan":{"move_spec":"waypoint:+0.40,+0.00","truncated":false}}))
+        },
+        reply("GET /motion", json!({"mode":"idle","last_step":{"step_id":88,"stop_reason":"target_reached","settled_at_rest":true}})),
     ])
     .await;
     let r13_real = call(&mut ws13, "goto", json!({"x_m":0.03,"y_m":0.78})).await;
@@ -1529,10 +1561,12 @@ async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_
     let r13_missing = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
     assert_eq!(r13_missing["ok"], true, "{r13_missing}");
     assert_eq!(r13_missing["destination_reached"], false, "{r13_missing}");
+    assert!(r13_missing.get("initial_plan").is_some(), "{r13_missing}");
 
     let r13_conflict = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
     assert_eq!(r13_conflict["ok"], true, "{r13_conflict}");
     assert_eq!(r13_conflict["destination_reached"], false, "{r13_conflict}");
+    assert!(r13_conflict.get("initial_plan").is_some(), "{r13_conflict}");
 
     let r13_bad_splice = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
     assert_eq!(r13_bad_splice["ok"], true, "{r13_bad_splice}");
@@ -1540,5 +1574,23 @@ async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_
         r13_bad_splice["destination_reached"], false,
         "{r13_bad_splice}"
     );
+    assert!(
+        r13_bad_splice.get("initial_plan").is_some(),
+        "{r13_bad_splice}"
+    );
+
+    for label in [
+        "unknown",
+        "nan_waypoint",
+        "sub_cm_mismatch",
+        "huge_float",
+        "missing_done_move",
+    ] {
+        let r = call(&mut ws13, "goto", json!({"x_m":0.0,"y_m":0.4})).await;
+        assert_eq!(r["ok"], true, "{label}: {r}");
+        assert_eq!(r["destination_reached"], false, "{label}: {r}");
+        assert!(r.get("plan").is_none(), "{label}: {r}");
+        assert!(r.get("initial_plan").is_some(), "{label}: {r}");
+    }
     srv13.await.unwrap();
 }

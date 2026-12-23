@@ -173,54 +173,66 @@ fn consistent_active_step_id(status: &Value) -> Option<u64> {
     }
 }
 
-/// Normalize planner (`path:+0.39,+0.01;+0.78,+0.03`) and supervisor completion
-/// (`path:2(+0.39,+0.01;+0.78,+0.03)`) move specifications so unchanged multi-waypoint routes
-/// match reliably while truncated (`;...`) or malformed specs return `None`.
+fn parse_bounded_coord(raw: &str, max_abs: f64) -> Option<i64> {
+    let val: f64 = raw.trim().parse().ok()?;
+    if !val.is_finite() || val.abs() > max_abs {
+        return None;
+    }
+    Some((val * 10_000.0).round() as i64)
+}
+
+/// Normalize supported `moused` route specs (`waypoint:X,Y`, `path:X,Y;...`, `path:N(X,Y;...)`,
+/// `forward:M`, `pivot:DEG`) so unchanged multi-waypoint planner/completion specs match reliably
+/// while rejecting unknown, non-finite, out-of-range, truncated (`;...`), or malformed strings.
 fn canonical_move_spec(spec: &str) -> Option<String> {
     let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let Some(rest) = trimmed.strip_prefix("path:") else {
-        return Some(trimmed.to_owned());
-    };
-    let body = if let Some((count_s, paren)) = rest.split_once('(') {
-        let count: usize = count_s.parse().ok()?;
-        let inner = paren.strip_suffix(')')?;
-        if count == 0 || inner.is_empty() || inner.contains("...") {
+    if let Some(rest) = trimmed.strip_prefix("path:") {
+        let body = if let Some((count_s, paren)) = rest.split_once('(') {
+            let count: usize = count_s.parse().ok()?;
+            let inner = paren.strip_suffix(')')?;
+            if !(1..=12).contains(&count) || inner.is_empty() || inner.contains("...") {
+                return None;
+            }
+            let seg_count = inner.split(';').filter(|s| !s.trim().is_empty()).count();
+            if seg_count != count {
+                return None;
+            }
+            inner
+        } else {
+            if rest.is_empty() || rest.contains("...") {
+                return None;
+            }
+            rest
+        };
+        let mut pts = Vec::new();
+        for pair in body.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (x_s, y_s) = pair.split_once(',')?;
+            let nx = parse_bounded_coord(x_s, 10.0)?;
+            let ny = parse_bounded_coord(y_s, 10.0)?;
+            pts.push(format!("{nx},{ny}"));
+        }
+        if !(1..=12).contains(&pts.len()) {
             return None;
         }
-        let seg_count = inner.split(';').filter(|s| !s.trim().is_empty()).count();
-        if seg_count != count {
-            return None;
-        }
-        inner
+        Some(format!("path:{}", pts.join(";")))
+    } else if let Some(rest) = trimmed.strip_prefix("waypoint:") {
+        let (x_s, y_s) = rest.split_once(',')?;
+        let nx = parse_bounded_coord(x_s, 10.0)?;
+        let ny = parse_bounded_coord(y_s, 10.0)?;
+        Some(format!("waypoint:{nx},{ny}"))
+    } else if let Some(rest) = trimmed.strip_prefix("forward:") {
+        let nm = parse_bounded_coord(rest, 10.0)?;
+        (nm > 0).then(|| format!("forward:{nm}"))
+    } else if let Some(rest) = trimmed.strip_prefix("pivot:") {
+        let nd = parse_bounded_coord(rest, 360.0)?;
+        Some(format!("pivot:{nd}"))
     } else {
-        if rest.is_empty() || rest.contains("...") {
-            return None;
-        }
-        rest
-    };
-    let mut pts = Vec::new();
-    for pair in body.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (x_s, y_s) = pair.split_once(',')?;
-        let x: f64 = x_s.trim().parse().ok()?;
-        let y: f64 = y_s.trim().parse().ok()?;
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let nx = (x * 100.0).round() as i64;
-        let ny = (y * 100.0).round() as i64;
-        pts.push(format!("{nx},{ny}"));
+        None
     }
-    if pts.is_empty() {
-        return None;
-    }
-    Some(format!("path:{}", pts.join(";")))
 }
 
 /// Extract a single canonical route signature from the accepted motion response, verifying that
@@ -604,11 +616,6 @@ impl MouseWorkspace {
                     && initial_route_sig.is_some()
                     && done_route_sig.is_some()
                     && initial_route_sig == done_route_sig;
-                let move_explicitly_changed = initial_route_sig.is_some()
-                    && done_route_sig.is_some()
-                    && initial_route_sig != done_route_sig;
-                let route_modified =
-                    replanned || splices_opt.is_none_or(|n| n > 0) || move_explicitly_changed;
                 let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
                     "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
@@ -623,7 +630,8 @@ impl MouseWorkspace {
                     result["path_splices"] = json!(s);
                 }
                 if let Some(p) = plan {
-                    match p.get("truncated").and_then(Value::as_bool) {
+                    let truncated = p.get("truncated").and_then(Value::as_bool);
+                    match truncated {
                         Some(true) => {
                             result["partial_segment"] = json!(true);
                             result["destination_reached"] = json!(false);
@@ -635,10 +643,17 @@ impl MouseWorkspace {
                             result["destination_reached"] = json!(false);
                         }
                     }
-                    if route_modified {
-                        result["initial_plan"] = p;
-                    } else {
+                    let keep_plan_key = route_unchanged_confirmed
+                        || (truncated == Some(true)
+                            && !replanned
+                            && splices_opt == Some(0)
+                            && (initial_route_sig.is_none()
+                                || done_route_sig.is_none()
+                                || initial_route_sig == done_route_sig));
+                    if keep_plan_key {
                         result["plan"] = p;
+                    } else {
+                        result["initial_plan"] = p;
                     }
                 } else if replanned {
                     result["destination_reached"] = json!(false);
