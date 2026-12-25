@@ -1,5 +1,13 @@
 # Rust compatibility and goldens
 
+## Mouse camera capability (2026-12-25)
+
+MouseV1 exposes the reported camera mount and measured wheels. Camera tools
+require explicit pan-tilt support for aiming. Live maps can omit unknown
+optics. Fixed-camera simulation is opt-in. The Mouse prompt and tool
+descriptions change its session fingerprint. Start a fresh Mouse session.
+Other profiles and archived runs are unchanged.
+
 ## Mouse planner, orbit, and replan-handoff tools (2026-12-22)
 
 `ToolProfile::MouseV1` adds two spatial navigation tools, `goto` (`POST /goto`)

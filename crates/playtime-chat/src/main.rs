@@ -91,6 +91,9 @@ struct Args {
     /// Start the simulated Mouse rover unplugged/discharging instead of charging (--mouse-sim).
     #[arg(long, requires = "mouse_sim")]
     mouse_sim_unplugged: bool,
+    /// Use a fixed forward camera in the simulated Mouse room.
+    #[arg(long, requires = "mouse_sim")]
+    mouse_sim_fixed_camera: bool,
     /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
     #[arg(long)]
     allow_motion: bool,
@@ -462,6 +465,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
             playtime_chat::mouse::MouseTarget::Live { base_url }
         } else {
             playtime_chat::mouse::MouseTarget::Simulated(playtime_chat::mouse::SimMouseConfig {
+                fixed_camera: args.mouse_sim_fixed_camera,
                 charging: !args.mouse_sim_unplugged,
                 tether_state: if args.mouse_sim_unplugged {
                     "disconnected".into()

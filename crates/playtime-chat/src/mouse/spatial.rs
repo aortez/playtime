@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const CLEARANCE: f64 = 0.145 + 0.022;
 pub(super) const KEEP_OUT_MARGIN: f64 = 0.095; // Allow for the Pi's corner blending radius.
-pub(super) const FOV: f64 = 68.; // Approximate horizontal camera angle, pending lens calibration.
+pub(super) const FOV: f64 = 68.; // Synthetic lens, never used for live coverage.
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +84,7 @@ fn yaw_error(a: f64, b: f64) -> f64 {
     (a - b + 180.).rem_euclid(360.) - 180.
 }
 
-fn pi_map(m: PiMap, v: PiViews, pan_deg: f64) -> Result<SpatialMap> {
+fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
     if m.revision != v.revision
         || m.pose.position.distance(v.pose.position) > 0.01
         || yaw_error(m.pose.heading_deg, v.pose.heading_deg).abs() > 1.0
@@ -105,8 +105,8 @@ fn pi_map(m: PiMap, v: PiViews, pan_deg: f64) -> Result<SpatialMap> {
     let map = SpatialMap {
         revision: m.revision,
         pose: m.pose,
-        pan_deg,
-        camera_fov_deg: FOV,
+        pan_deg: None,
+        camera_fov_deg: None,
         min_x_m: g.min_x_m,
         min_y_m: g.min_y_m,
         cell_m: g.cell_m,
@@ -334,10 +334,6 @@ impl MouseWorkspace {
         if let Some(sim) = &self.sim {
             return Ok(sim.map());
         }
-        let motion = self
-            .live_get_json("/motion", deadline, cancel.clone())
-            .await?;
-        let (pan, _) = gimbal_pose(&motion)?;
         for _ in 0..3 {
             let m: PiMap = serde_json::from_value(
                 self.live_get_json("/map?cells=1", deadline, cancel.clone())
@@ -348,7 +344,7 @@ impl MouseWorkspace {
                     .await?,
             )?;
             if m.revision == v.revision {
-                return pi_map(m, v, pan);
+                return pi_map(m, v);
             }
         }
         Err("map changed during capture, inspect again".into())
@@ -359,14 +355,19 @@ impl MouseWorkspace {
         cancel: CancellationToken,
     ) -> Result<Outcome> {
         let body = self.fetch_vitals(deadline, cancel.clone()).await?;
-        let map = self.get_scene(deadline, cancel.clone()).await?;
+        let mut map = self.get_scene(deadline, cancel.clone()).await?;
+        if self.sim.is_none() {
+            // The live map is valid independently of gimbal telemetry. Only show
+            // a reported axis, never copy the simulated lens onto a live map.
+            map.pan_deg = body["gimbal_pan_deg"].as_f64();
+        }
         let mut space = compact_space(&map);
         if let Some(sim) = &self.sim {
             // Camera coverage changes while stationary, independently of
             // the map revision. Recheck the actual path again in follow().
             for (idx, view) in map.viewpoints.iter().enumerate() {
                 let item = &mut space["viewpoints"][idx];
-                if let Some(veto) = sim.inspection.veto(map.pose, &view.path, &map.landmarks) {
+                if let Some(veto) = sim.visual_check(&view.path) {
                     item["route_available"] = json!(false);
                     item["visual_check"] = veto;
                 } else {
@@ -467,6 +468,7 @@ impl MouseWorkspace {
             "travel_cm",
             "gyro_deg",
             "pose",
+            "camera_mount",
             "pan_deg",
             "tilt_deg",
             "blocked_by",
@@ -1028,8 +1030,7 @@ impl MouseWorkspace {
             };
             if dry_run {
                 let visual = sim
-                    .inspection
-                    .veto(sim.pose, &world_pts, &sim.pins)
+                    .visual_check(&world_pts)
                     .unwrap_or_else(|| json!({"ok": true}));
                 let local: Vec<_> = world_pts
                     .iter()
@@ -1163,8 +1164,7 @@ impl MouseWorkspace {
             };
             if dry_run {
                 let visual = sim
-                    .inspection
-                    .veto(sim.pose, &world_pts, &sim.pins)
+                    .visual_check(&world_pts)
                     .unwrap_or_else(|| json!({"ok": true}));
                 let mut total_m = 0.0;
                 let mut prev = sim.pose.position;

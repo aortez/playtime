@@ -351,8 +351,8 @@ impl SimState {
             rows: ROWS,
             cell_m: RES,
             cells: self.cells.clone(),
-            pan_deg: self.pan_deg,
-            camera_fov_deg: FOV,
+            pan_deg: Some(self.pan_deg),
+            camera_fov_deg: Some(FOV),
             trail: self.trail.clone(),
             viewpoints,
             landmarks: self.pins.clone(),
@@ -362,11 +362,32 @@ impl SimState {
         self.pose.heading_deg = (self.pose.heading_deg + deg).rem_euclid(360.);
         self.finish(0., deg)
     }
+    pub(super) fn visual_check(&self, points: &[Point]) -> Option<Value> {
+        let mut veto = self.inspection.veto(self.pose, points, &self.pins)?;
+        if self.camera_mount == CameraMount::Fixed {
+            // Preserve any observed hazard, but never prescribe an impossible sweep
+            // or substitute a chassis turn for the unavailable view.
+            if let Some(fields) = veto.as_object_mut() {
+                fields.remove("next_tool");
+                fields.remove("arguments");
+            }
+            if matches!(
+                veto["reason"].as_str(),
+                Some("visual_inspection_required" | "visual_turn_required")
+            ) {
+                veto["reason"] = json!("visual_coverage_unavailable");
+            }
+            veto["hint"] =
+                json!("Stay parked. The fixed forward view cannot establish a clear route.");
+        }
+        Some(veto)
+    }
+
     pub(super) fn follow(&mut self, points: &[Point]) -> Value {
         if let Some(l) = self.map().blocking_pin(points, CLEARANCE + KEEP_OUT_MARGIN) {
             return json!({"ok":false,"vetoed":true,"reason":"obstacle_veto","blocked_by":l.label});
         }
-        if let Some(blocked) = self.inspection.veto(self.pose, points, &self.pins) {
+        if let Some(blocked) = self.visual_check(points) {
             return blocked;
         }
         let mut from = self.pose.position;
