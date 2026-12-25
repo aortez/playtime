@@ -190,7 +190,7 @@ def chat_options(args):
               '--generated-tokens', '--summary-tokens', '--output-bytes', '--agent-prompt', '--preset',
               '--mouse-url', '--notes-file'}
     switches = {'--json', '--stream', '--select-session', '--list-sessions', '--acknowledge-uncertain-tools',
-                '--mouse-sim', '--mouse-sim-unplugged', '--allow-motion'}
+                '--mouse-sim', '--mouse-sim-unplugged', '--mouse-sim-fixed-camera', '--allow-motion'}
     parsed = {}
     i = 0
     while i < len(args):
