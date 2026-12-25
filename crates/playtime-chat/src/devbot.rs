@@ -262,7 +262,7 @@ impl DevbotWorkspace {
                 Ok(val)
             }
             "devbot_appraisals" => {
-                let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(3).clamp(1, 20) as usize;
                 let mut val = self
                     .live_get_ok(
                         &format!("/v1/projects/{project}/appraisals"),
@@ -270,23 +270,23 @@ impl DevbotWorkspace {
                         cancel,
                     )
                     .await?;
-                trim_tail_array(&mut val, "appraisals", limit);
+                trim_newest_first(&mut val, "appraisals", limit);
                 Ok(val)
             }
             "devbot_findings" => {
-                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 50) as usize;
                 let mut val = self
                     .live_get_ok(&format!("/v1/projects/{project}/findings"), deadline, cancel)
                     .await?;
-                trim_tail_array(&mut val, "findings", limit);
+                trim_newest_first(&mut val, "findings", limit);
                 Ok(val)
             }
             "devbot_outcomes" => {
-                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
                 let mut val = self
                     .live_get_ok(&format!("/v1/projects/{project}/outcomes"), deadline, cancel)
                     .await?;
-                trim_tail_array(&mut val, "outcomes", limit);
+                trim_newest_first(&mut val, "outcomes", limit);
                 Ok(val)
             }
             "devbot_inbox" => {
@@ -690,13 +690,25 @@ fn read_private_token(path: &Path) -> Result<String> {
     Ok(token)
 }
 
-fn trim_tail_array(value: &mut Value, key: &str, limit: usize) {
-    if let Some(arr) = value.get_mut(key).and_then(Value::as_array_mut)
-        && arr.len() > limit
-    {
-        let omitted = arr.len() - limit;
-        arr.drain(0..omitted);
-        value["omitted_older"] = json!(omitted);
+/// Keep the newest `limit` entries and order them newest-first so the most
+/// recent findings, outcomes, and appraisals always appear before any output
+/// byte truncation.
+fn trim_newest_first(value: &mut Value, key: &str, limit: usize) {
+    let mut omitted = 0usize;
+    let mut trimmed = false;
+    if let Some(arr) = value.get_mut(key).and_then(Value::as_array_mut) {
+        if arr.len() > limit {
+            omitted = arr.len() - limit;
+            arr.drain(0..omitted);
+        }
+        arr.reverse();
+        trimmed = true;
+    }
+    if trimmed {
+        if omitted > 0 {
+            value["omitted_older"] = json!(omitted);
+        }
+        value["order"] = json!("newest_first");
     }
 }
 
