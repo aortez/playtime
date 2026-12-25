@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROFILE: &str = "devbot-v1";
 const MAX_TOKEN_BYTES: usize = 256;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum DevbotTarget {
