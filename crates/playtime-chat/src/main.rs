@@ -77,6 +77,7 @@ enum Preset {
     Mouse,
     Spacewars,
     Pmttm,
+    Devbot,
 }
 
 #[derive(Parser)]
@@ -94,9 +95,24 @@ struct Args {
     model_lock: PathBuf,
     #[arg(long)]
     image_lock: Option<PathBuf>,
-    /// workshop uses Docker; coding-host uses host tools; mouse runs Mouse rover tools; spacewars runs Space Wars CLI + training tools.
+    /// workshop uses Docker; coding-host uses host tools; mouse runs Mouse rover tools; spacewars runs Space Wars CLI + training tools; pmttm runs Prusa CORE One+ tools; devbot runs read+preview Devbot operator advisor tools.
     #[arg(long, value_enum, default_value_t = Preset::Workshop)]
     preset: Preset,
+    /// Loopback Devbot service HTTP URL (http://127.0.0.1:<port>), for --preset devbot.
+    #[arg(long, conflicts_with = "devbot_sim")]
+    devbot_url: Option<String>,
+    /// Private 0600 file holding the scoped read+preview-only Devbot chat bearer token (--preset devbot).
+    #[arg(long, requires = "devbot_url")]
+    devbot_token_file: Option<PathBuf>,
+    /// Current Devbot service instance identifier (--preset devbot).
+    #[arg(long, requires = "devbot_url")]
+    devbot_instance: Option<String>,
+    /// Devbot project UUID scoped to this operator chat (--preset devbot).
+    #[arg(long)]
+    devbot_project: Option<String>,
+    /// Use the deterministic simulated Devbot backend instead of a live service (--preset devbot).
+    #[arg(long)]
+    devbot_sim: bool,
     /// Live Mouse rover HTTP URL (e.g. http://mouse.local:7421), for --preset mouse.
     #[arg(long, conflicts_with = "mouse_sim")]
     mouse_url: Option<String>,
@@ -255,7 +271,7 @@ fn config(
     let config = ConversationConfig {
         schema_version: if matches!(
             args.preset,
-            Preset::CodingHost | Preset::Mouse | Preset::Spacewars | Preset::Pmttm
+            Preset::CodingHost | Preset::Mouse | Preset::Spacewars | Preset::Pmttm | Preset::Devbot
         ) || use_scratchpad
         {
             2
@@ -269,11 +285,13 @@ fn config(
             Preset::Mouse => args.agent_prompt.mouse_instructions(),
             Preset::Spacewars => args.agent_prompt.spacewars_instructions(),
             Preset::Pmttm => args.agent_prompt.pmttm_instructions(),
+            Preset::Devbot => args.agent_prompt.devbot_instructions(),
             Preset::Workshop => args.agent_prompt.instructions(),
         },
         inventory,
         mode: if (args.preset == Preset::Mouse && args.mouse_sim)
             || (args.preset == Preset::Spacewars && args.spacewars_sim)
+            || (args.preset == Preset::Devbot && args.devbot_sim)
         {
             RunMode::Simulation
         } else {
@@ -285,10 +303,12 @@ fn config(
                 Preset::Mouse => ToolProfile::MouseV1,
                 Preset::Spacewars => ToolProfile::SpacewarsV1,
                 Preset::Pmttm => ToolProfile::PmttmV1,
+                Preset::Devbot => ToolProfile::DevbotV1,
                 Preset::Workshop => ToolProfile::Workshop,
             },
             tool_policy: if (args.preset == Preset::Mouse && args.mouse_sim)
                 || (args.preset == Preset::Spacewars && args.spacewars_sim)
+                || (args.preset == Preset::Devbot && args.devbot_sim)
             {
                 ToolPolicy::Simulation
             } else {
@@ -311,6 +331,7 @@ fn config(
                     Preset::Mouse => 120,
                     Preset::Spacewars => 180,
                     Preset::Pmttm => 120,
+                    Preset::Devbot => 150,
                     Preset::Workshop => 90,
                 })
                 .try_into()?,
@@ -514,6 +535,37 @@ async fn main_run(mut args: Args) -> Result<i32> {
             "--notes-file requires --preset mouse, --preset spacewars, or --preset pmttm".into(),
         );
     }
+    if args.preset == Preset::Devbot {
+        if args.image_lock.is_some() {
+            return Err("devbot preset does not use a Docker image lock".into());
+        }
+        if args.devbot_project.is_none() {
+            return Err("--preset devbot requires --devbot-project <UUID>".into());
+        }
+        if args.devbot_sim {
+            if args.devbot_url.is_some()
+                || args.devbot_token_file.is_some()
+                || args.devbot_instance.is_some()
+            {
+                return Err("--devbot-sim cannot be combined with live devbot flags".into());
+            }
+        } else if args.devbot_url.is_none()
+            || args.devbot_token_file.is_none()
+            || args.devbot_instance.is_none()
+        {
+            return Err(
+                "--preset devbot requires either --devbot-sim or all of --devbot-url, --devbot-token-file, and --devbot-instance"
+                    .into(),
+            );
+        }
+    } else if args.devbot_url.is_some()
+        || args.devbot_token_file.is_some()
+        || args.devbot_instance.is_some()
+        || args.devbot_project.is_some()
+        || args.devbot_sim
+    {
+        return Err("devbot flags require --preset devbot".into());
+    }
     let image_path = args.image_lock.clone().unwrap_or_else(|| {
         PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -572,6 +624,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
     let mut mouse = None;
     let mut spacewars = None;
     let mut pmttm = None;
+    let mut devbot = None;
     let mut standalone_scratchpad = None;
     let use_scratchpad = scratchpad_enabled(&args);
     let root;
@@ -669,6 +722,33 @@ async fn main_run(mut args: Args) -> Result<i32> {
             playtime_chat::pmttm::PmttmWorkspace::open(base_url, args.allow_print, notes_path)?;
         root = PathBuf::from(workspace.target_label());
         pmttm = Some(Arc::new(Mutex::new(workspace)));
+    } else if args.preset == Preset::Devbot {
+        let project_id = args
+            .devbot_project
+            .clone()
+            .ok_or("missing --devbot-project")?;
+        let target = if args.devbot_sim {
+            playtime_chat::devbot::DevbotTarget::Simulated {
+                project: project_id,
+            }
+        } else {
+            playtime_chat::devbot::DevbotTarget::Live {
+                base_url: args.devbot_url.clone().ok_or("missing --devbot-url")?,
+                instance: args
+                    .devbot_instance
+                    .clone()
+                    .ok_or("missing --devbot-instance")?,
+                project: project_id,
+                token_file: args
+                    .devbot_token_file
+                    .clone()
+                    .ok_or("missing --devbot-token-file")?,
+            }
+        };
+        let workspace =
+            playtime_chat::devbot::DevbotWorkspace::open(target, args.output_bytes as usize)?;
+        root = PathBuf::from(workspace.target_label());
+        devbot = Some(Arc::new(Mutex::new(workspace)));
     } else {
         let opened = tokio::task::spawn_blocking(move || {
             ProjectDirectory::open(&project, &state, &protected)
@@ -729,6 +809,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
     } else if let Some(pmttm) = &pmttm {
         let workspace = pmttm.lock().await;
         (workspace.binding(), workspace.inventory())
+    } else if let Some(devbot) = &devbot {
+        let workspace = devbot.lock().await;
+        (workspace.binding(), workspace.inventory())
     } else {
         (
             json!({"profile":"project-docker-v1","root":directory.as_ref().unwrap().root(),"limits":limits,"image":image,"bridge":docker::BRIDGE_SHA256,"project_disk_quota":null}),
@@ -786,6 +869,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
                     Preset::Mouse => "mouse",
                     Preset::Spacewars => "spacewars",
                     Preset::Pmttm => "pmttm",
+                    Preset::Devbot => "devbot",
                     Preset::Workshop => "workshop",
                 }
             );
@@ -876,6 +960,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         } else if pmttm.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("pmttm-execution.json", &serde_json::to_vec(&binding)?)?;
+        } else if devbot.is_some() {
+            PrivateDirectory::open(&session_path, false)?
+                .write_new("devbot-execution.json", &serde_json::to_vec(&binding)?)?;
         } else {
             playtime_chat::environment::save(&session_path, &image_bytes)?;
         }
@@ -897,6 +984,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
             Preset::Mouse => "mouse",
             Preset::Spacewars => "spacewars",
             Preset::Pmttm => "pmttm",
+            Preset::Devbot => "devbot",
             Preset::Workshop => "workshop",
         },
         config.execution.limits.context_tokens,
@@ -905,6 +993,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
             Preset::Mouse => "Mouse rover multimodal tools (motion gated)",
             Preset::Spacewars => "Space Wars CLI & training tools (app/training mutations gated)",
             Preset::Pmttm => "Prusa CORE One+ multimodal tools via pmttmd (print control gated)",
+            Preset::Devbot => "Devbot operator advisor (read-only + frozen preview proposals)",
             Preset::Workshop => "Docker, no network",
         }
     );
@@ -952,6 +1041,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ChatEffects::Spacewars(playtime_chat::spacewars::SpacewarsEffects { inner: ModelEffects(model.clone()), workspace: spacewars.clone() })
             } else if let Some(pmttm) = &pmttm {
                 ChatEffects::Pmttm(playtime_chat::pmttm::PmttmEffects { inner: ModelEffects(model.clone()), workspace: pmttm.clone() })
+            } else if let Some(devbot) = &devbot {
+                ChatEffects::Devbot(playtime_chat::devbot::DevbotEffects { inner: ModelEffects(model.clone()), workspace: devbot.clone() })
             } else {
             let (engine, ready) = docker_backend.as_ref().unwrap();
             let directory = directory.as_ref().unwrap();
@@ -1072,6 +1163,10 @@ async fn main_run(mut args: Args) -> Result<i32> {
                             PrivateDirectory::open(&destination, false)?.write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
                         } else if spacewars.is_some() {
                             PrivateDirectory::open(&destination, false)?.write_new("spacewars-execution.json", &serde_json::to_vec(&binding)?)?;
+                        } else if pmttm.is_some() {
+                            PrivateDirectory::open(&destination, false)?.write_new("pmttm-execution.json", &serde_json::to_vec(&binding)?)?;
+                        } else if devbot.is_some() {
+                            PrivateDirectory::open(&destination, false)?.write_new("devbot-execution.json", &serde_json::to_vec(&binding)?)?;
                         } else { playtime_chat::environment::save(&destination, &image_bytes)?; }
                         note!("Stopped. Completed history retained; partial changes may remain. No input or tools were replayed.\nSession: {}", destination.display());
                         session_path = destination;
@@ -1160,6 +1255,7 @@ enum ChatEffects {
     Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
     Spacewars(playtime_chat::spacewars::SpacewarsEffects<ModelEffects>),
     Pmttm(playtime_chat::pmttm::PmttmEffects<ModelEffects>),
+    Devbot(playtime_chat::devbot::DevbotEffects<ModelEffects>),
     Scratchpad(playtime_chat::scratchpad::ScratchpadEffects<Box<ChatEffects>>),
 }
 #[async_trait::async_trait]
@@ -1177,6 +1273,7 @@ impl Effects for ChatEffects {
             Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Spacewars(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Pmttm(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Devbot(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Scratchpad(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
     }
@@ -1187,6 +1284,7 @@ impl Effects for ChatEffects {
             Self::Mouse(e) => e.cleanup(deadline).await,
             Self::Spacewars(e) => e.cleanup(deadline).await,
             Self::Pmttm(e) => e.cleanup(deadline).await,
+            Self::Devbot(e) => e.cleanup(deadline).await,
             Self::Scratchpad(e) => e.cleanup(deadline).await,
         }
     }
@@ -1285,5 +1383,52 @@ mod limit_arguments {
         assert_eq!(default_summary_tokens(131_072, 8_192), 8_192);
         assert_eq!(default_summary_tokens(65_536, 16_384), 8_192);
         assert_eq!(default_summary_tokens(32_768, 16_384), 4_096);
+    }
+
+    #[test]
+    fn devbot_preset_accepts_live_and_sim_flags_and_rejects_mixed_modes() {
+        let live = [
+            "playtime-chat",
+            "--preset",
+            "devbot",
+            "--endpoint",
+            "http://127.0.0.1:1/v1",
+            "--model-lock",
+            "model.json",
+            "--devbot-url",
+            "http://127.0.0.1:41001",
+            "--devbot-token-file",
+            "token",
+            "--devbot-instance",
+            "inst-1",
+            "--devbot-project",
+            "7d960776-ef99-49f6-9577-1f1d3478b890",
+            "--session",
+            "sess",
+            "--prompt",
+            "status",
+            "--json",
+        ];
+        assert!(Args::try_parse_from(live).is_ok());
+
+        let sim = [
+            "playtime-chat",
+            "--preset",
+            "devbot",
+            "--endpoint",
+            "http://127.0.0.1:1/v1",
+            "--model-lock",
+            "model.json",
+            "--devbot-sim",
+            "--devbot-project",
+            "7d960776-ef99-49f6-9577-1f1d3478b890",
+            "--prompt",
+            "status",
+            "--json",
+        ];
+        assert!(Args::try_parse_from(sim).is_ok());
+
+        // Mixing --devbot-url and --devbot-sim is rejected by clap.
+        assert!(Args::try_parse_from(sim.into_iter().chain(["--devbot-url", "http://127.0.0.1:1"])).is_err());
     }
 }

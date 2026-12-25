@@ -26,6 +26,9 @@ pub enum ToolProfile {
     SpacewarsV1,
     /// Prusa CORE One+ operator tools backed by local pmttmd daemon.
     PmttmV1,
+    /// Devbot operator advisor tools for read-only project inspection and
+    /// frozen action preview proposals (never direct execution).
+    DevbotV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -53,6 +56,8 @@ impl ToolProfile {
                 .expect("embedded spacewars tool contract"),
             Self::PmttmV1 => serde_json::from_str(include_str!("pmttm-tools-v1.json"))
                 .expect("embedded pmttm tool contract"),
+            Self::DevbotV1 => serde_json::from_str(include_str!("devbot-tools-v1.json"))
+                .expect("embedded devbot tool contract"),
         }
     }
 }
@@ -96,6 +101,7 @@ impl ExecutionConfig {
                 | ToolProfile::MouseV1
                 | ToolProfile::SpacewarsV1
                 | ToolProfile::PmttmV1
+                | ToolProfile::DevbotV1
         ) && self.workshop.is_none()
         {
             return Err(InvalidValue("workshop execution needs resource limits"));

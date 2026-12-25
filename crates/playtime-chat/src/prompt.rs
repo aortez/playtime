@@ -42,6 +42,10 @@ impl AgentPrompt {
         include_str!("../../../prompts/playtime-pmttm-v1.txt").to_owned()
     }
 
+    pub fn devbot_instructions(self) -> String {
+        include_str!("../../../prompts/playtime-devbot-v1.txt").to_owned()
+    }
+
     pub fn host_instructions(self) -> String {
         match self {
             Self::Playtime => join(

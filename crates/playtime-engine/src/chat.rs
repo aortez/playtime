@@ -107,6 +107,7 @@ impl ConversationConfig {
                         | crate::execution::ToolProfile::MouseV1
                         | crate::execution::ToolProfile::SpacewarsV1
                         | crate::execution::ToolProfile::PmttmV1
+                        | crate::execution::ToolProfile::DevbotV1
                 )
                 && self.execution.workshop.is_some())
             || self.instructions.trim().is_empty()

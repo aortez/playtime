@@ -1,0 +1,257 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_overview",
+      "description": "Read a compact strategic overview of the current Devbot project: freshness, canonical base commit, active/proposed goals, latest appraisal, latest frontier run, tasks needing attention, pending inbox notes, recent findings count, and enabled controls.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_goals",
+      "description": "List project goals (active, proposed, paused, achieved, declined) with priorities, rationale, success criteria, measurement plans, and recent goal results.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "include_all": {
+            "type": "boolean",
+            "description": "Include achieved, declined, and superseded goals (default false)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_appraisals",
+      "description": "Read retained read-only state appraisals against the mission document, including verified capabilities, gaps, and per-goal assessments.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "Maximum number of most-recent appraisals to return (default 5)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_findings",
+      "description": "Read durable cross-task research findings (supported, disproved, inconclusive, superseded) with hypotheses, probes, measured results, evidence refs, and follow-ups.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of most-recent findings to return (default 20)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_outcomes",
+      "description": "Read cross-block frontier outcomes (integrated commits, retries, failed checks, review rejections, terminal outcomes, and latest progress snapshot).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of most-recent block outcomes to return (default 20)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_inbox",
+      "description": "Read pending and recent operator steering notes and boundary-pause directives queued for the project.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_mission",
+      "description": "Read the project's configured mission guidelines document (read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_board",
+      "description": "Read the project's task board summary (recent tasks, statuses, candidate/review/check states, and active frontier run).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit_tasks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of most-recent tasks to include (default 20)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_task_detail",
+      "description": "Inspect one specific task by UUID, optionally including its timeline, mission digest, candidate evidence, or unpublished patch summary.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "Task UUID."
+          },
+          "include_timeline": {
+            "type": "boolean",
+            "description": "Include accepted/rejected control timeline events."
+          },
+          "include_digest": {
+            "type": "boolean",
+            "description": "Include cross-window mission digest."
+          },
+          "include_evidence": {
+            "type": "boolean",
+            "description": "Include candidate verification and review evidence."
+          },
+          "include_patch": {
+            "type": "boolean",
+            "description": "Include bounded unpublished patch view."
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_read_file",
+      "description": "Read a bounded excerpt of a repository file at the canonical base commit (read-only; never reads uncommitted workspace files or secrets).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Repository-relative file path (e.g. docs/smb-mission.md)."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based inclusive start line (default 1)."
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based inclusive end line (at most 400 lines per call)."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "devbot_propose_action",
+      "description": "Prepare a frozen Devbot Action Preview Card for the operator to review and confirm. This NEVER executes, signs, or mutates anything; the human operator must click Confirm & Run.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "goal_create",
+              "goal_approve",
+              "goal_edit",
+              "goal_achieve",
+              "goal_decline",
+              "goal_pause",
+              "record_finding",
+              "queue_note",
+              "boundary_pause",
+              "appraise",
+              "run_frontier",
+              "resume_frontier",
+              "groom",
+              "create_task",
+              "approve",
+              "answer",
+              "decision",
+              "integrate_candidate",
+              "rebase_candidate",
+              "correct_candidate",
+              "retire",
+              "finish",
+              "cancel",
+              "release"
+            ],
+            "description": "Devbot action identifier to preview."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "Task UUID for task-scoped actions (omit for project-scoped actions like goal_*, record_finding, queue_note, boundary_pause, appraise, run_frontier, resume_frontier, groom, create_task)."
+          },
+          "input": {
+            "type": "object",
+            "description": "Action-specific JSON input matching Devbot's preview contract."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Concise plain-language explanation shown on the operator's Action Preview Card."
+          }
+        },
+        "required": [
+          "action",
+          "input",
+          "rationale"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+]

@@ -382,6 +382,7 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
             ToolProfile::MouseV1 => ",\"tool_profile\":\"mouse_v1\"",
             ToolProfile::SpacewarsV1 => ",\"tool_profile\":\"spacewars_v1\"",
             ToolProfile::PmttmV1 => ",\"tool_profile\":\"pmttm_v1\"",
+            ToolProfile::DevbotV1 => ",\"tool_profile\":\"devbot_v1\"",
         };
         let expected = format!(
             "{{\"schema_version\":1,\"model\":{},\"workspace\":{},\"instructions\":{},\"inventory\":{},\"mode\":\"simulation\",\"tool_policy\":{},\"parameters\":{},\"compaction\":{{\"schema_version\":1,\"trigger_percent\":75,\"recent_exchanges\":2,\"summary_tokens\":256,\"instructions\":{},\"allow_finish_run\":false{suffix}}}}}",
