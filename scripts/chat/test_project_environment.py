@@ -13,6 +13,10 @@ spec.loader.exec_module(env)
 
 
 class Environments(unittest.TestCase):
+    def test_fixed_mouse_camera_switch_does_not_consume_the_following_option(self):
+        args = ['--preset', 'mouse', '--mouse-sim', '--mouse-sim-fixed-camera', '--prompt', 'look']
+        self.assertEqual(env.chat_options(args), {'--preset': 'mouse', '--prompt': 'look'})
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

@@ -100,23 +100,17 @@ async fn call(ws: &mut MouseWorkspace, name: &str, arguments: Value) -> Value {
         _ => panic!("unexpected outcome"),
     }
 }
-fn motion() -> Reply {
-    reply(
-        "GET /motion",
-        json!({"gimbal":{"pan_deg":-60,"tilt_deg":0}}),
-    )
-}
 fn status() -> Reply {
     reply(
         "GET /status",
         json!({"power":{"state":"discharging","tether_state":"disconnected"},
+        "hardware":{"camera":{"mount":"pan_tilt"}},
         "motion":{"motion_enabled":true,"mode":"idle","gimbal":{"pan_deg":-60,"tilt_deg":0}}}),
     )
 }
 fn snapshot(rev: u64, dx: f64) -> Vec<Reply> {
     let pose = json!({"x_m":0,"y_m":0,"heading_deg":90});
     vec![
-        motion(),
         reply(
             "GET /map?cells=1",
             json!({"revision":rev,"pose":pose,"trail":[pose],
@@ -131,11 +125,94 @@ fn snapshot(rev: u64, dx: f64) -> Vec<Reply> {
     ]
 }
 
+fn fixed_status() -> Reply {
+    reply(
+        "GET /status",
+        json!({"hardware":{"camera":{"mount":"fixed","projection_calibrated":false},
+        "encoder_wheels":["front_left","front_right"]},"motion":{"motion_enabled":true,"gimbal":null}}),
+    )
+}
+
+#[tokio::test]
+async fn fixed_camera_is_read_only_and_maps_do_not_invent_optics() {
+    let mut script = vec![
+        fixed_status(),
+        fixed_status(),
+        fixed_status(),
+        frame(10),
+        frame(11),
+        fixed_status(),
+        fixed_status(),
+        fixed_status(),
+    ];
+    script.extend(snapshot(1, 0.6));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+    let (mut ws, server) = fixture(script).await;
+    let v = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v["camera_mount"], "fixed");
+    assert!(v["gimbal_pan_deg"].is_null());
+    assert_eq!(v["encoder_wheels"], json!(["front_left", "front_right"]));
+    let info = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(info["camera_mount"], "fixed");
+    assert!(info["gimbal"].is_null());
+    let view = call(&mut ws, "look", json!({})).await;
+    assert_eq!(view["width"], 64, "{view}");
+    assert!(view["pan_deg"].is_null() && view["tilt_deg"].is_null());
+    for (tool, args) in [("look", json!({"pan_deg":0})), ("panorama", json!({}))] {
+        let v = call(&mut ws, tool, args).await;
+        assert!(v["error"].as_str().unwrap().contains("Fixed front"), "{v}");
+    }
+    let map = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map["body"]["camera_mount"], "fixed", "{map}");
+    assert!(map["space"]["approx_horizontal_fov_deg"].is_null());
+    assert!(map["space"]["camera_pan_deg"].is_null());
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn angles_alone_never_authorize_pan_or_center() {
+    let (mut ws, server) = fixture(vec![reply(
+        "GET /status",
+        json!({"motion":{"gimbal":{"pan_deg":5,"tilt_deg":0}}}),
+    )])
+    .await;
+    let v = call(&mut ws, "look", json!({"tilt_deg":0})).await;
+    assert!(v["error"].as_str().unwrap().contains("unavailable"));
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fixed_sim_rejects_sweeps_and_keeps_unobserved_floor_blocked() {
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            fixed_camera: true,
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    assert_eq!(ws.binding()["target"]["camera_mount"], "fixed");
+    for (name, args) in [("look", json!({"tilt_deg":-20})), ("panorama", json!({}))] {
+        assert_eq!(call(&mut ws, name, args).await["ok"], false);
+    }
+    let v = call(&mut ws, "look", json!({})).await;
+    assert_eq!(v["frame_id"], 1);
+    assert_eq!(v["camera_mount"], "fixed");
+    let veto = call(&mut ws, "step", json!({"kind":"forward","distance_m":0.15})).await;
+    assert_eq!(veto["vetoed"], true, "{veto}");
+    assert_eq!(veto["reason"], "visual_coverage_unavailable", "{veto}");
+    assert!(veto.get("next_tool").is_none());
+    assert_eq!(ws.sim.unwrap().steps_executed, 0);
+}
+
 #[tokio::test]
 async fn gimbal_uses_server_timing_and_a_new_frame() {
     assert_eq!(settle_ms((-60., -10.), (60., 0.), None), 1565);
     let (mut ws, server) = fixture(vec![
-        motion(),
+        status(),
         reply(
             "POST /gimbal",
             json!({
@@ -302,7 +379,7 @@ async fn step_waits_for_actual_rest_and_records_uncertainty() {
 
 #[tokio::test]
 async fn repeated_exposure_is_never_returned_as_fresh() {
-    let mut script = vec![motion()];
+    let mut script = vec![status()];
     script.extend((0..5).map(|_| frame(100)));
     let (mut ws, server) = fixture(script).await;
     let v = call(&mut ws, "look", json!({})).await;

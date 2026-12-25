@@ -41,8 +41,39 @@ const STEP_DIST_MAX_M: f64 = 0.25;
 const STEP_ANGLE_MIN_DEG: f64 = -90.0;
 const STEP_ANGLE_MAX_DEG: f64 = 90.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CameraMount {
+    Fixed,
+    PanTilt,
+    Unknown,
+}
+
+impl CameraMount {
+    fn from_status(status: &Value) -> Self {
+        match status["hardware"]["camera"]["mount"].as_str() {
+            Some("fixed") => Self::Fixed,
+            Some("pan_tilt") => Self::PanTilt,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn require_gimbal(self) -> Result<()> {
+        match self {
+            Self::PanTilt => Ok(()),
+            Self::Fixed => Err("Fixed front camera. Use look with no arguments.".into()),
+            Self::Unknown => Err("Camera mount unavailable. Use look with no arguments.".into()),
+        }
+    }
+
+    fn gimbal(self, status: &Value) -> Option<&Value> {
+        (self == Self::PanTilt).then_some(&status["motion"]["gimbal"])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SimMouseConfig {
+    pub fixed_camera: bool,
     pub charging: bool,
     pub tether_state: String,
     pub battery_v: f64,
@@ -52,6 +83,7 @@ pub struct SimMouseConfig {
 impl Default for SimMouseConfig {
     fn default() -> Self {
         Self {
+            fixed_camera: false,
             charging: true,
             tether_state: "connected".into(),
             battery_v: 12.18,
@@ -68,6 +100,7 @@ pub enum MouseTarget {
 
 #[derive(Clone, Debug)]
 struct SimState {
+    camera_mount: CameraMount,
     charging: bool,
     tether_state: String,
     battery_v: f64,
@@ -140,6 +173,11 @@ impl MouseWorkspace {
             }
             MouseTarget::Simulated(cfg) => {
                 let mut state = SimState {
+                    camera_mount: if cfg.fixed_camera {
+                        CameraMount::Fixed
+                    } else {
+                        CameraMount::PanTilt
+                    },
                     charging: cfg.charging,
                     tether_state: cfg.tether_state.clone(),
                     battery_v: cfg.battery_v,
@@ -180,7 +218,7 @@ impl MouseWorkspace {
     }
 
     pub fn binding(&self) -> Value {
-        let target = match &self.target {
+        let mut target = match &self.target {
             MouseTarget::Live { base_url } => json!({"kind": "live", "base_url": base_url}),
             MouseTarget::Simulated(cfg) => json!({
                 "kind": "simulated",
@@ -190,6 +228,13 @@ impl MouseWorkspace {
                 "forward_clearance_m": cfg.forward_clearance_m,
             }),
         };
+        if self
+            .sim
+            .as_ref()
+            .is_some_and(|sim| sim.camera_mount == CameraMount::Fixed)
+        {
+            target["camera_mount"] = json!(CameraMount::Fixed);
+        }
         json!({
             "profile": PROFILE,
             "target": target,
@@ -201,6 +246,9 @@ impl MouseWorkspace {
     pub fn inventory(&self) -> String {
         let mode = match &self.target {
             MouseTarget::Live { base_url } => format!("Live Mouse rover at {base_url}."),
+            MouseTarget::Simulated(cfg) if cfg.fixed_camera => {
+                "Simulated Mouse rover with a fixed front camera.".into()
+            }
             MouseTarget::Simulated(_) => "Simulated Mouse rover.".into(),
         };
         let motion = if self.allow_motion {
@@ -215,11 +263,16 @@ impl MouseWorkspace {
         match &self.target {
             MouseTarget::Live { base_url } => format!("live ({base_url})"),
             MouseTarget::Simulated(cfg) => format!(
-                "simulated ({})",
+                "simulated ({}{})",
                 if cfg.charging {
                     "charging"
                 } else {
                     "unplugged"
+                },
+                if cfg.fixed_camera {
+                    ", fixed camera"
+                } else {
+                    ""
                 }
             ),
         }
@@ -379,6 +432,8 @@ impl MouseWorkspace {
         match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
                 let status = self.live_get_json("/status", deadline, cancel).await?;
+                let mount = CameraMount::from_status(&status);
+                let gimbal = mount.gimbal(&status);
                 let charging_estimate = status["power"]["state"].as_str().unwrap_or("unknown");
                 let tether_state = status["power"]["tether_state"]
                     .as_str()
@@ -403,8 +458,12 @@ impl MouseWorkspace {
                     "cycle_load_wh": status["power"]["cycle_wh"],
                     "cycle_load_ah": status["power"]["cycle_ah"],
                     "cpu_temp_c": status["host"]["cpu_temp_c"],
-                    "gimbal_pan_deg": status["motion"]["gimbal"]["pan_deg"],
-                    "gimbal_tilt_deg": status["motion"]["gimbal"]["tilt_deg"],
+                    "camera_mount": mount,
+                    "projection_calibrated":status["hardware"]["camera"]["projection_calibrated"],
+                    "sensor_rig":status["hardware"]["sensor_rig"],
+                    "encoder_wheels":status["hardware"]["encoder_wheels"],
+                    "gimbal_pan_deg": gimbal.map(|g| &g["pan_deg"]),
+                    "gimbal_tilt_deg": gimbal.map(|g| &g["tilt_deg"]),
                     "forward_clearance_m": status["motion"]["lidar"]["forward_clearance_m"],
                     "forward_coverage_ok": status["motion"]["lidar"]["forward_coverage_ok"],
                     "reflex_veto": status["motion"]["lidar"]["reflex_veto"],
@@ -448,8 +507,9 @@ impl MouseWorkspace {
                     "cycle_load_wh": 1.85,
                     "cycle_load_ah": 0.15,
                     "cpu_temp_c": 46.5,
-                    "gimbal_pan_deg": sim.pan_deg,
-                    "gimbal_tilt_deg": sim.tilt_deg,
+                    "camera_mount":sim.camera_mount,
+                    "gimbal_pan_deg": (sim.camera_mount == CameraMount::PanTilt).then_some(sim.pan_deg),
+                    "gimbal_tilt_deg": (sim.camera_mount == CameraMount::PanTilt).then_some(sim.tilt_deg),
                     "forward_clearance_m": sim.forward_clearance_m,
                     "forward_coverage_ok": true,
                     "reflex_veto": sim.forward_clearance_m < 0.25,
@@ -468,14 +528,17 @@ impl MouseWorkspace {
         tilt: Option<f64>,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<(f64, f64, u64)> {
-        let cur = self
-            .live_get_json("/motion", deadline, cancel.clone())
+    ) -> Result<(CameraMount, Option<(f64, f64)>, u64)> {
+        let status = self
+            .live_get_json("/status", deadline, cancel.clone())
             .await?;
-        let old = gimbal_pose(&cur)?;
+        let mount = CameraMount::from_status(&status);
         if pan.is_none() && tilt.is_none() {
-            return Ok((old.0, old.1, 0));
+            let pose = mount.gimbal(&status).and_then(|g| gimbal_pose(g).ok());
+            return Ok((mount, pose, 0));
         }
+        mount.require_gimbal()?;
+        let old = gimbal_pose(&status["motion"])?;
         let cmd = json!({"pan_deg":pan.unwrap_or(old.0).clamp(PAN_MIN_DEG,PAN_MAX_DEG),
                         "tilt_deg":tilt.unwrap_or(old.1).clamp(TILT_MIN_DEG,TILT_MAX_DEG)});
         let resp = self
@@ -491,7 +554,7 @@ impl MouseWorkspace {
             Ok(())
         })
         .await?;
-        Ok((pos.0, pos.1, ms))
+        Ok((mount, Some(pos), ms))
     }
 
     // The first JPEG can be from the stream cache, even once the servo is still.
@@ -539,21 +602,26 @@ impl MouseWorkspace {
     ) -> Result<(Value, ImageAttachment)> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let (actual_pan, actual_tilt, wait_ms) = self
+                let (mount, pose, wait_ms) = self
                     .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
                     .await?;
                 let jpeg = self.fresh_frame(deadline, cancel).await?;
                 let (w, h) = jpeg_dimensions(&jpeg)
                     .map(|(w, h)| (Some(w), Some(h)))
                     .unwrap_or((None, None));
-                let label = format!("pan={actual_pan:+.0}deg tilt={actual_tilt:+.0}deg");
+                let label = match pose {
+                    Some((pan, tilt)) => format!("pan={pan:+.0}deg tilt={tilt:+.0}deg"),
+                    None if mount == CameraMount::Fixed => "Fixed front camera".into(),
+                    None => "Current camera view".into(),
+                };
                 let img = ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label))
                     .map_err(|e| e.0)?;
                 let meta = json!({
                     "ok": true,
                     "source": "live",
-                    "pan_deg": actual_pan,
-                    "tilt_deg": actual_tilt,
+                    "camera_mount": mount,
+                    "pan_deg": pose.map(|p| p.0),
+                    "tilt_deg": pose.map(|p| p.1),
                     "settle_ms":wait_ms,
                     "width": w,
                     "height": h,
@@ -564,6 +632,9 @@ impl MouseWorkspace {
             }
             MouseTarget::Simulated(_) => {
                 let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
+                if pan_deg.is_some() || tilt_deg.is_some() {
+                    sim.camera_mount.require_gimbal()?;
+                }
                 if let Some(p) = pan_deg {
                     sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
                 }
@@ -576,7 +647,12 @@ impl MouseWorkspace {
                 let png = sim.camera(frame)?;
                 sim.frame_id += 1;
                 let id = sim.frame_id;
-                let label = format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}");
+                let movable = sim.camera_mount == CameraMount::PanTilt;
+                let label = if movable {
+                    format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}")
+                } else {
+                    format!("sim fixed forward frame_id={id}")
+                };
                 let img = ImageAttachment::from_bytes(
                     "image/png",
                     &png,
@@ -592,8 +668,9 @@ impl MouseWorkspace {
                     "source": "simulated",
                     "frame_id":id,
                     "floor_edges_px":edges,
-                    "pan_deg": pan,
-                    "tilt_deg": tilt,
+                    "camera_mount":sim.camera_mount,
+                    "pan_deg": movable.then_some(pan),
+                    "tilt_deg": movable.then_some(tilt),
                     "width": sim::CAM_W,
                     "height": sim::CAM_H,
                     "bytes": png.len(),
@@ -700,6 +777,16 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Outcome> {
+        // Refuse before entering the sweep, including its recenter-on-error path.
+        let mount = match &self.sim {
+            Some(sim) => sim.camera_mount,
+            None => CameraMount::from_status(
+                &self
+                    .live_get_json("/status", deadline, cancel.clone())
+                    .await?,
+            ),
+        };
+        mount.require_gimbal()?;
         let angles: Vec<f64> = match args.get("angles_deg").and_then(Value::as_array) {
             Some(list) if !list.is_empty() => list
                 .iter()
@@ -764,7 +851,9 @@ impl MouseWorkspace {
                     "lidar": status["motion"]["lidar"],
                     "lidar_age_ms": status["motion"]["lidar_age_ms"],
                     "telemetry_age_ms": status["motion"]["telemetry_age_ms"],
-                    "gimbal": status["motion"]["gimbal"],
+                    "camera_mount": CameraMount::from_status(&status),
+                    "encoder_wheels": status["hardware"]["encoder_wheels"],
+                    "gimbal": CameraMount::from_status(&status).gimbal(&status),
                     "mode": status["motion"]["mode"],
                     "last_step": status["motion"]["last_step"].as_object().map(|s|{
                         let mut ls = json!({
@@ -812,7 +901,8 @@ impl MouseWorkspace {
                     "forward_coverage_ok": true,
                     "reflex_veto": sim.forward_clearance_m < 0.25,
                 },
-                "gimbal": {"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg},
+                "camera_mount": sim.camera_mount,
+                "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
                 "steps_executed": sim.steps_executed,
                 "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
             })),

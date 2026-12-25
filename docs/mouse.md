@@ -1,5 +1,20 @@
 # Mouse spatial tools
 
+## Camera capability
+
+Update the Pi daemon first. The adapter reads `hardware.camera.mount` in
+`GET /status`. Check `camera_mount` in `get_vitals` or the map body. Use
+`look {}` for a current image. Only `pan_tilt` allows angle arguments,
+panoramas and recentering. A missing mount is unknown. No camera tool turns
+the chassis. The live map omits the optical cone until calibrated geometry
+is available. Front encoder feedback covers only the wheels reported in
+`encoder_wheels`.
+
+Add `--mouse-sim-fixed-camera` to `playtime-chat --preset mouse --mouse-sim`
+to try a fixed forward view with the synthetic lens. This exercises the
+tool permissions and the floor inspection veto. It does not reproduce
+the physical lens. The default simulated room retains its pan-tilt camera.
+
 ## Reproduce the offline mission
 
 Run this from the Playtime checkout with the locked Rust dependencies cached.
@@ -75,6 +90,7 @@ a new map revision.
 
 | Result | What to do |
 | --- | --- |
+| `visual_coverage_unavailable` | Stay parked. The fixed camera cannot inspect the entire path. |
 | `visual_inspection_required` | Run the suggested `panorama` with the supplied angles and downward tilt, then refresh the map. |
 | `visual_obstacle` | A floor boundary crosses the swept chassis. Inspect the indicated direction. A pin cannot cancel this veto. |
 | `visual_occlusion` | The route passes behind an unresolved edge. Look again. If a square footprint is justified, measure it, record a covering keep-out and replan. Otherwise choose a visible route. |
@@ -239,7 +255,7 @@ any others. Every pin participates in path checks.
   requests require an idle supervisor, explicit motion permission and a
   confirmed disconnected tether. Charging and full estimates veto motion.
   Check both `ok` and `settled` before claiming arrival.
-* `look` and `panorama` clamp pan to ±90° on both targets to match the Pi's
+* On pan-tilt cameras, `look` and `panorama` clamp pan to ±90° to match the Pi's
   cable limit. A simulated route beyond the visible floor requires a turn
   and fresh inspection. Both tools prefer the Pi's `estimated_settle_ms`, falling back
   to the sum of absolute axis travel. After settling, the adapter discards
@@ -270,7 +286,7 @@ and ordered candidate slice in both. If the application uses a scan counter,
 stamp the map with that counter at capture time. Existing camera-only
 callers continue to use `request_advice`.
 
-Playtime includes the portable Rust modules from Mouse commit `a7e7298`
+Playtime includes the portable Rust modules from Mouse commit `fa73d5b`
 under the accompanying `LICENSE.mouse` so either checkout builds on its own. After
 changing the originals in Mouse, copy the files into
 `crates/playtime-chat/src/mouse/` and verify the copies. With sibling
