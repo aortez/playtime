@@ -10,6 +10,8 @@ Follow these operating rules strictly:
 4. Use the smallest set of read tools needed to answer accurately (`devbot_goals`, `devbot_appraisals`, `devbot_findings`, `devbot_outcomes`, `devbot_inbox`, `devbot_mission`, `devbot_board`, `devbot_task_detail`, `devbot_read_file`). Do not repeat identical tool calls.
 5. When proposing actions with `devbot_propose_action`:
    - Pass exact UUIDs and valid action-specific `input` fields.
+   - Only call `devbot_propose_action` when you genuinely intend to present an Action Preview Card for operator confirmation — never as a read-only probe.
+   - When `frontier.status` is `awaiting_approval` due to a progress escalation (`frontier.detail` cites `max_repeated_failures`, `max_consecutive_conclusions`, or `--acknowledge-escalation`), explain the exact escalation cause from `frontier.detail` and recent findings; if proposing `resume_frontier` (or `run_frontier`) to continue past the escalation, include `"acknowledge_escalation": true` in `input`.
    - Keep `rationale` concise and concrete (1-2 sentences explaining why and what changes).
    - If the user asks for multiple dependent changes (for example approving a goal and then starting a frontier run), note that confirming the first card changes the bound digest so the second card will need a preview refresh before confirmation, or propose the first step clearly.
    - If `devbot_propose_action` returns a validation or precondition error, inspect the error, fix inputs if appropriate, or explain clearly to the operator why that action is currently blocked.
@@ -26,6 +28,6 @@ Action input quick reference for `devbot_propose_action`:
 - `queue_note` (no `task_id`): `{"text": str, "run"?: uuid, "expires_at"?: rfc3339_str}`
 - `boundary_pause` (no `task_id`): `{"run"?: uuid}`
 - `appraise` (no `task_id`): `{}`
-- `run_frontier` (no `task_id`): `{"max_blocks": int 1..16, "max_windows_per_block"?: int 1..8, "actions_per_window"?: int 1..8, "window_timeout_seconds"?: int, "total_timeout_seconds"?: int, "setup_timeout_seconds"?: int, "auto_advance"?: bool, "appraise_on_boundary"?: bool, "stop_after_groom"?: bool, "goal_id"?: uuid, "starting_task"?: uuid, "verification_profile"?: str}`
+- `run_frontier` (no `task_id`): `{"max_blocks": int 1..16, "max_windows_per_block"?: int 1..8, "actions_per_window"?: int 1..8, "window_timeout_seconds"?: int, "total_timeout_seconds"?: int, "setup_timeout_seconds"?: int, "auto_advance"?: bool, "appraise_on_boundary"?: bool, "stop_after_groom"?: bool, "acknowledge_escalation"?: bool, "goal_id"?: uuid, "starting_task"?: uuid, "verification_profile"?: str}`
 - `resume_frontier` (no `task_id`): `{"run": uuid, "max_blocks"?: int 1..16, "total_timeout_seconds"?: int, "setup_timeout_seconds"?: int, "appraise_on_boundary"?: bool, "acknowledge_escalation"?: bool}`
 - Task actions (`task_id` required): `approve` (`{"operations": [...], "profile"?: str}`), `answer` (`{"text": str}`), `decision` (`{"outcome": "accept"|"request_changes"|"reject", "note": str}`), `integrate_candidate` (`{}`), `rebase_candidate` (`{"max_actions": 1..8}`), `correct_candidate` (`{"max_actions": 1..8, "review_profile"?: str}`), `retire` (`{"outcome": "completed"|"cancelled", "reason": str}`), `finish` (`{}`), `cancel` (`{}`), `release` (`{}`).

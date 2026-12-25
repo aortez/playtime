@@ -239,8 +239,10 @@ impl DevbotWorkspace {
         let args = &request.arguments;
         match request.name.as_str() {
             "devbot_overview" => {
-                self.live_get_ok(&format!("/v1/projects/{project}/overview"), deadline, cancel)
-                    .await
+                let val = self
+                    .live_get_ok(&format!("/v1/projects/{project}/overview"), deadline, cancel)
+                    .await?;
+                Ok(compact_overview(val))
             }
             "devbot_goals" => {
                 let mut val = self
@@ -299,9 +301,20 @@ impl DevbotWorkspace {
             }
             "devbot_board" => {
                 let limit = args["limit_tasks"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-                let board = self
-                    .live_get_ok(&format!("/v1/projects/{project}/board"), deadline, cancel)
-                    .await?;
+                let board = match self
+                    .live_get_ok(
+                        &format!("/v1/projects/{project}/board-summary"),
+                        deadline,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.live_get_ok(&format!("/v1/projects/{project}/board"), deadline, cancel)
+                            .await?
+                    }
+                };
                 Ok(compact_board(board, limit))
             }
             "devbot_task_detail" => {
@@ -712,15 +725,100 @@ fn trim_newest_first(value: &mut Value, key: &str, limit: usize) {
     }
 }
 
+fn compact_frontier(frontier: &Value) -> Value {
+    let Some(obj) = frontier.as_object() else {
+        return frontier.clone();
+    };
+    let mut out = Map::new();
+    for key in [
+        "run",
+        "status",
+        "detail",
+        "blocks_completed",
+        "max_blocks",
+        "current_task",
+        "auto_advance",
+        "started_at",
+        "finished_at",
+        "pending_proposals",
+        "pending_directives",
+        "recorded_outcomes",
+        "retries_used",
+        "resumes",
+    ] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(blocks) = obj.get("blocks").and_then(Value::as_array) {
+        let compact: Vec<Value> = blocks
+            .iter()
+            .map(|b| {
+                let mut row = Map::new();
+                for k in [
+                    "index",
+                    "task",
+                    "title",
+                    "goal_id",
+                    "effective_profile",
+                    "phase",
+                    "mission_status",
+                    "integrated",
+                    "released",
+                    "retired",
+                    "detail",
+                ] {
+                    if let Some(v) = b.get(k) {
+                        row.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(row)
+            })
+            .collect();
+        out.insert("blocks".into(), Value::Array(compact));
+    }
+    if let Some(grooms) = obj.get("grooms").and_then(Value::as_array) {
+        let compact: Vec<Value> = grooms
+            .iter()
+            .rev()
+            .take(3)
+            .map(|g| {
+                let mut row = Map::new();
+                for k in ["status", "total_proposals", "published_tasks", "reason"] {
+                    if let Some(v) = g.get(k) {
+                        row.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(row)
+            })
+            .collect();
+        out.insert("recent_grooms".into(), Value::Array(compact));
+    }
+    Value::Object(out)
+}
+
+fn compact_overview(mut overview: Value) -> Value {
+    if let Some(obj) = overview.as_object_mut()
+        && let Some(frontier) = obj.get("frontier")
+        && frontier.is_object()
+    {
+        obj.insert("frontier".into(), compact_frontier(frontier));
+    }
+    overview
+}
+
 fn compact_board(board: Value, limit: usize) -> Value {
     let Some(obj) = board.as_object() else {
         return board;
     };
     let mut out = Map::new();
-    for key in ["freshness", "observed_at", "error", "frontier"] {
+    for key in ["freshness", "observed_at", "error"] {
         if let Some(v) = obj.get(key) {
             out.insert(key.into(), v.clone());
         }
+    }
+    if let Some(frontier) = obj.get("frontier") {
+        out.insert("frontier".into(), compact_frontier(frontier));
     }
     if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
         let total = tasks.len();
