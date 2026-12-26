@@ -48,6 +48,13 @@ pub enum ChatCommand {
         card_id: String,
     },
     EmergencyStopRover,
+    SaveNotes {
+        session_id: String,
+        content: String,
+    },
+    ClearNotes {
+        session_id: String,
+    },
     ClosePanel,
 }
 
@@ -83,6 +90,10 @@ pub enum ChatEvent {
         card: ProposalCard,
     },
     StatusBanner(Option<String>),
+    NotesUpdated {
+        session_id: String,
+        content: String,
+    },
     Error(Option<String>),
 }
 
@@ -113,6 +124,10 @@ pub struct ChatPanel {
     expanded_tools: BTreeSet<String>,
     textures: BTreeMap<String, TextureHandle>,
     enlarged_image: Option<(String, String)>,
+    notes_content: String,
+    notes_draft: String,
+    notes_open: bool,
+    notes_dirty: bool,
 }
 
 impl Default for ChatPanel {
@@ -142,6 +157,10 @@ impl ChatPanel {
             expanded_tools: BTreeSet::new(),
             textures: BTreeMap::new(),
             enlarged_image: None,
+            notes_content: String::new(),
+            notes_draft: String::new(),
+            notes_open: false,
+            notes_dirty: false,
         }
     }
 
@@ -193,6 +212,10 @@ impl ChatPanel {
                 needs_recovery,
                 active_turn,
             } => {
+                if self.selected_session.as_deref() != Some(session_id.as_str()) {
+                    self.notes_dirty = false;
+                    self.notes_open = false;
+                }
                 self.selected_session = Some(session_id);
                 self.turns = turns;
                 self.context = context;
@@ -257,6 +280,19 @@ impl ChatPanel {
             }
             ChatEvent::StatusBanner(banner) => {
                 self.status_banner = banner;
+            }
+            ChatEvent::NotesUpdated {
+                session_id,
+                content,
+            } => {
+                if self.selected_session.is_none()
+                    || self.selected_session.as_deref() == Some(session_id.as_str())
+                {
+                    self.notes_content = content;
+                    if !self.notes_dirty {
+                        self.notes_draft = self.notes_content.clone();
+                    }
+                }
             }
             ChatEvent::Error(err) => {
                 self.error = err;
@@ -361,6 +397,27 @@ impl ChatPanel {
             if let Some(ctx) = &self.context {
                 draw_context_pill(ui, &theme, ctx);
             }
+            if self.config.notes_available && self.selected_session.is_some() {
+                let bytes = self.notes_content.len();
+                let (label, fg, bg) = if bytes > 0 {
+                    (format!("Notes ({bytes} B)"), theme.teal, theme.tint_teal)
+                } else {
+                    ("Notes".to_owned(), theme.ink_secondary, theme.tint_neutral)
+                };
+                let notes_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(notes_btn)
+                    .on_hover_text("Inspect, edit, or clear this session's mouse-notes.md memory")
+                    .clicked()
+                {
+                    self.notes_open = !self.notes_open;
+                    if self.notes_open && !self.notes_dirty {
+                        self.notes_draft = self.notes_content.clone();
+                    }
+                }
+            }
             if let Some(banner) = &self.status_banner {
                 theme.pill_with_dot(ui, banner, theme.sky, theme.tint_sky, true);
             }
@@ -372,6 +429,14 @@ impl ChatPanel {
                 );
             }
         });
+
+        if self.notes_open
+            && self.config.notes_available
+            && let Some(sid) = self.selected_session.clone()
+        {
+            ui.add_space(4.0);
+            self.draw_notes_editor(ui, controls, &sid, &mut commands);
+        }
 
         // 3. Session selector dropdown
         if !self.sessions.is_empty() {
@@ -447,6 +512,93 @@ impl ChatPanel {
         }
 
         commands
+    }
+
+    fn draw_notes_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        sid: &str,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let editable = controls && self.active_turn.is_none();
+        theme
+            .card_frame(Stroke::new(1.0, theme.teal.linear_multiply(0.45)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Session Memory (mouse-notes.md)")
+                            .small()
+                            .strong()
+                            .color(theme.teal),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} B / 16 KiB", self.notes_draft.len()))
+                            .small()
+                            .color(theme.ink_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.notes_open = false;
+                        }
+                        let has_notes =
+                            !self.notes_content.is_empty() || !self.notes_draft.is_empty();
+                        if ui
+                            .add_enabled(
+                                editable && has_notes,
+                                egui::Button::new(
+                                    RichText::new("Clear notes").small().color(theme.coral),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Delete this session's mouse-notes.md file")
+                            .clicked()
+                        {
+                            self.notes_draft.clear();
+                            self.notes_dirty = false;
+                            commands.push(ChatCommand::ClearNotes {
+                                session_id: sid.to_owned(),
+                            });
+                        }
+                        if ui
+                            .add_enabled(
+                                editable && self.notes_dirty,
+                                egui::Button::new(
+                                    RichText::new("Save notes").small().color(theme.emerald),
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            self.notes_dirty = false;
+                            commands.push(ChatCommand::SaveNotes {
+                                session_id: sid.to_owned(),
+                                content: self.notes_draft.clone(),
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let resp = egui::ScrollArea::vertical()
+                    .id_salt("playtime-chat-notes-scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            editable,
+                            egui::TextEdit::multiline(&mut self.notes_draft)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4)
+                                .hint_text(
+                                    "Per-session Markdown notes Mouse reads/writes via read_notes & update_notes (empty).",
+                                ),
+                        )
+                    })
+                    .inner;
+                if resp.changed() {
+                    self.notes_dirty = self.notes_draft != self.notes_content;
+                }
+            });
     }
 
     fn draw_composer(

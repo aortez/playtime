@@ -553,6 +553,72 @@ impl SimState {
         }
         img.finish().map_err(Into::into)
     }
+
+    /// Deterministic 8x8 front VL53L7CX depth grid (45° x 45° FoV, 130 mm high,
+    /// pitched 5.9° down, 95 mm ahead of turn center) for offline survey tests.
+    /// Sees both full-height walls/screen (`raised`) and the below-LiDAR low box (`low`).
+    pub(super) fn depth_frame(&self) -> ([[u16; 8]; 8], [[&'static str; 8]; 8]) {
+        const SENSOR_Z_M: f64 = 0.130;
+        const PITCH_DOWN_RAD: f64 = 5.9 * std::f64::consts::PI / 180.0;
+        const FOV_RAD: f64 = 45.0 * std::f64::consts::PI / 180.0;
+        const MAX_RANGE_M: f64 = 2.6;
+        const BOX_H_M: f64 = 0.10;
+
+        let origin = MapPose {
+            position: self.pose.world(0.095, 0.0),
+            ..self.pose
+        };
+        let mut raw_mm = [[0u16; 8]; 8];
+        let mut kinds = [["none"; 8]; 8];
+
+        for row in 0..8usize {
+            // Row 0 is top (shallowest downward angle), row 7 is bottom (nearest floor).
+            let v_frac = (row as f64 + 0.5) / 8.0 - 0.5;
+            let down_ang = PITCH_DOWN_RAD + v_frac * FOV_RAD;
+            let cos_v = down_ang.cos();
+            let sin_v = down_ang.sin();
+            for col in 0..8usize {
+                let h_frac = (col as f64 + 0.5) / 8.0 - 0.5;
+                let yaw_rel = h_frac * FOV_RAD;
+                let (sin_h, cos_h) = yaw_rel.sin_cos();
+
+                let mut hit_dist = None;
+                let mut hit_kind = "none";
+                for step_i in 6..=260 {
+                    let s = step_i as f64 * 0.01;
+                    if s > MAX_RANGE_M {
+                        break;
+                    }
+                    let horiz = s * cos_v;
+                    let z = SENSOR_Z_M - s * sin_v;
+                    let pt = origin.world(horiz * cos_h, horiz * sin_h);
+                    if self.solid(pt, 0.0) {
+                        hit_dist = Some(s);
+                        hit_kind = "raised";
+                        break;
+                    }
+                    if (0.0..=BOX_H_M).contains(&z)
+                        && (pt.x_m - BOX.x_m).abs() <= BOX_HALF
+                        && (pt.y_m - BOX.y_m).abs() <= BOX_HALF
+                    {
+                        hit_dist = Some(s);
+                        hit_kind = "low";
+                        break;
+                    }
+                    if z <= 0.0 {
+                        hit_dist = Some(s);
+                        hit_kind = "floor";
+                        break;
+                    }
+                }
+                if let Some(d) = hit_dist {
+                    raw_mm[row][col] = (d * 1000.0).round().clamp(1.0, 4000.0) as u16;
+                    kinds[row][col] = hit_kind;
+                }
+            }
+        }
+        (raw_mm, kinds)
+    }
 }
 
 fn faces_camera(frame: CameraFrame, a: Point, b: Point) -> bool {

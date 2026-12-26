@@ -144,7 +144,7 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
     Ok(map)
 }
 
-fn veto(reason: &str) -> Value {
+pub(super) fn veto(reason: &str) -> Value {
     json!({"ok":false,"vetoed":true,"reason":reason})
 }
 

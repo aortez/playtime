@@ -3,13 +3,13 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Read rover identity, host, battery, audio, clearance, motion, and optional ToF.",
+      "description": "Rover identity, host, battery, audio, clearance, motion, optional ToF.",
       "parameters": {
         "type": "object",
         "properties": {
           "include_terrain": {
             "type": "boolean",
-            "description": "Include /terrain 8x8 ToF."
+            "description": "Add /terrain 8x8 ToF."
           }
         },
         "additionalProperties": false
@@ -20,7 +20,7 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "Capture the current view with no arguments. Only camera_mount=pan_tilt accepts angles. Simulated views also inspect the floor.",
+      "description": "Capture current view (no args). Angles need camera_mount=pan_tilt.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -41,7 +41,7 @@
     "type": "function",
     "function": {
       "name": "panorama",
-      "description": "Requires camera_mount=pan_tilt. Sweep 1-3 pan angles, capture images and recenter. In sim use tilt_deg=-20 for floor checks.",
+      "description": "pan_tilt only: capture 1-3 pan angles and recenter (sim floor check: tilt_deg=-20).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -67,7 +67,7 @@
     "type": "function",
     "function": {
       "name": "locate_object",
-      "description": "Estimate floor contact from a sim image (original pixels, x right, y down). Give both ends of one visible bottom edge for suggested_pin. Read-only.",
+      "description": "Sim floor contact from original image pixels (x right, y down). Pass both ends of a bottom edge for suggested_pin.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -178,7 +178,7 @@
     "type": "function",
     "function": {
       "name": "get_map_image",
-      "description": "Get rover-up map PNG + body/space/experience/purpose JSON (pose, viewpoints, keep-out pins, visual_check).",
+      "description": "Rover-up map PNG + body/space/experience/purpose JSON (pose, viewpoints, pins, visual_check).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -190,7 +190,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark with one pair: (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m). low_obstacle=true marks a keep-out.",
+      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m); low_obstacle=true sets keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -378,7 +378,7 @@
     "type": "function",
     "function": {
       "name": "drive_around",
-      "description": "Bounded onboard autonomous roaming (POST /roam) through Pi Reflex safety gates. Requires armed, untethered, idle.",
+      "description": "Bounded onboard roam (POST /roam) under Reflex. Needs armed, untethered, idle.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -388,31 +388,56 @@
               "cruise",
               "explore"
             ],
-            "description": "cruise (default, continuous roaming) or explore (stops when frontiers finish)."
+            "description": "cruise (default) or explore."
           },
           "duration_s": {
             "type": "number",
             "minimum": 3,
             "maximum": 45,
-            "description": "Time limit in seconds (default 20)."
+            "description": "Max seconds (default 20)."
           },
           "max_distance_m": {
             "type": "number",
             "minimum": 0.2,
-            "maximum": 12,
-            "description": "Optional travel distance limit in metres."
+            "maximum": 12
           },
           "speed_mps": {
             "type": "number",
             "minimum": 0.08,
-            "maximum": 0.2,
-            "description": "Speed cap in m/s (default 0.16)."
+            "maximum": 0.2
           },
           "home_radius_m": {
             "type": "number",
             "minimum": 0.4,
-            "maximum": 6,
-            "description": "Optional geofence radius around start pose in metres."
+            "maximum": 6
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "survey_from_here",
+      "description": "360-deg in-place survey (default 6x60 deg): camera pano + 8x8 ToF depth ring. Needs armed, untethered, idle.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stops": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 8,
+            "description": "Headings (default 6)."
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "include_depth": {
+            "type": "boolean"
+          },
+          "return_to_start": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
@@ -423,7 +448,7 @@
     "type": "function",
     "function": {
       "name": "stop",
-      "description": "Immediate zero-velocity emergency stop.",
+      "description": "Emergency zero-velocity stop.",
       "parameters": {
         "type": "object",
         "properties": {},

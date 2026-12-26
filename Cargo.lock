@@ -3391,6 +3391,7 @@ dependencies = [
  "base64",
  "clap",
  "epaint_default_fonts",
+ "image",
  "playtime-core",
  "playtime-docker",
  "playtime-engine",

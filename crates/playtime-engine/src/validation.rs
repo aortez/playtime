@@ -236,5 +236,17 @@ mod tests {
         assert!(validate_call(&tools, "drive_around", &json!({"duration_s":90})).is_some());
         assert!(validate_call(&tools, "drive_around", &json!({"speed_mps":0.5})).is_some());
         assert!(validate_call(&tools, "drive_around", &json!({"unknown_key":1})).is_some());
+        assert!(validate_call(&tools, "survey_from_here", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "survey_from_here",
+                &json!({"stops":6,"clockwise":true,"include_depth":true,"return_to_start":true})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "survey_from_here", &json!({"stops":1})).is_some());
+        assert!(validate_call(&tools, "survey_from_here", &json!({"stops":9})).is_some());
+        assert!(validate_call(&tools, "survey_from_here", &json!({"unknown_key":1})).is_some());
     }
 }

@@ -25,6 +25,7 @@ pub struct ChatConfigView {
     pub controls_enabled: bool,
     pub motion_mode: Option<MotionMode>,
     pub emergency_stop_available: bool,
+    pub notes_available: bool,
 }
 
 impl Default for ChatConfigView {
@@ -42,6 +43,7 @@ impl Default for ChatConfigView {
             controls_enabled: true,
             motion_mode: None,
             emergency_stop_available: false,
+            notes_available: false,
         }
     }
 }
