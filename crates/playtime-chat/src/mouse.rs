@@ -1660,6 +1660,9 @@ fn compact_terrain_telemetry(terrain: &Value) -> Value {
     if let Some(zones) = survey::forward_zones_from_live_terrain(terrain) {
         obj.insert("forward_zones_m".into(), zones);
     }
+    if let Some(ft) = survey::floor_transition_from_live_terrain(terrain) {
+        obj.insert("floor_transition".into(), ft);
+    }
     Value::Object(obj)
 }
 
