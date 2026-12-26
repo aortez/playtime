@@ -1261,6 +1261,27 @@ fn multimodal_user_and_tool_images_survive_resume_and_compact_to_markers() {
     let tool_msg = first.request().messages.last().unwrap();
     assert_eq!(tool_msg["role"], "tool");
     assert_eq!(tool_msg["content"][1]["type"], "image");
+    assert_eq!(tool_msg["content"][1]["data_base64"], img.data_base64);
+
+    // Every emitted model_request event must redact raw base64 to metadata so
+    // multimodal tool loops do not bloat event logs quadratically.
+    let model_requests: Vec<_> = first
+        .records
+        .iter()
+        .filter(|r| r.kind == "model_request")
+        .collect();
+    assert_eq!(model_requests.len(), 2);
+    for rec in &model_requests {
+        let serialized = serde_json::to_string(&rec.data).unwrap();
+        assert!(!serialized.contains(&img.data_base64));
+    }
+    let logged_tool_part = &model_requests[1].data["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"][1];
+    assert_eq!(logged_tool_part["base64_bytes"], img.data_base64.len());
+    assert_eq!(logged_tool_part["sha256"], img.sha256);
 
     let saved = first.final_reply("I see a hallway ahead.");
     cfg.validate_checkpoint(&saved).unwrap();

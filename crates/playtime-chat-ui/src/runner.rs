@@ -1539,6 +1539,188 @@ fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String,
     }
 }
 
+fn read_bound_mouse_notes_path(playtime_dir: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(playtime_dir.join("mouse-execution.json")).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("notes_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_mouse_notes_path(
+    session_dir: &Path,
+    playtime_dir: &Path,
+    recover_src: Option<&Path>,
+) -> PathBuf {
+    read_bound_mouse_notes_path(playtime_dir)
+        .or_else(|| recover_src.and_then(read_bound_mouse_notes_path))
+        .unwrap_or_else(|| session_dir.join("mouse-notes.md"))
+}
+
+fn append_mouse_args(
+    cmd: &mut Command,
+    cfg: &RunnerConfig,
+    motion_mode: MotionMode,
+    notes_path: &Path,
+) {
+    if cfg.preset != ChatPreset::Mouse {
+        return;
+    }
+    if let Some(ref url) = cfg.mouse.url {
+        cmd.arg("--mouse-url").arg(url);
+    } else if cfg.mouse.sim {
+        cmd.arg("--mouse-sim");
+        if cfg.mouse.sim_unplugged {
+            cmd.arg("--mouse-sim-unplugged");
+        }
+        if cfg.mouse.sim_fixed_camera {
+            cmd.arg("--mouse-sim-fixed-camera");
+        }
+    }
+    cmd.arg("--notes-file").arg(notes_path);
+    if motion_mode == MotionMode::Armed {
+        cmd.arg("--allow-motion");
+    }
+}
+
+fn find_recovered_session_dir(stderr: &str, staging_dir: &Path) -> Option<PathBuf> {
+    for line in stderr.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Session:") {
+            let p = PathBuf::from(rest.trim());
+            if p.join("config.json").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let entries = fs::read_dir(staging_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("config.json").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_playtime_session(
+    cfg: &RunnerConfig,
+    resolved: &ResolvedEndpoint,
+    motion_mode: MotionMode,
+    session_dir: &Path,
+    src_dir: &Path,
+    dest_dir: &Path,
+    notes_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let staging_dir = session_dir.join("recover-staging");
+    let _ = fs::remove_dir_all(&staging_dir);
+    ensure_private_dir(&staging_dir)
+        .map_err(|e| format!("failed to prepare recovery staging dir: {e}"))?;
+
+    let mut cmd = Command::new(&cfg.playtime_chat_bin);
+    cmd.arg("--preset")
+        .arg(cfg.preset.cli_name())
+        .arg("--endpoint")
+        .arg(&resolved.endpoint)
+        .arg("--model-lock")
+        .arg(&resolved.model_lock)
+        .arg("--workspace")
+        .arg(&cfg.workspace)
+        .arg("--state-dir")
+        .arg(&staging_dir)
+        .arg("--recover-interrupted")
+        .arg(src_dir)
+        .arg("--acknowledge-uncertain-tools");
+    append_mouse_args(&mut cmd, cfg, motion_mode, notes_path);
+    for extra in &cfg.extra_args {
+        cmd.arg(extra);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        format!(
+            "Failed to spawn {} for session recovery: {err}",
+            cfg.playtime_chat_bin.display()
+        )
+    })?;
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err_stream) = stderr {
+            let _ = err_stream
+                .take(MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut sent_term: Option<Instant> = None;
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| format!("recovery wait failed: {e}"))?
+        {
+            break st;
+        }
+        if cancel.load(Ordering::Acquire)
+            && let Some(pid) = pgid
+        {
+            match sent_term {
+                None => {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                    sent_term = Some(Instant::now());
+                }
+                Some(t) if t.elapsed() >= Duration::from_secs(3) => {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    sent_term = Some(Instant::now() + Duration::from_secs(60));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("Session recovery cancelled.".to_owned());
+    }
+    if !status.success() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        let detail = if stderr_text.is_empty() {
+            format!("playtime-chat recovery exited with {status}")
+        } else {
+            stderr_text
+        };
+        return Err(detail);
+    }
+
+    let Some(recovered_dir) = find_recovered_session_dir(&stderr_text, &staging_dir) else {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(
+            "Session recovery completed without producing a recovered session directory."
+                .to_owned(),
+        );
+    };
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    fs::rename(&recovered_dir, dest_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        format!("failed to finalize recovered session directory: {e}")
+    })?;
+    let _ = fs::remove_dir_all(&staging_dir);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_playtime_chat_turn(
     cfg: RunnerConfig,
@@ -1557,6 +1739,57 @@ fn run_playtime_chat_turn(
     let playtime_session_dir = session_dir.join(&meta.playtime_dir);
     let playtime_state_dir = session_dir.join("playtime-state");
     let _ = ensure_private_dir(&playtime_state_dir);
+    let recover_src = meta
+        .recover_from_playtime_dir
+        .as_deref()
+        .map(|src| session_dir.join(src));
+    let notes_path =
+        resolve_mouse_notes_path(&session_dir, &playtime_session_dir, recover_src.as_deref());
+
+    // `playtime-chat --recover-interrupted` cannot be combined with `--session` or
+    // `--prompt`, so fork the interrupted session first, then run the new turn.
+    if let Some(ref src_dir) = recover_src
+        && !playtime_session_dir.join("config.json").is_file()
+    {
+        let _ = tx.send(WorkerMsg::TurnEvent(ChatEvent::TurnUpdated {
+            session_id: session_id.clone(),
+            turn: initial_turn.clone(),
+            live_status: Some("Recovering interrupted session…".into()),
+            context: None,
+        }));
+        ctx.request_repaint();
+        if let Err(err) = recover_playtime_session(
+            &cfg,
+            &resolved,
+            motion_mode,
+            &session_dir,
+            src_dir,
+            &playtime_session_dir,
+            &notes_path,
+            &cancel,
+        ) {
+            let mut failed = initial_turn;
+            failed.status = if cancel.load(Ordering::Acquire) {
+                TurnStatus::Stopped
+            } else {
+                TurnStatus::Failed
+            };
+            failed.finished_at = Some(now_rfc3339());
+            failed.error = Some(err);
+            let _ = write_atomic_private(
+                &turn_path,
+                &serde_json::to_vec_pretty(&failed).unwrap_or_default(),
+            );
+            let _ = tx.send(WorkerMsg::TurnDone {
+                session_id,
+                turn: failed,
+                context: None,
+                forked_ready: false,
+            });
+            ctx.request_repaint();
+            return;
+        }
+    }
 
     let mut cmd = Command::new(&cfg.playtime_chat_bin);
     cmd.arg("--preset")
@@ -1575,30 +1808,7 @@ fn run_playtime_chat_turn(
         .arg(&initial_turn.prompt)
         .arg("--json");
 
-    if let Some(ref src_name) = meta.recover_from_playtime_dir
-        && !playtime_session_dir.join("config.json").is_file()
-    {
-        cmd.arg("--recover-interrupted")
-            .arg(session_dir.join(src_name))
-            .arg("--acknowledge-uncertain-tools");
-    }
-
-    if cfg.preset == ChatPreset::Mouse {
-        if let Some(ref url) = cfg.mouse.url {
-            cmd.arg("--mouse-url").arg(url);
-        } else if cfg.mouse.sim {
-            cmd.arg("--mouse-sim");
-            if cfg.mouse.sim_unplugged {
-                cmd.arg("--mouse-sim-unplugged");
-            }
-            if cfg.mouse.sim_fixed_camera {
-                cmd.arg("--mouse-sim-fixed-camera");
-            }
-        }
-        if motion_mode == MotionMode::Armed {
-            cmd.arg("--allow-motion");
-        }
-    }
+    append_mouse_args(&mut cmd, &cfg, motion_mode, &notes_path);
 
     for extra in &cfg.extra_args {
         cmd.arg(extra);
@@ -2594,6 +2804,145 @@ with open({marker:?}, "w") as f:
         assert_eq!(runner.sessions.len(), 1);
         assert_eq!(runner.motion_mode, MotionMode::ReadOnly);
         assert_eq!(runner.sessions[0].motion_mode, Some(MotionMode::ReadOnly));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recover_session_runs_separate_fork_before_prompt_turn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-recover-ui-test"));
+        ensure_private_dir(&tmp).unwrap();
+        let fake_bin = tmp.join("fake-playtime-chat.sh");
+        let calls_log = tmp.join("calls.log");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> {calls:?}
+has_recover=0
+has_session=0
+has_prompt=0
+state_dir=""
+session_dir=""
+notes_file=""
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  case "${{args[$i]}}" in
+    --recover-interrupted) has_recover=1 ;;
+    --session) has_session=1; session_dir="${{args[$((i+1))]}}" ;;
+    --prompt) has_prompt=1 ;;
+    --state-dir) state_dir="${{args[$((i+1))]}}" ;;
+    --notes-file) notes_file="${{args[$((i+1))]}}" ;;
+  esac
+done
+if [[ $has_recover -eq 1 ]]; then
+  if [[ $has_session -eq 1 || $has_prompt -eq 1 ]]; then
+    echo "error: --recover-interrupted cannot be combined with --session or --prompt" >&2
+    exit 2
+  fi
+  out="$state_dir/session-recovered"
+  mkdir -p "$out"
+  echo '{{"execution":{{"limits":{{"context_tokens":131072}}}},"compaction":{{"trigger_percent":75}}}}' > "$out/config.json"
+  echo "{{\"notes_path\":\"$notes_file\"}}" > "$out/mouse-execution.json"
+  echo "Session: $out" >&2
+  exit 0
+fi
+if [[ ! -f "$session_dir/config.json" ]]; then
+  echo "missing recovered config.json in $session_dir" >&2
+  exit 1
+fi
+printf '{{"schema_version":1,"event":{{"type":"started","turn":"turn-2"}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"chunk","chunk":{{"content":"Recovered cleanly!"}}}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"agent_finished","usage":{{"known_generated_tokens":8}}}}}}}}\n'
+"#,
+            calls = calls_log.to_string_lossy()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lock_file = tmp.join("demo-v1.lock.json");
+        fs::write(&lock_file, b"{}").unwrap();
+
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                model_lock: lock_file,
+                profile_label: "demo".into(),
+            },
+            playtime_chat_bin: fake_bin,
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        // Seed an interrupted session with a bound legacy notes_path.
+        let meta = runner.create_session(Some(MotionMode::ReadOnly)).unwrap();
+        let sid = meta.id.clone();
+        let old_pt = runner.session_dir(&sid).join("playtime");
+        ensure_private_dir(&old_pt).unwrap();
+        let bound_notes = old_pt.join("mouse-notes.md");
+        fs::write(old_pt.join("head.json"), b"{}").unwrap();
+        fs::write(
+            old_pt.join("mouse-execution.json"),
+            serde_json::to_vec(&json!({"notes_path": bound_notes})).unwrap(),
+        )
+        .unwrap();
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::RecoverSession {
+                session_id: sid.clone(),
+            },
+        );
+        let _ = runner.poll(&ctx);
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SendPrompt {
+                session_id: Some(sid.clone()),
+                prompt: "Continue survey".into(),
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished: Option<ChatTurn> = None;
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    finished = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let turn = finished.expect("recovered turn should complete");
+        assert_eq!(turn.status, TurnStatus::Completed, "err={:?}", turn.error);
+        assert_eq!(turn.assistant_text, "Recovered cleanly!");
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected recover step + prompt step: {calls}"
+        );
+        assert!(lines[0].contains("--recover-interrupted"));
+        assert!(!lines[0].contains("--session"));
+        assert!(!lines[0].contains("--prompt"));
+        assert!(lines[0].contains(&bound_notes.to_string_lossy().to_string()));
+        assert!(lines[1].contains("--session"));
+        assert!(lines[1].contains("--prompt"));
+        assert!(!lines[1].contains("--recover-interrupted"));
+        assert!(lines[1].contains(&bound_notes.to_string_lossy().to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
     }
