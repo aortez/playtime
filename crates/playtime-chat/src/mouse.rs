@@ -129,6 +129,7 @@ pub struct MouseWorkspace {
     allow_motion: bool,
     notes_path: PathBuf,
     memory_path: Option<PathBuf>,
+    oled_supported: bool,
     motion_dispatched: bool,
     mission: String,
     recent: std::collections::VecDeque<Value>,
@@ -211,6 +212,7 @@ impl MouseWorkspace {
             allow_motion,
             notes_path,
             memory_path: None,
+            oled_supported: false,
             motion_dispatched: false,
             mission: String::new(),
             recent,
@@ -285,12 +287,15 @@ impl MouseWorkspace {
         }
     }
 
-    async fn check_ready(&self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
+    async fn check_ready(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
         match &self.target {
             MouseTarget::Live { .. } => {
                 let status = self
                     .live_get_json("/status", deadline, cancel.clone())
                     .await?;
+                if status.get("oled").is_some_and(Value::is_object) {
+                    self.oled_supported = true;
+                }
                 if is_standby_status(&status) {
                     // Best-effort wake when moused entered idle USB standby, then wait
                     // briefly for LiDAR/ToF/camera streams to resume before Turn 1 tools run.
@@ -961,6 +966,8 @@ impl MouseWorkspace {
             "look" => {
                 let pan = request.arguments.get("pan_deg").and_then(Value::as_f64);
                 let tilt = request.arguments.get("tilt_deg").and_then(Value::as_f64);
+                self.push_oled_activity("Looking ahead", "curious", deadline, cancel.clone())
+                    .await;
                 self.capture_view(pan, tilt, deadline, cancel)
                     .await
                     .map(|(meta, img)| Outcome::ToolWithImages {
@@ -985,19 +992,46 @@ impl MouseWorkspace {
                 .path_tool(request, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
-            "goto" => self
-                .goto_tool(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "goto" => {
+                if request.arguments.get("dry_run").and_then(Value::as_bool) != Some(true) {
+                    let msg = if request.arguments.get("target").and_then(Value::as_str)
+                        == Some("start")
+                    {
+                        "Backtracking..."
+                    } else {
+                        "Driving to goal"
+                    };
+                    self.push_oled_activity(msg, "scurry", deadline, cancel.clone())
+                        .await;
+                }
+                self.goto_tool(&request.arguments, deadline, cancel)
+                    .await
+                    .map(Outcome::Tool)
+            }
             "orbit_landmark" => self
                 .orbit_tool(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
-            "drive_around" => self
-                .drive_around_tool(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "drive_around" => {
+                let mode = request
+                    .arguments
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cruise");
+                let msg = if mode == "explore" {
+                    "Exploring room"
+                } else {
+                    "Cruising room"
+                };
+                self.push_oled_activity(msg, "scurry", deadline, cancel.clone())
+                    .await;
+                self.drive_around_tool(&request.arguments, deadline, cancel)
+                    .await
+                    .map(Outcome::Tool)
+            }
             "survey_from_here" => {
+                self.push_oled_activity("Surveying 360...", "curious", deadline, cancel.clone())
+                    .await;
                 self.survey_from_here_tool(&request.arguments, deadline, cancel)
                     .await
             }
@@ -1007,6 +1041,10 @@ impl MouseWorkspace {
                 self.memory_path.as_deref(),
                 &request.arguments,
             ))),
+            "set_display" => self
+                .tool_set_display(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
             "step" => self
                 .tool_step(&request.arguments, deadline, cancel)
                 .await
@@ -1298,6 +1336,113 @@ impl MouseWorkspace {
             .await
     }
 
+    async fn push_oled_activity(
+        &self,
+        text: &str,
+        mood: &str,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) {
+        if !matches!(self.target, MouseTarget::Live { .. }) || !self.oled_supported {
+            return;
+        }
+        let short_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+        let payload = json!({
+            "text": text,
+            "mood": mood,
+            "show_header": true,
+            "ttl_s": 30.0,
+            "source": "activity",
+        });
+        let _ = self
+            .live_post_json("/oled", Some(&payload), short_deadline, cancel)
+            .await;
+    }
+
+    async fn tool_set_display(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mut oled_body = serde_json::Map::new();
+        for key in ["text", "lines", "mood", "show_header", "ttl_s"] {
+            if let Some(v) = args.get(key) {
+                oled_body.insert(key.into(), v.clone());
+            }
+        }
+        let has_oled = !oled_body.is_empty();
+        if has_oled {
+            oled_body.insert("source".into(), json!("llm"));
+        }
+
+        let mut led_body = serde_json::Map::new();
+        if let Some(v) = args.get("led_chassis").and_then(Value::as_u64) {
+            led_body.insert("io4".into(), json!(v.min(255)));
+        }
+        if let Some(v) = args.get("led_head").and_then(Value::as_u64) {
+            led_body.insert("io5".into(), json!(v.min(255)));
+        }
+        let has_led = !led_body.is_empty();
+
+        if !has_oled && !has_led {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_display requires at least one of text, lines, mood, led_chassis, or led_head",
+            }));
+        }
+
+        match &self.target {
+            MouseTarget::Live { .. } => {
+                let mut out = json!({"ok": true, "source": "live"});
+                if has_oled {
+                    match self
+                        .live_post_json(
+                            "/oled",
+                            Some(&Value::Object(oled_body)),
+                            deadline,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(resp) => out["oled"] = resp,
+                        Err(err) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": format!("OLED update failed: {err}"),
+                            }));
+                        }
+                    }
+                }
+                if has_led {
+                    match self
+                        .live_post_json("/led", Some(&Value::Object(led_body)), deadline, cancel)
+                        .await
+                    {
+                        Ok(resp) => out["leds"] = resp,
+                        Err(err) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": format!("LED update failed: {err}"),
+                            }));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            MouseTarget::Simulated(_) => {
+                let mut out = json!({"ok": true, "source": "simulated"});
+                if has_oled {
+                    out["oled"] = Value::Object(oled_body);
+                }
+                if has_led {
+                    out["leds"] = Value::Object(led_body);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     async fn tool_stop(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
         match &self.target {
             MouseTarget::Live { .. } => {
@@ -1344,7 +1489,7 @@ impl<M: Effects> Effects for MouseEffects<M> {
     ) -> Outcome {
         match &effect.kind {
             EffectKind::StartWorkspace => {
-                let ws = self.workspace.lock().await;
+                let mut ws = self.workspace.lock().await;
                 match ws.check_ready(deadline, cancel).await {
                     Ok(()) => Outcome::WorkspaceStarted,
                     Err(error) => Outcome::Failed(format!("mouse rover unreachable: {error}")),
