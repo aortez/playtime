@@ -288,7 +288,51 @@ impl MouseWorkspace {
     async fn check_ready(&self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let _ = self.live_get_json("/status", deadline, cancel).await?;
+                let status = self
+                    .live_get_json("/status", deadline, cancel.clone())
+                    .await?;
+                if is_standby_status(&status) {
+                    // Best-effort wake when moused entered idle USB standby, then wait
+                    // briefly for LiDAR/ToF/camera streams to resume before Turn 1 tools run.
+                    let _ = self
+                        .live_post_json("/wake", None, deadline, cancel.clone())
+                        .await;
+                    let wake_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
+                    let has_front_depth = status["hardware"]["front_depth"]["enabled"] == true;
+                    loop {
+                        if cancel.is_cancelled() || Instant::now() >= wake_deadline {
+                            break;
+                        }
+                        if bounded(wake_deadline, &cancel, async {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            Ok(())
+                        })
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        let Ok(cur) = self
+                            .live_get_json("/status", wake_deadline, cancel.clone())
+                            .await
+                        else {
+                            continue;
+                        };
+                        let lidar_ready = cur["motion"]["lidar"]["forward_clearance_m"].is_number();
+                        if !is_standby_status(&cur) && lidar_ready {
+                            if !has_front_depth {
+                                break;
+                            }
+                            if let Ok(terrain) = self
+                                .live_get_json("/terrain", wake_deadline, cancel.clone())
+                                .await
+                                && terrain["summary"]["state"].as_str() == Some("observed")
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
                 Ok(())
             }
             MouseTarget::Simulated(_) => Ok(()),
@@ -735,6 +779,7 @@ impl MouseWorkspace {
     }
 
     // The first JPEG can be from the stream cache, even once the servo is still.
+    // Also tolerate brief HTTP 503 warm-up responses while the camera restarts after USB standby.
     async fn fresh_frame(&self, deadline: Instant, cancel: CancellationToken) -> Result<Vec<u8>> {
         let MouseTarget::Live { base_url } = &self.target else {
             return Err("camera requires live target".into());
@@ -742,19 +787,25 @@ impl MouseWorkspace {
         let client = self.http.as_ref().ok_or("missing HTTP client")?;
         bounded(deadline, &cancel, async {
             let mut previous = None;
-            for attempt in 0..5 {
+            let mut ok_frames = 0usize;
+            for _ in 0..14 {
                 let resp = client
                     .get(format!("{base_url}/snapshot.jpg"))
                     .send()
-                    .await?
-                    .error_for_status()?;
+                    .await?;
+                if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                let resp = resp.error_for_status()?;
                 let seq = resp
                     .headers()
                     .get("x-frame-seq")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
                 let bytes = resp.bytes().await?;
-                if attempt != 0
+                ok_frames += 1;
+                if ok_frames > 1
                     && (previous.is_none() || seq.zip(previous).is_some_and(|(a, b)| a > b))
                 {
                     if jpeg_dimensions(&bytes).is_none() {
@@ -763,9 +814,16 @@ impl MouseWorkspace {
                     return Ok(bytes.to_vec());
                 }
                 previous = previous.or(seq);
+                if ok_frames >= 5 {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(90)).await;
             }
-            Err("camera returned a stale frame after settling".into())
+            if ok_frames == 0 {
+                Err("camera unavailable (HTTP 503) after settling".into())
+            } else {
+                Err("camera returned a stale frame after settling".into())
+            }
         })
         .await
     }
@@ -1306,6 +1364,11 @@ impl<M: Effects> Effects for MouseEffects<M> {
         residuals.extend(self.inner.cleanup(deadline).await);
         residuals
     }
+}
+
+fn is_standby_status(status: &Value) -> bool {
+    status["standby"]["mode"].as_str() == Some("standby")
+        || status["standby"]["usb_vbus_off"].as_bool() == Some(true)
 }
 
 fn gimbal_pose(resp: &Value) -> Result<(f64, f64)> {
