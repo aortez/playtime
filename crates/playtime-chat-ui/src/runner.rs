@@ -1460,6 +1460,7 @@ pub struct TurnStreamReducer {
     pub trigger_percent: u64,
     pub preset: ChatPreset,
     pub motion_mode: MotionMode,
+    in_compaction: bool,
     pending_tool_name: Option<String>,
     pending_tool_args: Option<Value>,
 }
@@ -1506,6 +1507,7 @@ impl TurnStreamReducer {
             },
             preset,
             motion_mode,
+            in_compaction: false,
             pending_tool_name: None,
             pending_tool_args: None,
         }
@@ -1541,6 +1543,10 @@ impl TurnStreamReducer {
         let event = envelope.get("event")?;
         match event["type"].as_str()? {
             "chunk" => {
+                if self.in_compaction {
+                    self.live_status = Some("compacting context".into());
+                    return None;
+                }
                 if let Some(thinking) = event["chunk"]["thinking"].as_str()
                     && !thinking.is_empty()
                 {
@@ -1559,7 +1565,12 @@ impl TurnStreamReducer {
                 let kind = &event["effect"]["kind"];
                 let tool_obj = extract_effect_variant(kind, "tool", "Tool");
                 let model_obj = extract_effect_variant(kind, "model", "Model");
-                if (tool_obj.is_some() || model_obj.is_some())
+                let is_compaction_model = model_obj.is_some_and(|m| {
+                    m["purpose"]
+                        .as_str()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("compaction"))
+                });
+                if (tool_obj.is_some() || (model_obj.is_some() && !is_compaction_model))
                     && !self.turn.assistant_text.is_empty()
                     && !self.turn.assistant_text.ends_with("\n\n")
                 {
@@ -1575,8 +1586,8 @@ impl TurnStreamReducer {
                     if let Some(bound) = model["context_input_bound"].as_u64() {
                         self.usage.context_input_tokens = Some(bound);
                     }
-                    let purpose = model["purpose"].as_str().unwrap_or("work");
-                    if purpose.eq_ignore_ascii_case("compaction") {
+                    self.in_compaction = is_compaction_model;
+                    if is_compaction_model {
                         self.usage.compacted = true;
                         self.compactions = self.compactions.saturating_add(1);
                         self.live_status = Some("compacting context".into());
@@ -1586,6 +1597,7 @@ impl TurnStreamReducer {
                     self.turn.usage = Some(self.usage.clone());
                 }
                 if let Some(tool) = tool_obj {
+                    self.in_compaction = false;
                     let name = tool["name"].as_str().unwrap_or("tool").to_owned();
                     let args = tool.get("arguments").cloned().unwrap_or(Value::Null);
                     let idx = self.turn.tools.len() + 1;
@@ -1752,6 +1764,7 @@ impl TurnStreamReducer {
                 None
             }
             "stopped" => {
+                self.in_compaction = false;
                 let result = &event["result"];
                 let reason = result["reason"].as_str().unwrap_or("unknown").to_owned();
                 if let Some(gen_toks) = result["usage"]["known_generated_tokens"].as_u64() {
@@ -3229,6 +3242,8 @@ mod tests {
             r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"tool","data":{"name":"drive_around","arguments":{"mode":"cruise","duration_s":15.0,"speed_mps":0.14}}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"reason":"motion_disabled","vetoed":true}}}"#,
             r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":5,"kind":{"kind":"model","data":{"purpose":"compaction","context_input_bound":198000}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Internal compaction summary that stays hidden."}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":6,"kind":{"kind":"model","data":{"purpose":"work","context_input_bound":42000}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Proposed a 15s cruise card."}}}"#,
             r#"{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_finished","usage":{"known_generated_tokens":345}}}}"#,
         ];
@@ -3269,7 +3284,7 @@ mod tests {
         assert_eq!(reducer.turn.proposals[0].payload["endpoint"], "/roam");
         assert!(!reducer.turn.needs_recovery);
         let ctx = reducer.context_summary().expect("context summary");
-        assert_eq!(ctx.used_tokens, Some(198_000));
+        assert_eq!(ctx.used_tokens, Some(42_000));
         assert_eq!(ctx.compactions, 1);
         assert_eq!(
             reducer.turn.usage.as_ref().and_then(|u| u.generated_tokens),
@@ -4112,5 +4127,49 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert!(blocks[1].contains("Second turn after wipe"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reducer_hides_compaction_summary_chunks_from_assistant_text() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-compact".into(),
+                prompt: "Continue exploring".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::Armed,
+            Some(131_072),
+            75,
+        );
+        // Compaction model call streams an internal summary that must NOT leak into assistant_text.
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"model","data":{"purpose":"compaction","context_input_bound":99000}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r###"{"schema_version":1,"event":{"type":"chunk","chunk":{"thinking":"internal compaction thoughts","content":"## Task / Goal\n- Internal summary text"}}}"###,
+        );
+        assert!(reducer.turn.assistant_text.is_empty());
+        assert!(reducer.turn.thinking_text.is_empty());
+        assert_eq!(reducer.live_status.as_deref(), Some("compacting context"));
+        assert_eq!(reducer.compactions, 1);
+        assert!(reducer.usage.compacted);
+
+        // Next work model call resumes normal assistant streaming cleanly.
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"model","data":{"purpose":"work","context_input_bound":21000}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"thinking":"Checking pose after compaction.","content":"Context compacted — checking clearance now."}}}"#,
+        );
+        assert_eq!(
+            reducer.turn.assistant_text,
+            "Context compacted — checking clearance now."
+        );
+        assert_eq!(
+            reducer.turn.thinking_text,
+            "Checking pose after compaction."
+        );
+        assert_eq!(reducer.usage.context_input_tokens, Some(21_000));
     }
 }

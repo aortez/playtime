@@ -2311,3 +2311,68 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
         "expected stop 1 forward_zones_m to report center low box: {survey_res}"
     );
 }
+
+#[tokio::test]
+async fn check_ready_auto_wakes_standby_and_look_retries_camera_503() {
+    let standby_status = reply(
+        "GET /status",
+        json!({
+            "standby": {"mode": "standby", "usb_vbus_off": true},
+            "hardware": {"camera": {"mount": "fixed"}, "front_depth": {"enabled": true}},
+            "motion": {"lidar": {"forward_clearance_m": null}}
+        }),
+    );
+    let waking_status = reply(
+        "GET /status",
+        json!({
+            "standby": {"mode": "active", "usb_vbus_off": false},
+            "hardware": {"camera": {"mount": "fixed"}, "front_depth": {"enabled": true}},
+            "motion": {"lidar": {"forward_clearance_m": 0.68}}
+        }),
+    );
+    let awake_status = reply(
+        "GET /status",
+        json!({
+            "standby": {"mode": "active", "usb_vbus_off": false},
+            "hardware": {"camera": {"mount": "fixed"}, "front_depth": {"enabled": true}},
+            "motion": {"lidar": {"forward_clearance_m": 0.68}}
+        }),
+    );
+    let (mut ws, server) = fixture(vec![
+        standby_status,
+        reply("POST /wake", json!({"ok": true, "woke": true})),
+        waking_status,
+        reply("GET /terrain", json!({"summary": {"state": "observed"}})),
+        // Now call look: first two snapshot attempts return 503 while rpicam warms up,
+        // then two valid frames with advancing x-frame-seq succeed.
+        awake_status,
+        Reply {
+            route: "GET /snapshot.jpg",
+            status: 503,
+            seq: None,
+            bytes: b"camera warming up".to_vec(),
+        },
+        Reply {
+            route: "GET /snapshot.jpg",
+            status: 503,
+            seq: None,
+            bytes: b"camera warming up".to_vec(),
+        },
+        frame(10),
+        frame(11),
+    ])
+    .await;
+
+    ws.check_ready(
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("check_ready should auto-wake standby and wait for terrain");
+
+    let look = call(&mut ws, "look", json!({})).await;
+    assert_eq!(look["ok"], true, "{look}");
+    assert_eq!(look["width"], 64);
+    assert_eq!(look["height"], 48);
+    server.await.unwrap();
+}
