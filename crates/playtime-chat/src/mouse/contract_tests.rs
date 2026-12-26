@@ -1866,3 +1866,105 @@ async fn drive_around_enforces_gates_polls_roam_and_stops_on_ambiguous_completio
         "{sim_done}"
     );
 }
+
+#[tokio::test]
+async fn get_vitals_reports_live_and_external_motion_across_checks() {
+    let status_idle_1 = reply(
+        "GET /status",
+        json!({
+            "uptime_s": 100.0,
+            "clients": 2,
+            "power": {"v_volts": 11.9, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+            "esp32": {"power_w": 5.8, "current_a": 0.48, "ticks_l": 1000, "ticks_r": 1000},
+            "last_telemetry": {"l_mps": 0.0, "r_mps": 0.0, "odl_cm": 50.0, "odr_cm": 50.0, "el_ticks": 1000, "er_ticks": 1000},
+            "hardware": {"camera": {"mount": "fixed", "projection_calibrated": false}, "sensor_rig": "centered", "encoder_wheels": ["front_left", "front_right"]},
+            "motion": {
+                "mode": "idle",
+                "motion_enabled": true,
+                "cmd_left_mps": 0.0,
+                "cmd_right_mps": 0.0,
+                "lidar": {"forward_clearance_m": 0.72, "forward_coverage_ok": true, "reflex_veto": false},
+                "last_step": {"step_id": 10, "move_spec": "forward:0.10", "stop_reason": "target_reached", "travel_cm": 10.0, "gyro_deg": 0.2, "duration_ms": 900, "settled_at_rest": true, "post_scan_hex": "deadbeef"}
+            }
+        }),
+    );
+    let status_moving = reply(
+        "GET /status",
+        json!({
+            "uptime_s": 105.5,
+            "clients": 2,
+            "power": {"v_volts": 11.86, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+            "esp32": {"power_w": 8.4, "current_a": 0.71, "ticks_l": 1240, "ticks_r": 1235},
+            "last_telemetry": {"l_mps": 0.14, "r_mps": 0.14, "odl_cm": 53.0, "odr_cm": 52.9, "el_ticks": 1240, "er_ticks": 1235},
+            "hardware": {"camera": {"mount": "fixed", "projection_calibrated": false}, "sensor_rig": "centered", "encoder_wheels": ["front_left", "front_right"]},
+            "motion": {
+                "mode": "step",
+                "motion_enabled": true,
+                "cmd_left_mps": 0.14,
+                "cmd_right_mps": 0.14,
+                "active_step_id": 11,
+                "active_move": "forward:0.15",
+                "lidar": {"forward_clearance_m": 0.58, "forward_coverage_ok": true, "reflex_veto": false},
+                "last_step": {"step_id": 10, "move_spec": "forward:0.10", "stop_reason": "target_reached", "travel_cm": 10.0}
+            }
+        }),
+    );
+    let status_after_external_steps = reply(
+        "GET /status",
+        json!({
+            "uptime_s": 120.0,
+            "clients": 2,
+            "power": {"v_volts": 11.84, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+            "esp32": {"power_w": 5.9, "current_a": 0.50, "ticks_l": 1640, "ticks_r": 1590},
+            "last_telemetry": {"l_mps": 0.0, "r_mps": 0.0, "odl_cm": 58.0, "odr_cm": 57.2, "el_ticks": 1640, "er_ticks": 1590},
+            "hardware": {"camera": {"mount": "fixed", "projection_calibrated": false}, "sensor_rig": "centered", "encoder_wheels": ["front_left", "front_right"]},
+            "motion": {
+                "mode": "idle",
+                "motion_enabled": true,
+                "cmd_left_mps": 0.0,
+                "cmd_right_mps": 0.0,
+                "lidar": {"forward_clearance_m": 0.44, "forward_coverage_ok": true, "reflex_veto": false},
+                "last_step": {"step_id": 13, "move_spec": "pivot:87", "stop_reason": "target_reached", "travel_cm": 19.4, "gyro_deg": 88.2}
+            }
+        }),
+    );
+
+    let (mut ws, server) = fixture(vec![
+        status_idle_1,
+        status_moving,
+        status_after_external_steps,
+    ])
+    .await;
+    ws.allow_motion = false;
+
+    let v1 = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v1["moving_now"], false, "{v1}");
+    assert!(v1["last_step"]["post_scan_hex"].is_null());
+    assert_eq!(v1["last_step"]["step_id"], 10);
+    assert_eq!(v1["connected_clients"], 2);
+    assert!(v1.get("motion_since_last_check").is_none());
+
+    let v2 = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v2["moving_now"], true, "{v2}");
+    assert_eq!(v2["active_move"], "forward:0.15");
+    assert_eq!(v2["wheel_speed_mps"], json!({"left": 0.14, "right": 0.14}));
+    assert_eq!(v2["motion_since_last_check"]["moved"], true);
+    assert_eq!(
+        v2["motion_since_last_check"]["delta_ticks"],
+        json!({"left": 240, "right": 235})
+    );
+
+    let v3 = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v3["moving_now"], false, "{v3}");
+    assert_eq!(v3["motion_since_last_check"]["moved"], true, "{v3}");
+    assert_eq!(v3["motion_since_last_check"]["new_steps"], 3);
+    assert_eq!(v3["last_step"]["move_spec"], "pivot:87");
+    assert!(
+        v3["motion_since_last_check"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("chat motion is disarmed"),
+        "{v3}"
+    );
+    assert!(server.await.unwrap().is_empty());
+}

@@ -429,6 +429,15 @@ impl MouseWorkspace {
     }
 
     async fn fetch_vitals(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+        self.fetch_vitals_inner(false, deadline, cancel).await
+    }
+
+    async fn fetch_vitals_inner(
+        &self,
+        record_snapshot: bool,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
         match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
                 let status = self.live_get_json("/status", deadline, cancel).await?;
@@ -442,6 +451,20 @@ impl MouseWorkspace {
                     .as_str()
                     .unwrap_or("unknown");
                 let on_charger = matches!(charging_estimate, "charging" | "full");
+                let motion_mode = status["motion"]["mode"].as_str().unwrap_or("idle");
+                let roam_active = status["motion"]["roam"]["active"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let l_mps = status["last_telemetry"]["l_mps"].as_f64();
+                let r_mps = status["last_telemetry"]["r_mps"].as_f64();
+                let cmd_l = status["motion"]["cmd_left_mps"].as_f64();
+                let cmd_r = status["motion"]["cmd_right_mps"].as_f64();
+                let moving_now = motion_mode != "idle"
+                    || roam_active
+                    || l_mps.is_some_and(|v| v.abs() > 0.01)
+                    || r_mps.is_some_and(|v| v.abs() > 0.01)
+                    || cmd_l.is_some_and(|v| v.abs() > 0.01)
+                    || cmd_r.is_some_and(|v| v.abs() > 0.01);
                 let mut out = json!({
                     "ok": true,
                     "source": "live",
@@ -468,10 +491,67 @@ impl MouseWorkspace {
                     "forward_coverage_ok": status["motion"]["lidar"]["forward_coverage_ok"],
                     "reflex_veto": status["motion"]["lidar"]["reflex_veto"],
                     "motion_mode": status["motion"]["mode"],
-                    "roam_active": status["motion"]["roam"]["active"].as_bool().unwrap_or(false),
+                    "moving_now": moving_now,
+                    "roam_active": roam_active,
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
                 });
+                if let (Some(l), Some(r)) = (l_mps, r_mps) {
+                    out["wheel_speed_mps"] = json!({"left": l, "right": r});
+                }
+                if let (Some(l), Some(r)) = (cmd_l, cmd_r) {
+                    out["commanded_wheel_mps"] = json!({"left": l, "right": r});
+                }
+                if let (Some(odl), Some(odr)) = (
+                    status["last_telemetry"]["odl_cm"].as_f64(),
+                    status["last_telemetry"]["odr_cm"].as_f64(),
+                ) {
+                    out["odometer_cm"] = json!({"left": odl, "right": odr});
+                }
+                let ticks_l = status["last_telemetry"]["el_ticks"]
+                    .as_i64()
+                    .or_else(|| status["esp32"]["ticks_l"].as_i64());
+                let ticks_r = status["last_telemetry"]["er_ticks"]
+                    .as_i64()
+                    .or_else(|| status["esp32"]["ticks_r"].as_i64());
+                if let (Some(tl), Some(tr)) = (ticks_l, ticks_r) {
+                    out["encoder_ticks"] = json!({"left": tl, "right": tr});
+                }
+                if let Some(step) = status["motion"]["last_step"].as_object() {
+                    let mut summary = json!({
+                        "step_id": step.get("step_id"),
+                        "move_spec": step.get("move_spec"),
+                        "stop_reason": step.get("stop_reason"),
+                        "travel_cm": step.get("travel_cm"),
+                        "gyro_deg": step.get("gyro_deg"),
+                        "duration_ms": step.get("duration_ms"),
+                        "settled_at_rest": step.get("settled_at_rest"),
+                    });
+                    if let Some(obj) = summary.as_object_mut() {
+                        obj.retain(|_, v| !v.is_null());
+                    }
+                    if !summary.as_object().is_none_or(serde_json::Map::is_empty) {
+                        out["last_step"] = summary;
+                    }
+                }
+                if let Some(roam) = status["motion"]["roam"].as_object() {
+                    let mut summary = json!({
+                        "active": roam.get("active"),
+                        "id": roam.get("id"),
+                        "mode": roam.get("mode"),
+                        "distance_m": roam.get("distance_m"),
+                        "elapsed_s": roam.get("elapsed_s"),
+                        "duration_s": roam.get("duration_s"),
+                        "escaping": roam.get("escaping"),
+                        "last_stop_reason": roam.get("last_stop_reason"),
+                    });
+                    if let Some(obj) = summary.as_object_mut() {
+                        obj.retain(|_, v| !v.is_null());
+                    }
+                    if !summary.as_object().is_none_or(serde_json::Map::is_empty) {
+                        out["last_roam"] = summary;
+                    }
+                }
                 for (dst, src) in [
                     ("soc_pct", &status["power"]["soc_pct"]),
                     ("remaining_wh", &status["power"]["remaining_wh"]),
@@ -479,9 +559,25 @@ impl MouseWorkspace {
                     ("soc_calibrated", &status["power"]["soc_calibrated"]),
                     ("esp32_fw", &status["esp32"]["fw"]),
                     ("ina219_overflow", &status["esp32"]["ina219_overflow"]),
+                    ("active_step_id", &status["motion"]["active_step_id"]),
+                    ("active_move", &status["motion"]["active_move"]),
+                    ("last_stop_reason", &status["motion"]["last_stop_reason"]),
+                    ("connected_clients", &status["clients"]),
                 ] {
                     if !src.is_null() {
                         out[dst] = src.clone();
+                    }
+                }
+                let snap = VitalsMotionSnapshot::from_status(&status);
+                if snap.has_motion_counters() {
+                    let state_path = self.vitals_state_path();
+                    if let Some(prev) = VitalsMotionSnapshot::load(&state_path)
+                        && let Some(delta) = snap.delta_since(&prev, self.allow_motion)
+                    {
+                        out["motion_since_last_check"] = delta;
+                    }
+                    if record_snapshot {
+                        snap.save(&state_path);
                     }
                 }
                 Ok(out)
@@ -515,12 +611,17 @@ impl MouseWorkspace {
                     "forward_coverage_ok": true,
                     "reflex_veto": sim.forward_clearance_m < 0.25,
                     "motion_mode": "idle",
+                    "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
                 }))
             }
             _ => Err("inconsistent mouse workspace state".into()),
         }
+    }
+
+    fn vitals_state_path(&self) -> PathBuf {
+        self.notes_path.with_file_name("mouse-vitals-state.json")
     }
 
     async fn point_camera(
@@ -702,7 +803,10 @@ impl MouseWorkspace {
         }
         let res = match request.name.as_str() {
             "locate_object" => Ok(Outcome::Tool(self.locate_object(&request.arguments))),
-            "get_vitals" => self.fetch_vitals(deadline, cancel).await.map(Outcome::Tool),
+            "get_vitals" => self
+                .fetch_vitals_inner(true, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
             "look" => {
                 let pan = request.arguments.get("pan_deg").and_then(Value::as_f64);
                 let tilt = request.arguments.get("tilt_deg").and_then(Value::as_f64);
@@ -1144,6 +1248,129 @@ fn normalize_rover_url(raw: &str) -> Result<String> {
         return Err("mouse URL must be a plain http://host:port address".into());
     }
     Ok(with_scheme)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct VitalsMotionSnapshot {
+    uptime_s: Option<f64>,
+    ticks_l: Option<i64>,
+    ticks_r: Option<i64>,
+    odl_cm: Option<f64>,
+    odr_cm: Option<f64>,
+    last_step_id: Option<u64>,
+    roam_id: Option<u64>,
+    roam_distance_m: Option<f64>,
+}
+
+impl VitalsMotionSnapshot {
+    fn from_status(status: &Value) -> Self {
+        Self {
+            uptime_s: status["uptime_s"].as_f64(),
+            ticks_l: status["last_telemetry"]["el_ticks"]
+                .as_i64()
+                .or_else(|| status["esp32"]["ticks_l"].as_i64()),
+            ticks_r: status["last_telemetry"]["er_ticks"]
+                .as_i64()
+                .or_else(|| status["esp32"]["ticks_r"].as_i64()),
+            odl_cm: status["last_telemetry"]["odl_cm"].as_f64(),
+            odr_cm: status["last_telemetry"]["odr_cm"].as_f64(),
+            last_step_id: status["motion"]["last_step"]["step_id"].as_u64(),
+            roam_id: status["motion"]["roam"]["id"].as_u64(),
+            roam_distance_m: status["motion"]["roam"]["distance_m"].as_f64(),
+        }
+    }
+
+    fn has_motion_counters(&self) -> bool {
+        self.ticks_l.is_some()
+            || self.ticks_r.is_some()
+            || self.odl_cm.is_some()
+            || self.odr_cm.is_some()
+            || self.last_step_id.is_some()
+            || self.roam_id.is_some()
+    }
+
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = write_atomic(path, &bytes);
+        }
+    }
+
+    fn delta_since(&self, prev: &Self, allow_motion: bool) -> Option<Value> {
+        if let (Some(cur_u), Some(prev_u)) = (self.uptime_s, prev.uptime_s)
+            && cur_u + 0.5 < prev_u
+        {
+            return None;
+        }
+        let elapsed_s = match (self.uptime_s, prev.uptime_s) {
+            (Some(c), Some(p)) if c >= p => Some(((c - p) * 10.0).round() / 10.0),
+            _ => None,
+        };
+        let delta_ticks = match (self.ticks_l, prev.ticks_l, self.ticks_r, prev.ticks_r) {
+            (Some(cl), Some(pl), Some(cr), Some(pr)) => Some((cl - pl, cr - pr)),
+            _ => None,
+        };
+        let delta_odl = self
+            .odl_cm
+            .zip(prev.odl_cm)
+            .map(|(c, p)| ((c - p) * 10.0).round() / 10.0);
+        let delta_odr = self
+            .odr_cm
+            .zip(prev.odr_cm)
+            .map(|(c, p)| ((c - p) * 10.0).round() / 10.0);
+        let new_steps = match (self.last_step_id, prev.last_step_id) {
+            (Some(c), Some(p)) if c >= p => Some(c - p),
+            (Some(c), None) if c > 0 => Some(c),
+            _ => None,
+        };
+        let roam_changed = match (self.roam_id, prev.roam_id) {
+            (Some(c), Some(p)) if c != p => true,
+            (Some(_), None) => true,
+            _ => self
+                .roam_distance_m
+                .zip(prev.roam_distance_m)
+                .is_some_and(|(c, p)| (c - p).abs() >= 0.01),
+        };
+        let moved = delta_ticks.is_some_and(|(l, r)| l.abs() >= 15 || r.abs() >= 15)
+            || delta_odl.is_some_and(|d| d.abs() >= 0.5)
+            || delta_odr.is_some_and(|d| d.abs() >= 0.5)
+            || new_steps.is_some_and(|n| n > 0)
+            || roam_changed;
+        let note = if moved && !allow_motion {
+            "wheels or chassis moved since last check while chat motion is disarmed — another controller/session or manual movement is driving Mouse"
+        } else if moved {
+            "wheels or chassis moved since last check"
+        } else {
+            "no wheel or step motion detected since last check"
+        };
+        let mut out = json!({
+            "moved": moved,
+            "note": note,
+        });
+        if let Some(s) = elapsed_s {
+            out["elapsed_s"] = json!(s);
+        }
+        if let Some((dl, dr)) = delta_ticks {
+            out["delta_ticks"] = json!({"left": dl, "right": dr});
+        }
+        if let (Some(dl), Some(dr)) = (delta_odl, delta_odr) {
+            out["delta_odometer_cm"] = json!({"left": dl, "right": dr});
+        }
+        if let Some(n) = new_steps {
+            out["new_steps"] = json!(n);
+        }
+        if roam_changed {
+            out["roam_changed"] = json!(true);
+        }
+        Some(out)
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

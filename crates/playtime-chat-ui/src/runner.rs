@@ -1320,6 +1320,11 @@ fn summarize_tool_result(val: &Value) -> String {
     if let Some(c) = val["forward_clearance_m"].as_f64() {
         parts.push(format!("clr {c:.2} m"));
     }
+    if val["moving_now"] == true {
+        parts.push("MOVING".into());
+    } else if val["motion_since_last_check"]["moved"] == true {
+        parts.push("moved recently".into());
+    }
     if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
         parts.push(format!("{w}x{h}"));
     }
