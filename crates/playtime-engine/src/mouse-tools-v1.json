@@ -462,6 +462,51 @@
   {
     "type": "function",
     "function": {
+      "name": "memory",
+      "description": "List or propose durable cross-session memory changes (remember/forget need operator confirmation).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "remember",
+              "forget"
+            ]
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "topic": {
+            "type": "string",
+            "enum": [
+              "place",
+              "object",
+              "hazard",
+              "preference",
+              "lesson"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 280
+          },
+          "pinned": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "stop",
       "description": "Emergency zero-velocity stop.",
       "parameters": {

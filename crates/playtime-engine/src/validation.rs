@@ -53,6 +53,61 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("Invalid landmark name for orbit_landmark".into());
             }
         }
+        "memory" => {
+            let valid_slug = |s: &str| {
+                (2..=48).contains(&s.len())
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                    })
+            };
+            match arguments.get("action").and_then(Value::as_str) {
+                Some("list") => {
+                    if arguments.len() > 1 {
+                        return Some("memory list takes no additional arguments".into());
+                    }
+                }
+                Some("remember") => {
+                    if arguments
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| !valid_slug(s.trim()))
+                    {
+                        return Some(
+                            "memory remember requires lowercase slug key (2..=48 of a-z0-9_-)"
+                                .into(),
+                        );
+                    }
+                    if arguments.get("topic").and_then(Value::as_str).is_none() {
+                        return Some("memory remember requires topic".into());
+                    }
+                    if arguments
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty() || s.trim().len() > 280)
+                    {
+                        return Some(
+                            "memory remember requires non-empty summary (<= 280 chars)".into(),
+                        );
+                    }
+                }
+                Some("forget") => {
+                    if arguments
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| !valid_slug(s.trim()))
+                    {
+                        return Some("memory forget requires valid slug key".into());
+                    }
+                    if arguments.contains_key("summary")
+                        || arguments.contains_key("topic")
+                        || arguments.contains_key("pinned")
+                    {
+                        return Some("memory forget only accepts action and key".into());
+                    }
+                }
+                _ => return Some("Invalid memory action".into()),
+            }
+        }
         _ => {}
     }
     None
@@ -228,6 +283,32 @@ mod tests {
             )
             .is_some()
         );
+        assert!(validate_call(&tools, "memory", &json!({"action":"list"})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "memory",
+                &json!({"action":"remember","key":"green_totoro","topic":"object","summary":"Sits by front wall.","pinned":true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "memory",
+                &json!({"action":"remember","key":"Bad Key!","topic":"object","summary":"x"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "memory",
+                &json!({"action":"forget","key":"green_totoro"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "memory", &json!({"action":"forget"})).is_some());
         assert!(validate_call(&tools, "drive_around", &json!({})).is_none());
         assert!(
             validate_call(
