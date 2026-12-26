@@ -615,7 +615,10 @@ impl ChatPanel {
                 .turns
                 .last()
                 .and_then(|t| t.error.as_deref())
-                .is_some_and(|e| e.contains("session configuration differs"));
+                .is_some_and(|e| {
+                    e.contains("session configuration differs")
+                        || e.contains("recovery requires the original")
+                });
             egui::Frame::NONE
                 .fill(theme.tint_amber)
                 .stroke(Stroke::new(1.0, theme.amber.linear_multiply(0.5)))
@@ -623,7 +626,7 @@ impl ChatPanel {
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     let msg = if config_changed {
-                        "This session was created under a different model or authority configuration. Start a new chat to continue."
+                        "This session was created under a different model, rover target, or authority configuration. Start a new chat to continue, or reopen with matching settings."
                     } else {
                         "Previous turn stopped. Click Recover session to fork from the last completed checkpoint without replaying tools, or start a new chat."
                     };
@@ -1016,8 +1019,8 @@ impl ChatPanel {
             return;
         };
         let tex_sz = tex.size_vec2();
-        let target_w = max_width.min(340.0);
-        let scale = (target_w / tex_sz.x.max(1.0)).min(260.0 / tex_sz.y.max(1.0));
+        let target_w = max_width.min(440.0);
+        let scale = (target_w / tex_sz.x.max(1.0)).min(300.0 / tex_sz.y.max(1.0));
         let draw_sz = tex_sz * scale;
         egui::Frame::NONE
             .fill(self.theme.bg_inset)

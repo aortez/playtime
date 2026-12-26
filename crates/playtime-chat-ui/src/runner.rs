@@ -303,33 +303,54 @@ impl PlaytimeRunner {
                 EndpointSource::Direct { profile_label, .. } => Some(profile_label.clone()),
                 EndpointSource::Demo => Some("demo-preview".into()),
             });
-        let (authority_note, motion_mode, emergency_stop_available) = match self.config.preset {
+        let (title, authority_note, motion_mode, emergency_stop_available) = match self
+            .config
+            .preset
+        {
             ChatPreset::Mouse => {
-                let note = match self.motion_mode {
-                    MotionMode::ReadOnly => {
-                        "Read-only (click Read-only above to arm motion in this chat)."
-                    }
-                    MotionMode::Armed => {
-                        "Motion armed (--allow-motion). Bounded moves run under moused Reflex safety."
-                    }
+                let (title, note) = if self.config.mouse.sim {
+                    let note = match self.motion_mode {
+                        MotionMode::ReadOnly => {
+                            "Simulated rover (--mouse-sim) · Read-only (click Read-only above to arm motion)."
+                        }
+                        MotionMode::Armed => {
+                            "Simulated rover (--mouse-sim) · Motion armed (no real hardware moves)."
+                        }
+                    };
+                    ("Mouse Sim Chat".to_owned(), note.to_owned())
+                } else {
+                    let target = self.config.mouse.url.as_deref().unwrap_or("live rover");
+                    let note = match self.motion_mode {
+                        MotionMode::ReadOnly => format!(
+                            "Live rover ({target}) · Read-only (click Read-only above to arm motion)."
+                        ),
+                        MotionMode::Armed => format!(
+                            "Live rover ({target}) · Motion armed under moused Reflex safety."
+                        ),
+                    };
+                    (self.config.preset.display_title().to_owned(), note)
                 };
                 (
-                    note.to_owned(),
+                    title,
+                    note,
                     Some(self.motion_mode),
                     self.config.mouse.url.is_some(),
                 )
             }
             ChatPreset::Devbot => (
+                self.config.preset.display_title().to_owned(),
                 "Read + preview only. Every action needs your Confirm & Run.".into(),
                 None,
                 false,
             ),
             ChatPreset::Workshop => (
+                self.config.preset.display_title().to_owned(),
                 "Playtime Docker workshop sandbox with auto-compaction.".into(),
                 None,
                 false,
             ),
             ChatPreset::CodingHost => (
+                self.config.preset.display_title().to_owned(),
                 "Trusted host coding tools with auto-compaction.".into(),
                 None,
                 false,
@@ -354,7 +375,7 @@ impl PlaytimeRunner {
                 .into(),
         };
         ChatConfigView {
-            title: self.config.preset.display_title().into(),
+            title,
             assistant_name: self.config.preset.assistant_name().into(),
             profile_label,
             authority_note,
@@ -397,10 +418,12 @@ impl PlaytimeRunner {
     }
 
     fn sessions_root(&self) -> PathBuf {
-        self.config
-            .state_dir
-            .join(self.config.preset.cli_name())
-            .join("sessions")
+        let bucket = if self.config.preset == ChatPreset::Mouse && self.config.mouse.sim {
+            "mouse-sim"
+        } else {
+            self.config.preset.cli_name()
+        };
+        self.config.state_dir.join(bucket).join("sessions")
     }
 
     fn session_dir(&self, sid: &str) -> PathBuf {
@@ -955,17 +978,22 @@ impl ChatBackend for PlaytimeRunner {
                 }
                 WorkerMsg::TurnDone {
                     session_id,
-                    turn,
+                    mut turn,
                     context,
                     forked_ready,
                 } => {
                     self.active_turn = None;
                     if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                        if turn.needs_recovery {
-                            meta.needs_recovery = true;
-                        }
                         if forked_ready {
                             meta.recover_from_playtime_dir = None;
+                        } else if let Some(prev_dir) = meta.recover_from_playtime_dir.take() {
+                            meta.playtime_dir = prev_dir;
+                            meta.recovery_generation = meta.recovery_generation.saturating_sub(1);
+                            meta.needs_recovery = true;
+                            turn.needs_recovery = true;
+                        }
+                        if turn.needs_recovery {
+                            meta.needs_recovery = true;
                         }
                         meta.updated_at = now_rfc3339();
                         let snapshot = meta.clone();
@@ -1394,6 +1422,35 @@ impl TurnStreamReducer {
                             }]));
                         }
                     }
+                    if tool_name.as_deref() == Some("survey_from_here") {
+                        let mut refs = Vec::new();
+                        let suffix = match (
+                            val["stops_completed"].as_u64(),
+                            val["stops_requested"].as_u64(),
+                        ) {
+                            (Some(done), Some(req)) => format!(" ({done}/{req} stops)"),
+                            _ => String::new(),
+                        };
+                        if let Some(sha) = val["panorama_sha256"].as_str() {
+                            refs.push(MouseImageRef {
+                                sha256: Some(sha.to_owned()),
+                                ext: "jpg",
+                                label: format!("360° Survey Panorama{suffix}"),
+                                fallback_snapshot: false,
+                            });
+                        }
+                        if let Some(sha) = val["depth_ring_sha256"].as_str() {
+                            refs.push(MouseImageRef {
+                                sha256: Some(sha.to_owned()),
+                                ext: "png",
+                                label: format!("360° Depth + LiDAR Ring{suffix}"),
+                                fallback_snapshot: false,
+                            });
+                        }
+                        if !refs.is_empty() {
+                            return Some(StreamHook::AttachMouseImages(refs));
+                        }
+                    }
                 }
                 None
             }
@@ -1584,7 +1641,7 @@ pub fn build_mouse_motion_proposal(
                 payload: json!({"endpoint": "/roam", "body": body}),
             })
         }
-        "move_path" | "navigate_to_viewpoint" | "goto" | "orbit_landmark" => Some(ProposalCard {
+        "move_path" | "navigate_to_viewpoint" | "goto" | "orbit_landmark" | "survey_from_here" => Some(ProposalCard {
             id,
             action: tool_name.to_owned(),
             label: format!("Proposed {tool_name}"),
@@ -2005,6 +2062,7 @@ fn run_playtime_chat_turn(
                     if let Some(StreamHook::AttachMouseImages(refs)) = hook {
                         for img_ref in refs {
                             let loaded = load_mouse_tool_image(
+                                notes_path.parent(),
                                 &playtime_session_dir,
                                 &img_ref,
                                 cfg.mouse.url.as_deref(),
@@ -2266,6 +2324,7 @@ fn resolve_held_model_lock(launcher: &Path, lock_name: &str) -> PathBuf {
 }
 
 fn load_mouse_tool_image(
+    notes_dir: Option<&Path>,
     playtime_session_dir: &Path,
     img_ref: &MouseImageRef,
     mouse_url: Option<&str>,
@@ -2274,14 +2333,23 @@ fn load_mouse_tool_image(
         && !sha.is_empty()
         && sha.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        let dir = playtime_session_dir.join("tool-images");
         let alt_ext = if img_ref.ext == "png" { "jpg" } else { "png" };
-        for ext in [img_ref.ext, alt_ext] {
-            let path = dir.join(format!("{sha}.{ext}"));
-            if let Ok(bytes) = fs::read(&path)
-                && !bytes.is_empty()
-            {
-                return Some((ext, bytes));
+        let mut search_dirs = Vec::with_capacity(2);
+        if let Some(dir) = notes_dir {
+            search_dirs.push(dir.join("tool-images"));
+        }
+        let pt_dir = playtime_session_dir.join("tool-images");
+        if !search_dirs.iter().any(|d| d == &pt_dir) {
+            search_dirs.push(pt_dir);
+        }
+        for dir in search_dirs {
+            for ext in [img_ref.ext, alt_ext] {
+                let path = dir.join(format!("{sha}.{ext}"));
+                if let Ok(bytes) = fs::read(&path)
+                    && !bytes.is_empty()
+                {
+                    return Some((ext, bytes));
+                }
             }
         }
     }
@@ -3085,6 +3153,220 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             e,
             ChatEvent::NotesUpdated { content, .. } if content.is_empty()
         )));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn survey_attaches_pano_and_depth_ring_and_loads_from_session_tool_images() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-survey".into(),
+                prompt: "Run a 360 survey".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::Armed,
+            Some(131_072),
+            75,
+        );
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"survey_from_here","arguments":{}}}}}}"#
+            )
+            .is_none());
+        let hook = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"stops_requested":6,"stops_completed":6,"panorama_sha256":"aabbcc11","depth_ring_sha256":"ddeeff22","low_hazards":[]}}}"#,
+        );
+        assert_eq!(
+            hook,
+            Some(StreamHook::AttachMouseImages(vec![
+                MouseImageRef {
+                    sha256: Some("aabbcc11".into()),
+                    ext: "jpg",
+                    label: "360° Survey Panorama (6/6 stops)".into(),
+                    fallback_snapshot: false,
+                },
+                MouseImageRef {
+                    sha256: Some("ddeeff22".into()),
+                    ext: "png",
+                    label: "360° Depth + LiDAR Ring (6/6 stops)".into(),
+                    fallback_snapshot: false,
+                },
+            ]))
+        );
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-tool-img-load"));
+        let session_dir = tmp.join("sess-1");
+        let playtime_dir = session_dir.join("playtime");
+        ensure_private_dir(&session_dir.join("tool-images")).unwrap();
+        ensure_private_dir(&playtime_dir.join("tool-images")).unwrap();
+        fs::write(session_dir.join("tool-images/aabbcc11.jpg"), b"pano-bytes").unwrap();
+        fs::write(
+            playtime_dir.join("tool-images/ddeeff22.png"),
+            b"legacy-ring-bytes",
+        )
+        .unwrap();
+
+        let (ext1, bytes1) = load_mouse_tool_image(
+            Some(&session_dir),
+            &playtime_dir,
+            &MouseImageRef {
+                sha256: Some("aabbcc11".into()),
+                ext: "jpg",
+                label: "pano".into(),
+                fallback_snapshot: false,
+            },
+            None,
+        )
+        .expect("should load image from session_dir/tool-images");
+        assert_eq!(ext1, "jpg");
+        assert_eq!(bytes1, b"pano-bytes");
+
+        let (ext2, bytes2) = load_mouse_tool_image(
+            Some(&session_dir),
+            &playtime_dir,
+            &MouseImageRef {
+                sha256: Some("ddeeff22".into()),
+                ext: "png",
+                label: "ring".into(),
+                fallback_snapshot: false,
+            },
+            None,
+        )
+        .expect("should fall back to playtime_dir/tool-images");
+        assert_eq!(ext2, "png");
+        assert_eq!(bytes2, b"legacy-ring-bytes");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mouse_sim_isolates_sessions_from_live_and_labels_config_view() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-sim-iso"));
+        let state_dir = tmp.join("state");
+        ensure_private_dir(&state_dir).unwrap();
+
+        let make_cfg = |sim: bool| RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                model_lock: tmp.join("lock.json"),
+                profile_label: "demo".into(),
+            },
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: state_dir.clone(),
+            mouse: MouseRunnerConfig {
+                url: (!sim).then(|| "http://mouse.local:7421".into()),
+                sim,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut live = PlaytimeRunner::start(make_cfg(false), Some(ctx.clone()));
+        let _ = live.poll(&ctx);
+        let live_meta = live.create_session(Some(MotionMode::ReadOnly)).unwrap();
+        assert!(
+            live.build_config_view()
+                .authority_note
+                .contains("Live rover")
+        );
+
+        let mut sim = PlaytimeRunner::start(make_cfg(true), Some(ctx.clone()));
+        let _ = sim.poll(&ctx);
+        assert!(
+            sim.sessions.is_empty(),
+            "sim launch must not auto-load live sessions"
+        );
+        let view = sim.build_config_view();
+        assert_eq!(view.title, "Mouse Sim Chat");
+        assert!(view.authority_note.contains("Simulated rover"));
+        assert!(!sim.sessions.iter().any(|s| s.id == live_meta.id));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_recovery_rolls_back_playtime_dir_and_keeps_needs_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-recover-fail"));
+        ensure_private_dir(&tmp).unwrap();
+        let fake_bin = tmp.join("fake-playtime-chat.sh");
+        fs::write(
+            &fake_bin,
+            "#!/usr/bin/env bash\necho 'playtime-chat: recovery requires the original model/workspace/settings' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lock_file = tmp.join("lock.json");
+        fs::write(&lock_file, b"{}").unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                model_lock: lock_file,
+                profile_label: "demo".into(),
+            },
+            playtime_chat_bin: fake_bin,
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let meta = runner.create_session(Some(MotionMode::Armed)).unwrap();
+        let sid = meta.id.clone();
+        let old_pt = runner.session_dir(&sid).join("playtime");
+        ensure_private_dir(&old_pt).unwrap();
+        fs::write(old_pt.join("head.json"), b"{}").unwrap();
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::RecoverSession {
+                session_id: sid.clone(),
+            },
+        );
+        let _ = runner.poll(&ctx);
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SendPrompt {
+                session_id: Some(sid.clone()),
+                prompt: "Retry".into(),
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished: Option<ChatTurn> = None;
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    finished = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let turn = finished.expect("failed recovery turn should finish");
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert!(turn.needs_recovery);
+        let updated = runner.sessions.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!(updated.playtime_dir, "playtime");
+        assert_eq!(updated.recovery_generation, 0);
+        assert!(updated.recover_from_playtime_dir.is_none());
+        assert!(updated.needs_recovery);
 
         let _ = fs::remove_dir_all(&tmp);
     }

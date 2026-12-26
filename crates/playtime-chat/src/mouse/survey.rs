@@ -705,6 +705,8 @@ impl MouseWorkspace {
         max_excursion_m = max_excursion_m.max(net_drift_m);
 
         let mut images = Vec::new();
+        let mut panorama_sha256 = None;
+        let mut depth_ring_sha256 = None;
         if !captured.is_empty() {
             let (pano_jpeg, pw, ph) = render_survey_panorama(&captured)?;
             let pano_label = format!(
@@ -721,6 +723,7 @@ impl MouseWorkspace {
                 Some(pano_label),
             )
             .map_err(|e| e.0)?;
+            panorama_sha256 = Some(pano_img.sha256.clone());
             self.save_tool_image(&pano_img.sha256, "jpg", &pano_jpeg);
             images.push(pano_img);
 
@@ -739,6 +742,7 @@ impl MouseWorkspace {
                     Some(ring_label),
                 )
                 .map_err(|e| e.0)?;
+                depth_ring_sha256 = Some(ring_img.sha256.clone());
                 self.save_tool_image(&ring_img.sha256, "png", &ring_png);
                 images.push(ring_img);
             }
@@ -798,6 +802,8 @@ impl MouseWorkspace {
             "end_pose": end_pose,
             "net_drift_m": (net_drift_m * 1000.0).round() / 1000.0,
             "max_excursion_m": (max_excursion_m * 1000.0).round() / 1000.0,
+            "panorama_sha256": panorama_sha256,
+            "depth_ring_sha256": depth_ring_sha256,
             "low_hazards": low_hazards,
             "stops": stops_json,
         });
@@ -858,6 +864,14 @@ mod tests {
                 assert_eq!(result["completed_full_circle"], true);
                 assert_eq!(result["returned_to_start"], true);
                 assert_eq!(images.len(), 2, "expected panorama JPEG + polar depth PNG");
+                assert_eq!(
+                    result["panorama_sha256"].as_str(),
+                    Some(images[0].sha256.as_str())
+                );
+                assert_eq!(
+                    result["depth_ring_sha256"].as_str(),
+                    Some(images[1].sha256.as_str())
+                );
                 assert_eq!(images[0].media_type, "image/jpeg");
                 assert_eq!(images[0].width, Some(976));
                 assert_eq!(images[0].height, Some(544));
