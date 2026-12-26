@@ -2090,10 +2090,113 @@ fn derive_session_title(prompt: &str) -> String {
     truncate_chars(first_line.trim(), 64)
 }
 
+/// Default private directory for persisted UI chat sessions
+/// (`~/.local/state/playtime-chat-ui`).
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".local/state/playtime-chat-ui")
+    } else {
+        PathBuf::from(".playtime-chat-ui")
+    }
+}
+
+/// Locate the `playtime-chat` binary from an explicit path, `PLAYTIME_CHAT_BIN`,
+/// a sibling next to the current executable or launcher, `~/.local/lib/playtime-chat`,
+/// or `PATH`.
+pub fn resolve_playtime_chat_bin(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    if let Ok(env_bin) = std::env::var("PLAYTIME_CHAT_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("playtime-chat");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let installed = PathBuf::from(home).join(".local/lib/playtime-chat/playtime-chat");
+        if installed.is_file() {
+            return installed;
+        }
+    }
+    PathBuf::from("playtime-chat")
+}
+
+/// Locate Playtime's `run-strata.py` hold launcher from an explicit path,
+/// `PLAYTIME_CHAT_LAUNCHER`, `~/.local/lib/playtime-chat/run-strata.py`, or a
+/// checkout's `scripts/chat/run-strata.py`.
+pub fn resolve_launcher(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!("launcher not found: {}", path.display()))
+        };
+    }
+    let mut candidates = Vec::new();
+    if let Ok(env_launcher) = std::env::var("PLAYTIME_CHAT_LAUNCHER") {
+        candidates.push(PathBuf::from(env_launcher));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/lib/playtime-chat/run-strata.py"));
+    }
+    candidates.push(PathBuf::from("scripts/chat/run-strata.py"));
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            candidates.push(anc.join("scripts/chat/run-strata.py"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            "could not find run-strata.py; pass --launcher /path/to/run-strata.py or install via scripts/install-chat-launcher.sh".to_owned()
+        })
+}
+
+/// Derive a compact display label from a reviewed `*.lock.json` path.
+pub fn derive_lock_label(lock_path: &Path) -> String {
+    lock_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|name| name.strip_suffix(".lock.json").unwrap_or(name).to_owned())
+        .unwrap_or_else(|| "playtime-model".into())
+}
+
 fn now_rfc3339() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_rfc3339(secs)
+}
+
+fn format_unix_rfc3339(unix_secs: u64) -> String {
+    // Civil date from Unix days (Howard Hinnant's algorithm, UTC).
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 fn new_unique_id(prefix: &str) -> String {
@@ -2428,5 +2531,12 @@ with open({marker:?}, "w") as f:
         }
         assert_eq!(fs::read_to_string(&release_marker).unwrap(), "release\n");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unix_rfc3339_formats_epoch_and_leap_dates() {
+        assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(format_unix_rfc3339(1_766_707_205), "2025-12-26T00:00:05Z");
     }
 }

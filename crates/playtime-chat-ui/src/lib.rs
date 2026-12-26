@@ -17,5 +17,8 @@ pub use model::{
     ProposalStatus, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
 };
 pub use panel::{ChatBackend, ChatCommand, ChatEvent, ChatPanel};
-pub use runner::{ChatPreset, MouseRunnerConfig, PlaytimeRunner, RunnerConfig};
+pub use runner::{
+    ChatPreset, EndpointSource, MouseRunnerConfig, PlaytimeRunner, RunnerConfig, default_state_dir,
+    derive_lock_label, resolve_launcher, resolve_playtime_chat_bin,
+};
 pub use theme::ChatTheme;

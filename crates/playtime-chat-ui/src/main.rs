@@ -2,13 +2,11 @@
 
 use clap::{Parser, ValueEnum};
 use playtime_chat_ui::{
-    ChatConfigView, ChatPanel, ChatPreset, ChatTheme, MotionMode, MouseRunnerConfig,
-    PlaytimeRunner, RunnerConfig, runner::EndpointSource,
+    ChatConfigView, ChatPanel, ChatPreset, ChatTheme, EndpointSource, MotionMode,
+    MouseRunnerConfig, PlaytimeRunner, RunnerConfig, default_state_dir, derive_lock_label,
+    resolve_launcher, resolve_playtime_chat_bin,
 };
-use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PresetArg {
@@ -136,69 +134,6 @@ impl eframe::App for ChatApp {
                 self.panel.show(ui, &mut self.runner);
             });
     }
-}
-
-fn default_state_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/state/playtime-chat-ui")
-    } else {
-        PathBuf::from(".playtime-chat-ui")
-    }
-}
-
-fn resolve_playtime_chat_bin(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("playtime-chat");
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let installed = PathBuf::from(home).join(".local/lib/playtime-chat/playtime-chat");
-        if installed.is_file() {
-            return installed;
-        }
-    }
-    PathBuf::from("playtime-chat")
-}
-
-fn resolve_launcher(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        return if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("launcher not found: {}", path.display()))
-        };
-    }
-    let mut candidates = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/lib/playtime-chat/run-strata.py"));
-    }
-    candidates.push(PathBuf::from("scripts/chat/run-strata.py"));
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            candidates.push(anc.join("scripts/chat/run-strata.py"));
-        }
-    }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            "could not find run-strata.py; pass --launcher /path/to/run-strata.py or install via scripts/install-chat-launcher.sh".to_owned()
-        })
-}
-
-fn derive_lock_label(lock_path: &Path) -> String {
-    lock_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|name| name.strip_suffix(".lock.json").unwrap_or(name).to_owned())
-        .unwrap_or_else(|| "playtime-model".into())
 }
 
 fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
