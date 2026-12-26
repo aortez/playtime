@@ -354,6 +354,8 @@ impl SimState {
             pan_deg: Some(self.pan_deg),
             camera_fov_deg: Some(FOV),
             trail: self.trail.clone(),
+            trail_headings_deg: Vec::new(),
+            trail_saved_to_disk: false,
             viewpoints,
             landmarks: self.pins.clone(),
         }

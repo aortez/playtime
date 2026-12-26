@@ -49,10 +49,19 @@ struct PiGrid {
     cells: String,
 }
 #[derive(Deserialize)]
+struct PiTrailPose {
+    x_m: f64,
+    y_m: f64,
+    #[serde(default)]
+    heading_deg: Option<f64>,
+}
+#[derive(Deserialize)]
 struct PiMap {
     revision: u64,
     pose: MapPose,
-    trail: Vec<Point>,
+    trail: Vec<PiTrailPose>,
+    #[serde(default)]
+    trail_saved_to_disk: Option<bool>,
     grid: PiGrid,
     landmarks: Vec<PiPin>,
 }
@@ -102,6 +111,12 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
             _ => Err("invalid occupancy cell"),
         })
         .collect::<std::result::Result<Vec<u8>, _>>()?;
+    let mut trail = Vec::with_capacity(m.trail.len());
+    let mut trail_headings_deg = Vec::with_capacity(m.trail.len());
+    for tp in m.trail {
+        trail.push(Point::new(tp.x_m, tp.y_m));
+        trail_headings_deg.push(tp.heading_deg.filter(|h| h.is_finite()));
+    }
     let map = SpatialMap {
         revision: m.revision,
         pose: m.pose,
@@ -113,7 +128,9 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         cols: g.cols,
         rows: g.rows,
         cells,
-        trail: m.trail,
+        trail,
+        trail_headings_deg,
+        trail_saved_to_disk: m.trail_saved_to_disk.unwrap_or(false),
         landmarks: m
             .landmarks
             .into_iter()
@@ -293,6 +310,165 @@ fn candidate_route(m: &SpatialMap, v: &Viewpoint) -> Result<Route> {
     Ok(Route::Path(points))
 }
 
+const MAX_ROUTE_WAYPOINTS: usize = 32;
+
+fn round_mm(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn round_tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn trail_pose_json(p: Point, heading_deg: Option<f64>) -> Value {
+    let mut obj = json!({
+        "x_m": round_mm(p.x_m),
+        "y_m": round_mm(p.y_m),
+    });
+    if let Some(h) = heading_deg.filter(|h| h.is_finite()) {
+        obj["heading_deg"] = json!(round_tenth(h));
+    }
+    obj
+}
+
+fn rdp_mark(pts: &[Point], start: usize, end: usize, eps: f64, keep: &mut [bool]) {
+    if end <= start + 1 {
+        return;
+    }
+    let a = pts[start];
+    let b = pts[end];
+    let mut best_idx = None;
+    let mut best_dist = eps;
+    for (idx, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+        let d = p.segment_distance(a, b);
+        if d > best_dist {
+            best_dist = d;
+            best_idx = Some(idx);
+        }
+    }
+    if let Some(split) = best_idx {
+        keep[split] = true;
+        rdp_mark(pts, start, split, eps, keep);
+        rdp_mark(pts, split, end, eps, keep);
+    }
+}
+
+/// Summarize an ordered world-frame trail into path statistics plus a bounded,
+/// corner-preserving ordered route (`<= 32` waypoints) so Mouse can describe
+/// or retrace where it has travelled without overflowing tool output limits.
+pub(super) fn summarize_trail(
+    trail: &[Point],
+    headings: &[Option<f64>],
+    saved_to_disk: bool,
+) -> Value {
+    let n = trail.len();
+    if n == 0 {
+        return json!({
+            "points": 0,
+            "length_m": 0.0,
+            "net_displacement_m": 0.0,
+            "max_excursion_m": 0.0,
+            "saved_to_disk": saved_to_disk,
+            "route": [],
+        });
+    }
+    let heading_at = |i: usize| headings.get(i).copied().flatten();
+    let start = trail[0];
+    let end = trail[n - 1];
+    let mut length_m = 0.0;
+    let mut max_excursion_m = 0.0_f64;
+    for (i, &p) in trail.iter().enumerate() {
+        if i > 0 {
+            length_m += trail[i - 1].distance(p);
+        }
+        max_excursion_m = max_excursion_m.max(start.distance(p));
+    }
+    let net_displacement_m = start.distance(end);
+
+    // Step 1: drop redundant stationary jitter unless heading changed >= 45 deg,
+    // always retaining start and end.
+    let mut filtered_idx = Vec::with_capacity(n.min(MAX_ROUTE_WAYPOINTS * 2));
+    filtered_idx.push(0usize);
+    for i in 1..n.saturating_sub(1) {
+        let prev = *filtered_idx.last().unwrap();
+        let moved = trail[prev].distance(trail[i]) >= 0.025;
+        let turned = match (heading_at(prev), heading_at(i)) {
+            (Some(a), Some(b)) => yaw_error(b, a).abs() >= 45.0,
+            _ => false,
+        };
+        if moved || turned {
+            filtered_idx.push(i);
+        }
+    }
+    if n > 1 {
+        filtered_idx.push(n - 1);
+    }
+
+    // Step 2: if still above MAX_ROUTE_WAYPOINTS, run adaptive RDP on XY geometry
+    // (falling back to uniform stride if mostly in-place turns).
+    let selected_idx: Vec<usize> = if filtered_idx.len() <= MAX_ROUTE_WAYPOINTS {
+        filtered_idx
+    } else {
+        let fpts: Vec<Point> = filtered_idx.iter().map(|&i| trail[i]).collect();
+        let mut chosen = None;
+        for eps in [0.03, 0.05, 0.08, 0.12, 0.18, 0.25, 0.40] {
+            let mut keep = vec![false; fpts.len()];
+            keep[0] = true;
+            keep[fpts.len() - 1] = true;
+            rdp_mark(&fpts, 0, fpts.len() - 1, eps, &mut keep);
+            let kept: Vec<usize> = keep
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &on)| on.then_some(filtered_idx[k]))
+                .collect();
+            if kept.len() <= MAX_ROUTE_WAYPOINTS {
+                chosen = Some(kept);
+                break;
+            }
+        }
+        match chosen {
+            // If mostly in-place rotation (RDP collapses to 2 points) while we have many
+            // distinct heading samples, keep evenly spaced samples so turns remain visible.
+            Some(kept) if kept.len() >= 3 || net_displacement_m >= 0.08 => kept,
+            _ => {
+                let mut evenly = Vec::with_capacity(MAX_ROUTE_WAYPOINTS);
+                let last = filtered_idx.len() - 1;
+                for slot in 0..MAX_ROUTE_WAYPOINTS {
+                    let pos =
+                        (slot * last + (MAX_ROUTE_WAYPOINTS - 1) / 2) / (MAX_ROUTE_WAYPOINTS - 1);
+                    let idx = filtered_idx[pos];
+                    if evenly.last().copied() != Some(idx) {
+                        evenly.push(idx);
+                    }
+                }
+                if evenly.last().copied() != Some(n - 1) {
+                    evenly.push(n - 1);
+                }
+                evenly
+            }
+        }
+    };
+
+    let route: Vec<Value> = selected_idx
+        .iter()
+        .map(|&i| trail_pose_json(trail[i], heading_at(i)))
+        .collect();
+    let mut out = json!({
+        "points": n,
+        "length_m": round_mm(length_m),
+        "net_displacement_m": round_mm(net_displacement_m),
+        "max_excursion_m": round_mm(max_excursion_m),
+        "saved_to_disk": saved_to_disk,
+        "start": trail_pose_json(start, heading_at(0)),
+        "end": trail_pose_json(end, heading_at(n - 1)),
+        "route": route,
+    });
+    if selected_idx.len() < n {
+        out["decimated_from"] = json!(n);
+    }
+    out
+}
+
 fn compact_space(m: &SpatialMap) -> Value {
     let mut views = Vec::new();
     for v in &m.viewpoints {
@@ -325,6 +501,7 @@ fn compact_space(m: &SpatialMap) -> Value {
         "camera_pan_deg":m.pan_deg,"approx_horizontal_fov_deg":m.camera_fov_deg,
         "viewpoints":views,"landmarks":&m.landmarks[..shown],"more_landmarks":m.landmarks.len()-shown,
         "trail_points":m.trail.len(),
+        "trail_summary":summarize_trail(&m.trail, &m.trail_headings_deg, m.trail_saved_to_disk),
         "orientation":"Image up is forward. World +X right, +Y forward at 0 deg. Clockwise positive."
     })
 }
@@ -444,6 +621,7 @@ impl MouseWorkspace {
                 | "goto"
                 | "orbit_landmark"
                 | "drive_around"
+                | "survey_from_here"
                 | "stop"
                 | "look"
                 | "panorama"
@@ -486,6 +664,10 @@ impl MouseWorkspace {
             "nudge_ticks",
             "path_splices",
             "dry_run",
+            "stops_completed",
+            "stops_requested",
+            "completed_full_circle",
+            "net_drift_m",
         ] {
             if let Some(v) = res.get(k) {
                 item[k] = v.clone();
@@ -513,6 +695,7 @@ impl MouseWorkspace {
             self.recent.pop_front();
         }
         self.recent.push_back(item);
+        self.save_experience();
     }
     pub(super) fn motion_veto(&self, v: &Value) -> Option<Value> {
         if self.motion_dispatched {

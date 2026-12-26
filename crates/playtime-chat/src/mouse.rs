@@ -201,6 +201,7 @@ impl MouseWorkspace {
                 (MouseTarget::Simulated(cfg), None, Some(state))
             }
         };
+        let recent = load_persisted_experience(&notes_path);
         Ok(Self {
             target,
             http,
@@ -209,7 +210,7 @@ impl MouseWorkspace {
             notes_path,
             motion_dispatched: false,
             mission: String::new(),
-            recent: Default::default(),
+            recent,
             offered: None,
         })
     }
@@ -531,22 +532,16 @@ impl MouseWorkspace {
                 if let (Some(tl), Some(tr)) = (ticks_l, ticks_r) {
                     out["encoder_ticks"] = json!({"left": tl, "right": tr});
                 }
-                if let Some(step) = status["motion"]["last_step"].as_object() {
-                    let mut summary = json!({
-                        "step_id": step.get("step_id"),
-                        "move_spec": step.get("move_spec"),
-                        "stop_reason": step.get("stop_reason"),
-                        "travel_cm": step.get("travel_cm"),
-                        "gyro_deg": step.get("gyro_deg"),
-                        "duration_ms": step.get("duration_ms"),
-                        "settled_at_rest": step.get("settled_at_rest"),
-                    });
-                    if let Some(obj) = summary.as_object_mut() {
-                        obj.retain(|_, v| !v.is_null());
-                    }
-                    if !summary.as_object().is_none_or(serde_json::Map::is_empty) {
-                        out["last_step"] = summary;
-                    }
+                if let Some(step) = status["motion"]["last_step"].as_object()
+                    && let Some(summary) = compact_step_summary(step)
+                {
+                    out["last_step"] = summary;
+                }
+                if let Some(recent_steps) = compact_recent_steps(&status["motion"]) {
+                    out["recent_steps"] = recent_steps;
+                }
+                if let Some(world) = status.get("world").filter(|v| v.is_object()) {
+                    out["world"] = world.clone();
                 }
                 if let Some(roam) = status["motion"]["roam"].as_object() {
                     let mut summary = json!({
@@ -654,6 +649,25 @@ impl MouseWorkspace {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())?;
         Some(parent.join("mouse-vitals-state.json"))
+    }
+
+    fn experience_state_path(&self) -> Option<PathBuf> {
+        experience_path_for_notes(&self.notes_path)
+    }
+
+    pub(super) fn save_experience(&self) {
+        let Some(path) = self.experience_state_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let items: Vec<&Value> = self.recent.iter().collect();
+        if let Ok(bytes) = serde_json::to_vec(&items) {
+            let _ = write_atomic(&path, &bytes);
+        }
     }
 
     pub(super) fn save_tool_image(&self, sha256: &str, ext: &str, bytes: &[u8]) {
@@ -1068,6 +1082,12 @@ impl MouseWorkspace {
                         out[k] = v.clone();
                     }
                 }
+                if let Some(recent_steps) = compact_recent_steps(&status["motion"]) {
+                    out["recent_steps"] = recent_steps;
+                }
+                if let Some(world) = status.get("world").filter(|v| v.is_object()) {
+                    out["world"] = world.clone();
+                }
                 Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
@@ -1083,6 +1103,7 @@ impl MouseWorkspace {
                 "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
                 "steps_executed": sim.steps_executed,
                 "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
+                "trail_summary": spatial::summarize_trail(&sim.trail, &[], false),
             })),
             _ => Err("inconsistent mouse workspace state".into()),
         }
@@ -1624,6 +1645,65 @@ struct VitalsMotionSnapshot {
     last_step_id: Option<u64>,
     roam_id: Option<u64>,
     roam_distance_m: Option<f64>,
+}
+
+fn experience_path_for_notes(notes_path: &Path) -> Option<PathBuf> {
+    let parent = notes_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    Some(parent.join("mouse-experience.json"))
+}
+
+fn load_persisted_experience(notes_path: &Path) -> std::collections::VecDeque<Value> {
+    let Some(path) = experience_path_for_notes(notes_path) else {
+        return Default::default();
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return Default::default();
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
+        return Default::default();
+    };
+    let skip = items.len().saturating_sub(8);
+    items.into_iter().skip(skip).collect()
+}
+
+fn compact_step_summary(step: &serde_json::Map<String, Value>) -> Option<Value> {
+    let mut summary = json!({
+        "step_id": step.get("step_id"),
+        "move_spec": step.get("move_spec").or_else(|| step.get("move")),
+        "stop_reason": step.get("stop_reason"),
+        "travel_cm": step.get("travel_cm"),
+        "gyro_deg": step.get("gyro_deg"),
+        "duration_ms": step.get("duration_ms"),
+        "settled_at_rest": step.get("settled_at_rest").or_else(|| step.get("settled")),
+        "final_heading_error_deg": step.get("final_heading_error_deg"),
+        "nudge_ticks": step.get("nudge_ticks"),
+        "path_splices": step.get("path_splices"),
+        "veto_detail": step.get("veto_detail"),
+        "replaced_by_step_id": step.get("replaced_by_step_id"),
+        "start_pose": step.get("start_pose"),
+        "end_pose": step.get("end_pose"),
+    });
+    if let Some(obj) = summary.as_object_mut() {
+        obj.retain(|_, v| !v.is_null());
+        if obj.is_empty() {
+            return None;
+        }
+    }
+    Some(summary)
+}
+
+fn compact_recent_steps(motion: &Value) -> Option<Value> {
+    let arr = motion.get("recent_steps")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let skip = arr.len().saturating_sub(32);
+    let items: Vec<Value> = arr
+        .iter()
+        .skip(skip)
+        .filter_map(|v| v.as_object().and_then(compact_step_summary))
+        .collect();
+    (!items.is_empty()).then_some(Value::Array(items))
 }
 
 impl VitalsMotionSnapshot {
