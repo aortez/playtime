@@ -1107,6 +1107,7 @@ impl<I: IdSource> Controller<I> {
             context_reserve,
         };
         let mut recorded = json!(request);
+        crate::media::redact_recorded_messages(&mut recorded["messages"]);
         if self.config.memento.is_none() {
             recorded.as_object_mut().unwrap().remove("handoff");
             recorded["purpose"] = json!(request.purpose);

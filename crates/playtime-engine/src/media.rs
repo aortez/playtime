@@ -173,6 +173,30 @@ impl ImageAttachment {
     }
 }
 
+/// Replace raw `data_base64` image payloads inside recorded `model_request`
+/// messages with `base64_bytes`, matching [`ImageAttachment::metadata_json`]
+/// so multimodal conversations do not grow event logs quadratically.
+pub fn redact_recorded_messages(messages: &mut Value) {
+    let Some(list) = messages.as_array_mut() else {
+        return;
+    };
+    for msg in list {
+        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(Value::String(raw)) = obj.remove("data_base64")
+            {
+                obj.insert("base64_bytes".into(), json!(raw.len()));
+            }
+        }
+    }
+}
+
 pub fn validate_images(images: &[ImageAttachment]) -> Result<(), InvalidValue> {
     if images.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(InvalidValue("message exceeds maximum image attachments"));
@@ -413,5 +437,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redact_recorded_messages_strips_base64_and_keeps_metadata() {
+        let img = ImageAttachment::from_bytes(
+            "image/png",
+            b"\x89PNG\r\n\x1a\ntest-map",
+            Some(1024),
+            Some(800),
+            Some("Mouse map".into()),
+        )
+        .unwrap();
+        let expected_b64_len = img.data_base64.len();
+        let mut msgs = json!([
+            {"role": "system", "content": "You are Mouse."},
+            {"role": "tool", "content": [
+                {"type": "text", "text": "{\"ok\":true}"},
+                img.to_content_part()
+            ]}
+        ]);
+        redact_recorded_messages(&mut msgs);
+        let part = &msgs[1]["content"][1];
+        assert_eq!(part["type"], "image");
+        assert!(part.get("data_base64").is_none());
+        assert_eq!(part["base64_bytes"], expected_b64_len);
+        assert_eq!(part["sha256"], img.sha256);
+        assert_eq!(part["width"], 1024);
+        assert_eq!(part["height"], 800);
+        assert_eq!(part["label"], "Mouse map");
+        assert_eq!(msgs[0]["content"], "You are Mouse.");
     }
 }
