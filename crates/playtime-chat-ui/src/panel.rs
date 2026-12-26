@@ -1096,7 +1096,7 @@ mod tests {
         let mut cfg = ChatConfigView {
             title: "Mouse Chat".into(),
             assistant_name: "Mouse".into(),
-            profile_label: Some("mario-glimmer15-q4xl-vl".into()),
+            profile_label: Some("mario-glimmer15-q4xl-vl-3090".into()),
             authority_note: "Read-only by default. Moves wait for Confirm & Run.".into(),
             motion_mode: Some(MotionMode::ReadOnly),
             emergency_stop_available: true,

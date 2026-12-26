@@ -38,7 +38,7 @@
 ```sh
 cargo run --locked --release -p playtime-chat-ui -- \
   --preset mouse \
-  --profile mario-glimmer15-q4xl-vl \
+  --profile mario-glimmer15-q4xl-vl-3090 \
   --mouse-url http://mouse.local:7421
 ```
 
@@ -52,7 +52,7 @@ window close.
 cargo run --locked --release -p playtime-chat-ui -- \
   --preset mouse --mouse-sim \
   --endpoint http://127.0.0.1:8092/v1 \
-  --model-lock models/mario-llama-glimmer15-q4xl-vl-v1.lock.json
+  --model-lock models/mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json
 ```
 
 ### 3. Offline UI preview (no model server)

@@ -39,7 +39,7 @@ struct Args {
     #[arg(long, value_enum)]
     preset: Option<PresetArg>,
 
-    /// Managed launcher profile to hold via run-strata.py (e.g. mario-glimmer15-q4xl-vl).
+    /// Managed launcher profile to hold via run-strata.py (e.g. mario-glimmer15-q4xl-vl-3090).
     #[arg(long, conflicts_with_all = ["endpoint", "demo"])]
     profile: Option<String>,
 
