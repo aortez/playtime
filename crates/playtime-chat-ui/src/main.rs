@@ -202,7 +202,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let window_title = format!("Playtime — {}", config.preset.display_title());
+    let window_title = if config.preset == ChatPreset::Mouse && config.mouse.sim {
+        "Playtime — Mouse Sim Chat".to_owned()
+    } else {
+        format!("Playtime — {}", config.preset.display_title())
+    };
     let res = eframe::run_native(
         &window_title,
         eframe::NativeOptions {
