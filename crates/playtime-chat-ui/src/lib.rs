@@ -13,8 +13,9 @@ pub mod runner;
 pub mod theme;
 
 pub use model::{
-    ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
-    ProposalStatus, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+    ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
+    MouseSpatialAnnotation, ProposalCard, ProposalStatus, SurveyStopAnnotation, ToolStatus,
+    ToolTrace, TurnImage, TurnStatus, TurnUsage,
 };
 pub use panel::{ChatBackend, ChatCommand, ChatEvent, ChatPanel};
 pub use runner::{
