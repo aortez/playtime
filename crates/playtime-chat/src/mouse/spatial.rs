@@ -1002,8 +1002,21 @@ impl MouseWorkspace {
         {
             return Err("cannot erase or move a keep-out by reusing its name".into());
         }
+        let kind = match args.get("kind").and_then(Value::as_str).map(str::trim) {
+            Some(k) if !k.is_empty() && k.len() <= 32 && !k.chars().any(char::is_control) => {
+                k.to_owned()
+            }
+            Some(_) => return Err("kind must be 1..=32 non-control characters".into()),
+            None => {
+                if low {
+                    "low_obstacle".to_owned()
+                } else {
+                    "visual".to_owned()
+                }
+            }
+        };
         let payload = json!({"name":name,"x_m":pos.x_m,"y_m":pos.y_m,"radius_m":radius,"low_obstacle":low,
-            "kind":if low{"low_obstacle"}else{"visual"},
+            "kind":kind,
             "note":args["note"].as_str().unwrap_or("").chars().take(240).collect::<String>()});
         let result = if let Some(sim) = &mut self.sim {
             if let Some(p) = sim
@@ -1121,15 +1134,32 @@ impl MouseWorkspace {
                 Some(s)
             }
         };
+        let max_legs = match args.get("max_legs") {
+            None => 4usize,
+            Some(v) => {
+                let n = v.as_u64().ok_or("max_legs must be an integer in 1..=6")?;
+                if !(1..=6).contains(&n) {
+                    return Err("max_legs must be in 1..=6".into());
+                }
+                n as usize
+            }
+        };
 
         let has_world = !args["x_m"].is_null() || !args["y_m"].is_null();
         let has_local = !args["dx_m"].is_null() || !args["dy_m"].is_null();
         let has_landmark = !args["landmark"].is_null();
-        let target_kinds =
-            usize::from(has_world) + usize::from(has_local) + usize::from(has_landmark);
+        let has_target = !args["target"].is_null();
+        let target_kinds = usize::from(has_world)
+            + usize::from(has_local)
+            + usize::from(has_landmark)
+            + usize::from(has_target);
         if target_kinds != 1 {
-            return Err("provide exactly one target: (x_m, y_m), (dx_m, dy_m), or landmark".into());
+            return Err(
+                "provide exactly one target: (x_m, y_m), (dx_m, dy_m), landmark, or target=\"start\""
+                    .into(),
+            );
         }
+        let follow_trail = parse_opt_bool(args, "follow_trail", has_target)?;
 
         let mut payload = json!({
             "dry_run": dry_run,
@@ -1143,8 +1173,15 @@ impl MouseWorkspace {
             World(Point),
             Local(f64, f64),
             Landmark(String),
+            Start,
         }
-        let target = if has_world {
+        let target = if has_target {
+            let t = args["target"].as_str().ok_or("target must be \"start\"")?;
+            if t != "start" {
+                return Err("target must be \"start\"".into());
+            }
+            GotoTarget::Start
+        } else if has_world {
             let x = args["x_m"].as_f64().ok_or("x_m must be finite")?;
             let y = args["y_m"].as_f64().ok_or("y_m must be finite")?;
             if !x.is_finite() || !y.is_finite() {
@@ -1173,6 +1210,57 @@ impl MouseWorkspace {
             GotoTarget::Landmark(name)
         };
 
+        if follow_trail || matches!(target, GotoTarget::Start) {
+            let explicit_goal = match &target {
+                GotoTarget::Start => None,
+                GotoTarget::World(pt) => Some((*pt, standoff_m.unwrap_or(0.0))),
+                GotoTarget::Local(dx, dy) => {
+                    let scene = self.get_scene(deadline, cancel.clone()).await?;
+                    Some((scene.pose.world(*dx, *dy), standoff_m.unwrap_or(0.0)))
+                }
+                GotoTarget::Landmark(name) => {
+                    let scene = self.get_scene(deadline, cancel.clone()).await?;
+                    let Some(pin) = scene
+                        .landmarks
+                        .iter()
+                        .find(|p| p.label.eq_ignore_ascii_case(name))
+                    else {
+                        return Ok(
+                            json!({"ok":false,"vetoed":true,"reason":"unknown_landmark","landmark":name}),
+                        );
+                    };
+                    let default_standoff = pin.radius_m + CLEARANCE + KEEP_OUT_MARGIN + 0.03;
+                    Some((pin.position, standoff_m.unwrap_or(default_standoff)))
+                }
+            };
+            if follow_trail {
+                return self
+                    .retrace_trail_goto(
+                        explicit_goal,
+                        standoff_m.unwrap_or(0.0),
+                        max_legs,
+                        dry_run,
+                        deadline,
+                        cancel,
+                    )
+                    .await;
+            }
+            // target == "start" with explicit follow_trail == false -> direct goto to trail[0].
+            let scene = self.get_scene(deadline, cancel.clone()).await?;
+            let Some(&origin) = scene.trail.first() else {
+                return Ok(veto("no_trail_available"));
+            };
+            payload["x_m"] = json!(origin.x_m);
+            payload["y_m"] = json!(origin.y_m);
+            let mut next_args = args.clone();
+            if let Some(obj) = next_args.as_object_mut() {
+                obj.remove("target");
+                obj.insert("x_m".into(), json!(origin.x_m));
+                obj.insert("y_m".into(), json!(origin.y_m));
+            }
+            return Box::pin(self.goto_tool(&next_args, deadline, cancel)).await;
+        }
+
         if !dry_run {
             if !self.allow_motion {
                 return Ok(veto("motion_disabled"));
@@ -1200,6 +1288,7 @@ impl MouseWorkspace {
                     let default_standoff = pin.radius_m + CLEARANCE + KEEP_OUT_MARGIN + 0.03;
                     (pin.position, standoff_m.unwrap_or(default_standoff))
                 }
+                GotoTarget::Start => unreachable!("handled above"),
             };
             let goal = if eff_standoff > 0.02 {
                 let d = sim.pose.position.distance(raw_goal);
@@ -1260,6 +1349,180 @@ impl MouseWorkspace {
         self.offered = None;
         self.dispatch_motion("/goto", payload, replan_on_veto, deadline, cancel)
             .await
+    }
+
+    async fn retrace_trail_goto(
+        &mut self,
+        explicit_goal: Option<(Point, f64)>,
+        default_standoff_m: f64,
+        max_legs: usize,
+        dry_run: bool,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let initial_scene = self.get_scene(deadline, cancel.clone()).await?;
+        if initial_scene.trail.is_empty() {
+            return Ok(veto("no_trail_available"));
+        }
+        let (raw_goal, eff_standoff) = match explicit_goal {
+            Some(pair) => pair,
+            None => (initial_scene.trail[0], default_standoff_m),
+        };
+        if initial_scene.pose.position.distance(raw_goal) <= eff_standoff.max(0.08) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "trail_retrace",
+                "dry_run": dry_run,
+                "arrived": true,
+                "already_at_goal": true,
+                "legs_completed": 0,
+                "legs_planned": 0,
+                "distance_m": 0.0,
+                "remaining_m": round_mm(initial_scene.pose.position.distance(raw_goal)),
+                "pose": initial_scene.pose,
+            }));
+        }
+
+        let TrailLegPlan {
+            legs,
+            waypoints: full_waypoints,
+            total_length_m,
+            truncated,
+        } = match plan_trail_legs(
+            initial_scene.pose.position,
+            &initial_scene.trail,
+            explicit_goal.map(|(p, _)| p),
+            eff_standoff,
+            max_legs,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => return Ok(veto(reason)),
+        };
+
+        let world_waypoints_json: Vec<[f64; 2]> = full_waypoints
+            .iter()
+            .map(|p| [round_mm(p.x_m), round_mm(p.y_m)])
+            .collect();
+        let final_goal = full_waypoints.last().copied().unwrap_or(raw_goal);
+        let plan_json = json!({
+            "goal_world": [round_mm(final_goal.x_m), round_mm(final_goal.y_m)],
+            "world_waypoints": world_waypoints_json,
+            "total_length_m": round_mm(total_length_m),
+            "legs": legs.len(),
+            "truncated": truncated,
+        });
+
+        if dry_run {
+            let source = if self.sim.is_some() {
+                "simulated"
+            } else {
+                "live"
+            };
+            return Ok(json!({
+                "ok": true,
+                "mode": "trail_retrace",
+                "dry_run": true,
+                "source": source,
+                "legs_planned": legs.len(),
+                "total_length_m": round_mm(total_length_m),
+                "truncated": truncated,
+                "plan": plan_json,
+            }));
+        }
+
+        if !self.allow_motion {
+            return Ok(veto("motion_disabled"));
+        }
+
+        let mut legs_completed = 0usize;
+        let mut distance_m = 0.0_f64;
+        let mut aborted_reason: Option<String> = None;
+        let mut last_pose = initial_scene.pose;
+
+        for leg_world in &legs {
+            if cancel.is_cancelled() || deadline <= Instant::now() {
+                aborted_reason = Some("cancelled_or_deadline".into());
+                break;
+            }
+            let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+            if let Some(v) = self.motion_veto(&body) {
+                aborted_reason = Some(v["reason"].as_str().unwrap_or("motion_vetoed").to_owned());
+                break;
+            }
+            let map = self.get_scene(deadline, cancel.clone()).await?;
+            last_pose = map.pose;
+            if let Some(pin) = map.blocking_pin(leg_world, CLEARANCE + KEEP_OUT_MARGIN) {
+                aborted_reason = Some(format!("obstacle_veto:{}", pin.label));
+                break;
+            }
+            let local_pts = world_leg_to_local_waypoints(map.pose, leg_world);
+            if local_pts.is_empty() {
+                continue;
+            }
+            self.offered = None;
+            let step_res = if let Some(sim) = &mut self.sim {
+                sim.follow(leg_world)
+            } else {
+                match self
+                    .dispatch_motion(
+                        "/path",
+                        json!({"waypoints": local_pts}),
+                        false,
+                        deadline,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        aborted_reason = Some(err.to_string());
+                        break;
+                    }
+                }
+            };
+            if let Some(cm) = step_res["travel_cm"].as_f64().filter(|v| v.is_finite()) {
+                distance_m += cm / 100.0;
+            }
+            let ok = step_res["ok"].as_bool().unwrap_or(false);
+            let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
+            if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
+                aborted_reason = Some(
+                    step_res["stop_reason"]
+                        .as_str()
+                        .or_else(|| step_res["reason"].as_str())
+                        .or_else(|| step_res["error"].as_str())
+                        .unwrap_or("leg_failed")
+                        .to_owned(),
+                );
+                break;
+            }
+            legs_completed += 1;
+            if let Ok(after) = self.get_scene(deadline, cancel.clone()).await {
+                last_pose = after.pose;
+            }
+        }
+
+        let remaining_m = last_pose.position.distance(final_goal);
+        let arrived = aborted_reason.is_none() && !truncated && remaining_m <= 0.16;
+        let source = if self.sim.is_some() {
+            "simulated"
+        } else {
+            "live"
+        };
+        Ok(json!({
+            "ok": aborted_reason.is_none(),
+            "mode": "trail_retrace",
+            "source": source,
+            "arrived": arrived,
+            "legs_completed": legs_completed,
+            "legs_planned": legs.len(),
+            "truncated": truncated,
+            "distance_m": round_mm(distance_m),
+            "remaining_m": round_mm(remaining_m),
+            "aborted_reason": aborted_reason,
+            "pose": last_pose,
+            "plan": plan_json,
+        }))
     }
 
     pub(super) async fn orbit_tool(
@@ -1647,4 +1910,207 @@ impl MouseWorkspace {
             );
         }
     }
+}
+
+struct TrailLegPlan {
+    legs: Vec<Vec<Point>>,
+    waypoints: Vec<Point>,
+    total_length_m: f64,
+    truncated: bool,
+}
+
+/// Build bounded, single-step-safe backtrack legs along a previously driven trail.
+fn plan_trail_legs(
+    current_pos: Point,
+    trail: &[Point],
+    explicit_goal: Option<Point>,
+    standoff_m: f64,
+    max_legs: usize,
+) -> std::result::Result<TrailLegPlan, &'static str> {
+    if trail.is_empty() {
+        return Err("no_trail_available");
+    }
+    let nearest_idx = |pt: Point| -> (usize, f64) {
+        trail
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (i, p.distance(pt)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+    };
+    let (cur_idx, cur_dist) = nearest_idx(current_pos);
+    if cur_dist > 0.75 {
+        return Err("pose_far_from_trail");
+    }
+    let (goal_idx, tail_goal) = match explicit_goal {
+        None => (0usize, trail[0]),
+        Some(goal) => {
+            let (idx, d) = nearest_idx(goal);
+            if d > 0.75 {
+                return Err("goal_not_near_trail");
+            }
+            (idx, goal)
+        }
+    };
+
+    // Walk along trail indices from cur_idx toward goal_idx.
+    let mut raw = Vec::new();
+    if cur_idx >= goal_idx {
+        for &p in trail[goal_idx..=cur_idx].iter().rev() {
+            raw.push(p);
+        }
+    } else {
+        for &p in &trail[cur_idx..=goal_idx] {
+            raw.push(p);
+        }
+    }
+    if raw
+        .last()
+        .is_none_or(|last| last.distance(tail_goal) >= 0.05)
+    {
+        raw.push(tail_goal);
+    }
+
+    // Trim end by standoff_m if requested.
+    if standoff_m > 0.02 {
+        while raw.len() > 1 {
+            let last = *raw.last().unwrap();
+            if last.distance(tail_goal) >= standoff_m {
+                break;
+            }
+            let prev = raw[raw.len() - 2];
+            if prev.distance(tail_goal) >= standoff_m {
+                let d_prev = prev.distance(tail_goal);
+                let d_last = last.distance(tail_goal);
+                let span = (d_prev - d_last).max(1e-6);
+                let t = ((d_prev - standoff_m) / span).clamp(0.0, 1.0);
+                *raw.last_mut().unwrap() = Point::new(
+                    prev.x_m + (last.x_m - prev.x_m) * t,
+                    prev.y_m + (last.y_m - prev.y_m) * t,
+                );
+                break;
+            }
+            raw.pop();
+        }
+    }
+
+    // Simplify breadcrumbs while keeping >= 0.08 m spacing and corners.
+    let mut crumbs: Vec<Point> = Vec::new();
+    let mut anchor = current_pos;
+    for (idx, &pt) in raw.iter().enumerate() {
+        let is_last = idx + 1 == raw.len();
+        let d = anchor.distance(pt);
+        if d >= 0.08 || (is_last && d >= 0.055) {
+            crumbs.push(pt);
+            anchor = pt;
+        }
+    }
+    if crumbs.is_empty() {
+        return Err("already_within_standoff");
+    }
+
+    // Subdivide any unusually long gap (> 0.95 m) so every leg stays within single-step radius.
+    let mut subdivided = Vec::with_capacity(crumbs.len());
+    let mut prev = current_pos;
+    for pt in crumbs {
+        let d = prev.distance(pt);
+        if d > 0.95 {
+            let steps = (d / 0.85).ceil() as usize;
+            for k in 1..=steps {
+                let t = k as f64 / steps as f64;
+                subdivided.push(Point::new(
+                    prev.x_m + (pt.x_m - prev.x_m) * t,
+                    prev.y_m + (pt.y_m - prev.y_m) * t,
+                ));
+            }
+        } else {
+            subdivided.push(pt);
+        }
+        prev = pt;
+    }
+
+    // Group into <= max_legs bounded legs respecting single-step limits (<= 1.05 m radius,
+    // <= 1.95 m total leg length, <= 8 waypoints per leg).
+    const MAX_LEG_RADIUS_M: f64 = 1.05;
+    const MAX_LEG_LEN_M: f64 = 1.95;
+    const MAX_LEG_PTS: usize = 8;
+
+    let mut legs: Vec<Vec<Point>> = Vec::new();
+    let mut leg_origin = current_pos;
+    let mut cur_leg: Vec<Point> = Vec::new();
+    let mut cur_leg_len = 0.0_f64;
+    let mut cur_prev = current_pos;
+    let mut truncated = false;
+
+    for pt in subdivided {
+        let seg = cur_prev.distance(pt);
+        if seg < 0.055 {
+            continue;
+        }
+        let rad = leg_origin.distance(pt);
+        let fits = rad <= MAX_LEG_RADIUS_M
+            && cur_leg_len + seg <= MAX_LEG_LEN_M
+            && cur_leg.len() < MAX_LEG_PTS;
+        if !fits && !cur_leg.is_empty() {
+            legs.push(std::mem::take(&mut cur_leg));
+            if legs.len() >= max_legs {
+                truncated = true;
+                break;
+            }
+            leg_origin = cur_prev;
+            cur_leg_len = 0.0;
+        }
+        let seg_now = cur_prev.distance(pt);
+        cur_leg.push(pt);
+        cur_leg_len += seg_now;
+        cur_prev = pt;
+    }
+    if !cur_leg.is_empty() {
+        if legs.len() < max_legs {
+            legs.push(cur_leg);
+        } else {
+            truncated = true;
+        }
+    }
+    if legs.is_empty() {
+        return Err("already_within_standoff");
+    }
+
+    let mut flat = Vec::new();
+    let mut total_m = 0.0;
+    let mut p_prev = current_pos;
+    for leg in &legs {
+        for &p in leg {
+            total_m += p_prev.distance(p);
+            p_prev = p;
+            flat.push(p);
+        }
+    }
+    Ok(TrailLegPlan {
+        legs,
+        waypoints: flat,
+        total_length_m: total_m,
+        truncated,
+    })
+}
+
+fn world_leg_to_local_waypoints(pose: MapPose, leg_world: &[Point]) -> Vec<Waypoint> {
+    let mut out = Vec::with_capacity(leg_world.len());
+    let mut prev = (0.0_f64, 0.0_f64);
+    for &p in leg_world {
+        let (dx_m, dy_m) = pose.local(p);
+        if !dx_m.is_finite() || !dy_m.is_finite() {
+            continue;
+        }
+        let seg = (dx_m - prev.0).hypot(dy_m - prev.1);
+        let rad = dx_m.hypot(dy_m);
+        if seg >= 0.055 && rad <= 1.18 && out.len() < 12 {
+            out.push(Waypoint {
+                dx_m: round_mm(dx_m),
+                dy_m: round_mm(dy_m),
+            });
+            prev = (dx_m, dy_m);
+        }
+    }
+    out
 }

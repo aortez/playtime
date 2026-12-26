@@ -205,6 +205,10 @@
           "low_obstacle": {
             "type": "boolean"
           },
+          "kind": {
+            "type": "string",
+            "maxLength": 32
+          },
           "note": {
             "type": "string",
             "maxLength": 240
@@ -306,7 +310,7 @@
     "type": "function",
     "function": {
       "name": "goto",
-      "description": "Pi clearance planner route to (x_m,y_m), (dx_m,dy_m), or landmark. dry_run=true previews.",
+      "description": "Route to (x_m,y_m), (dx_m,dy_m), landmark, or target=\"start\" (trail backtrack). dry_run previews.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -324,6 +328,20 @@
           },
           "landmark": {
             "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "start"
+            ]
+          },
+          "follow_trail": {
+            "type": "boolean"
+          },
+          "max_legs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 6
           },
           "standoff_m": {
             "type": "number",
@@ -378,7 +396,7 @@
     "type": "function",
     "function": {
       "name": "drive_around",
-      "description": "Bounded onboard roam (POST /roam) under Reflex. Needs armed, untethered, idle.",
+      "description": "Bounded roam (POST /roam) under Reflex. Needs armed, untethered, idle.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -387,14 +405,12 @@
             "enum": [
               "cruise",
               "explore"
-            ],
-            "description": "cruise (default) or explore."
+            ]
           },
           "duration_s": {
             "type": "number",
             "minimum": 3,
-            "maximum": 45,
-            "description": "Max seconds (default 20)."
+            "maximum": 45
           },
           "max_distance_m": {
             "type": "number",
@@ -420,15 +436,14 @@
     "type": "function",
     "function": {
       "name": "survey_from_here",
-      "description": "360-deg in-place survey (default 6x60 deg): camera pano + 8x8 ToF depth ring. Needs armed, untethered, idle.",
+      "description": "360-deg in-place survey (6x60 deg): pano + ToF depth ring. Needs armed, untethered, idle.",
       "parameters": {
         "type": "object",
         "properties": {
           "stops": {
             "type": "integer",
             "minimum": 2,
-            "maximum": 8,
-            "description": "Headings (default 6)."
+            "maximum": 8
           },
           "clockwise": {
             "type": "boolean"
