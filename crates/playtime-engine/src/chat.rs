@@ -149,6 +149,9 @@ impl ConversationConfig {
                 .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
             || saved.history.compactions >= saved.next_sequence
             || saved
+                .calibration
+                .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
+            || saved
                 .next_sequence
                 .checked_add(self.execution.limits.log_bytes.get())
                 .and_then(|n| n.checked_add(65536))

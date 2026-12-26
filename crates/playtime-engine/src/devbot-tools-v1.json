@@ -15,13 +15,17 @@
     "type": "function",
     "function": {
       "name": "devbot_goals",
-      "description": "List project goals (active, proposed, paused, achieved, declined) with priorities, rationale, success criteria, measurement plans, and recent goal results.",
+      "description": "List compact summaries of project goals (active first by priority, then proposed and paused) with truncated rationale/notes and latest results, or pass goal_id to inspect one goal in full.",
       "parameters": {
         "type": "object",
         "properties": {
           "include_all": {
             "type": "boolean",
-            "description": "Include achieved, declined, and superseded goals (default false)."
+            "description": "Include achieved, declined, and superseded goals in list mode (default false)."
+          },
+          "goal_id": {
+            "type": "string",
+            "description": "Optional goal UUID to inspect one goal in full (complete rationale, criteria, measurement plan, operator_note, and recent result history)."
           }
         },
         "additionalProperties": false
@@ -32,7 +36,7 @@
     "type": "function",
     "function": {
       "name": "devbot_appraisals",
-      "description": "Read retained read-only state appraisals against the mission document, including verified capabilities, gaps, and per-goal assessments.",
+      "description": "Read retained read-only state appraisals against the mission document (newest first), including verified capabilities, gaps, and per-goal assessments.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -40,7 +44,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 20,
-            "description": "Maximum number of most-recent appraisals to return (default 5)."
+            "description": "Maximum number of most-recent appraisals to return (default 1)."
           }
         },
         "additionalProperties": false
@@ -51,7 +55,7 @@
     "type": "function",
     "function": {
       "name": "devbot_findings",
-      "description": "Read durable cross-task research findings (supported, disproved, inconclusive, superseded) with hypotheses, probes, measured results, evidence refs, and follow-ups.",
+      "description": "Read durable cross-task research findings (newest first, compact summaries in list mode), filter by task_id, or pass finding_id to inspect one finding in full including probe and evidence_refs.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -59,7 +63,15 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 50,
-            "description": "Maximum number of most-recent findings to return (default 20)."
+            "description": "Maximum number of most-recent findings to return in list mode (default 6)."
+          },
+          "finding_id": {
+            "type": "string",
+            "description": "Optional finding UUID to inspect one finding in full."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "Optional task UUID to restrict list results to one task."
           }
         },
         "additionalProperties": false

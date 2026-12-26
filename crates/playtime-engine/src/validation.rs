@@ -1828,6 +1828,30 @@ mod tests {
         assert!(
             validate_call(
                 &tools,
+                "devbot_goals",
+                &json!({"goal_id": "cedf0981-0000-0000-0000-000000000000"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_findings",
+                &json!({"finding_id": "44444444-4444-4444-8444-444444444444"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_findings",
+                &json!({"task_id": "11111111-1111-4111-8111-111111111111", "limit": 6})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
                 "devbot_read_file",
                 &json!({"path": "docs/smb-mission.md", "start_line": 1, "end_line": 80})
             )

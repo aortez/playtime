@@ -2,18 +2,30 @@
 # Install a self-contained chat launcher outside project tool roots. With
 # --hold-only, install only what a daemon's Strata holds use: the wrapper,
 # verifier, presets and reviewed locks, without building the chat binaries.
+# With --bins-only, build and atomically install only playtime-chat and
+# playtime-task, preserving existing presets.json, model locks and helper
+# scripts in the destination directory.
 # With --static-task, playtime-task is a static musl build, which also runs
-# inside a project's container.
+# inside a project's container (may be combined with --bins-only).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 hold_only=0
+bins_only=0
 static_task=0
-if [[ $# == 1 && $1 == --hold-only ]]; then
-  hold_only=1
-elif [[ $# == 1 && $1 == --static-task ]]; then
-  static_task=1
-elif [[ $# != 0 ]]; then
-  echo 'usage: scripts/install-chat-launcher.sh [--hold-only | --static-task]' >&2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --hold-only) hold_only=1 ;;
+    --bins-only) bins_only=1 ;;
+    --static-task) static_task=1 ;;
+    *)
+      echo 'usage: scripts/install-chat-launcher.sh [--hold-only | [--bins-only] [--static-task]]' >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+if (( hold_only && (bins_only || static_task) )); then
+  echo 'usage: scripts/install-chat-launcher.sh [--hold-only | [--bins-only] [--static-task]]' >&2
   exit 2
 fi
 destination="${PLAYTIME_CHAT_INSTALL_DIR:-$HOME/.local/lib/playtime-chat}"
@@ -56,36 +68,43 @@ EOF
 fi
 install -d -m 700 "$destination"
 if (( ! hold_only )); then
-  install -m 755 target/release/playtime-chat "$destination/playtime-chat"
-  install -m 755 target/release/playtime-stage-supervisor "$destination/playtime-stage-supervisor"
-  install -m 755 "$task" "$destination/playtime-task"
+  install -m 755 target/release/playtime-chat "$destination/.playtime-chat.tmp.$$"
+  mv -f "$destination/.playtime-chat.tmp.$$" "$destination/playtime-chat"
+  install -m 755 target/release/playtime-stage-supervisor "$destination/.playtime-stage-supervisor.tmp.$$"
+  mv -f "$destination/.playtime-stage-supervisor.tmp.$$" "$destination/playtime-stage-supervisor"
+  install -m 755 "$task" "$destination/.playtime-task.tmp.$$"
+  mv -f "$destination/.playtime-task.tmp.$$" "$destination/playtime-task"
 fi
-install -m 755 scripts/chat/run-strata.py scripts/chat/verify-strata-host.py scripts/chat/project_environment.py \
-    scripts/chat/llama-session.py "$destination/"
-install -m 644 scripts/chat/launch_protocol.py "$destination/"
-install -m 600 scripts/chat/presets.json models/framework-strata-gyro-m-fast-v2.lock.json \
-    models/framework-strata-gyro-m-fast-v3.lock.json \
-    models/mario-strata-gyro-m-fast-v1.lock.json \
-    models/mario-strata-qwen4-ultra-v1.lock.json \
-    models/mario-strata-unsloth-iq4-v1.lock.json \
-    models/mario-llama-glimmer15-q4xl-v1.lock.json \
-    models/mario-llama-glimmer15-q4xl-vl-v1.lock.json \
-    models/mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json \
-    models/bird-strata-gyro-m-fast-v2.lock.json models/bird-basalt-iq4-v1.lock.json \
-    models/bird-basalt-iq4-v2.lock.json models/bird-basalt-nvfp4-v1.lock.json \
-    models/bird-basalt-nvfp4-v2.lock.json models/bird-basalt-q5-256k-v1.lock.json \
-    models/bird-basalt-q5-256k-v2.lock.json models/bird-basalt-deepseek-1214-v1.lock.json \
-    models/bird-basalt-mistral5-nano-v1.lock.json \
-    models/bird-basalt-mistral5-nano-v2.lock.json \
-    models/bird-basalt-mistral5-nano-v3.lock.json \
-    models/bird-basalt-glimmer15-v1.lock.json \
-    models/bird-basalt-glimmer15-v2.lock.json \
-    models/local-llama-lfm2.5-350m-v1.lock.json \
-    models/local-llama-qwen3-1.7b-v1.lock.json models/local-llama-qwen3.5-0.8b-v1.lock.json \
-    environments/general.lock.json "$destination/"
-install -m 600 workshop/tool.py "$destination/tool.py"
+if (( ! bins_only )); then
+  install -m 755 scripts/chat/run-strata.py scripts/chat/verify-strata-host.py scripts/chat/project_environment.py \
+      scripts/chat/llama-session.py "$destination/"
+  install -m 644 scripts/chat/launch_protocol.py "$destination/"
+  install -m 600 scripts/chat/presets.json models/framework-strata-gyro-m-fast-v2.lock.json \
+      models/framework-strata-gyro-m-fast-v3.lock.json \
+      models/mario-strata-gyro-m-fast-v1.lock.json \
+      models/mario-strata-qwen4-ultra-v1.lock.json \
+      models/mario-strata-unsloth-iq4-v1.lock.json \
+      models/mario-llama-glimmer15-q4xl-v1.lock.json \
+      models/mario-llama-glimmer15-q4xl-vl-v1.lock.json \
+      models/mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json \
+      models/bird-strata-gyro-m-fast-v2.lock.json models/bird-basalt-iq4-v1.lock.json \
+      models/bird-basalt-iq4-v2.lock.json models/bird-basalt-nvfp4-v1.lock.json \
+      models/bird-basalt-nvfp4-v2.lock.json models/bird-basalt-q5-256k-v1.lock.json \
+      models/bird-basalt-q5-256k-v2.lock.json models/bird-basalt-deepseek-1214-v1.lock.json \
+      models/bird-basalt-mistral5-nano-v1.lock.json \
+      models/bird-basalt-mistral5-nano-v2.lock.json \
+      models/bird-basalt-mistral5-nano-v3.lock.json \
+      models/bird-basalt-glimmer15-v1.lock.json \
+      models/bird-basalt-glimmer15-v2.lock.json \
+      models/local-llama-lfm2.5-350m-v1.lock.json \
+      models/local-llama-qwen3-1.7b-v1.lock.json models/local-llama-qwen3.5-0.8b-v1.lock.json \
+      environments/general.lock.json "$destination/"
+  install -m 600 workshop/tool.py "$destination/tool.py"
+fi
 if (( hold_only )); then
   printf 'Installed the Playtime launcher for Strata holds in %s\n' "$destination"
+elif (( bins_only )); then
+  printf 'Installed Playtime binaries (preserving presets and locks) in %s\n' "$destination"
 else
   printf 'Installed Playtime chat in %s\n' "$destination"
   printf 'Add the [[harness]] entry from docs/rust-chat-launcher.md to codex-launcher.toml.\n'

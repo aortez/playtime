@@ -374,6 +374,7 @@ fn explicit_limits(args: &Args) -> Result<Overrides> {
         context_tokens: explicit(args.context_tokens)?,
         // No flag sets it, so a saved session keeps its own.
         model_seconds: None,
+        command_seconds: None,
         // Compaction recovery exists to raise the summary cap, so the new cap
         // never comes from the source session.
         summary_tokens: if args.recover_compaction.is_some() {

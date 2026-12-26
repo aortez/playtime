@@ -783,12 +783,16 @@ fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
         turn1.complete(Outcome::Tool(json!({"content":"y".repeat(2500)})));
         assert_eq!(turn1.request().purpose, RequestPurpose::Work);
     }
-    let checkpoint = turn1.final_reply("Prose answer needing JSON repair.");
+    let mut checkpoint = turn1.final_reply("Prose answer needing JSON repair.");
     cfg.validate_checkpoint(&checkpoint).unwrap();
+    // Turn 1 observed real server prompt_tokens, so the checkpoint persists calibration.
+    assert!(checkpoint.calibration.is_some());
 
-    // Turn 2 (e.g. a contract repair turn) starts uncalibrated (1 byte = 1 token):
-    // full summary_messages(7) exceeds summary_fits (~14,234), so Turn 2 must
-    // compact a fitting prefix, acquire server calibration, and complete cleanly.
+    // Simulate a legacy or uncalibrated checkpoint (calibration = None):
+    // Turn 2 starts uncalibrated (1 byte = 1 token): full summary_messages(7)
+    // exceeds summary_fits (~14,234), so Turn 2 must compact a fitting prefix,
+    // acquire server calibration, and complete cleanly.
+    checkpoint.calibration = None;
     let mut turn2 = Chat::new(
         cfg.clone(),
         Some(checkpoint),
@@ -815,6 +819,79 @@ fn uncalibrated_resumed_turn_compacts_large_calibrated_history_by_prefix() {
         turn2.controller.terminal_decision(),
         Some(StopReason::AgentFinished)
     );
+}
+
+#[test]
+fn calibrated_resumed_turn_reuses_persisted_calibration_without_spurious_compaction() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.generated_tokens = 16_384.try_into().unwrap();
+    cfg.compaction = CompactionSettings {
+        allow_finish_run: false,
+        trigger_percent: 75,
+        recent_exchanges: 1,
+        summary_tokens: 512.try_into().unwrap(),
+        ..CompactionSettings::default()
+    };
+    // Turn 1 builds 8 exchanges (~22 KiB raw JSON) at realistic ~4 bytes/token
+    // (~5.5K real tokens), staying well below the 75% threshold (12,288).
+    let mut turn1 = Chat::new(cfg.clone(), None, "Inspect the candidate.", 0);
+    for idx in 0..8 {
+        turn1.complete(Outcome::ModelCompleted {
+            response: ModelResponse {
+                message: json!({"role":"assistant","content":"","tool_calls":[
+                    {"id":format!("r{idx}"),"function":{"name":"read_file","arguments":{"path":format!("f{idx}.txt")}}}]}),
+                done: true,
+                generated_tokens: Some(40),
+                prompt_tokens: Some(350 + idx * 625),
+            },
+            finish_reason: "tool_calls".into(),
+        });
+        turn1.complete(Outcome::Tool(json!({"content":"y".repeat(2500)})));
+        assert_eq!(turn1.request().purpose, RequestPurpose::Work);
+    }
+    let checkpoint = turn1.final_reply("Finished first inspection.");
+    cfg.validate_checkpoint(&checkpoint).unwrap();
+    let cal = checkpoint.calibration.expect("persisted calibration");
+    assert!(cal.tokens > 0 && cal.bytes > 0);
+
+    // Zero calibration values must be rejected by checkpoint validation.
+    let mut invalid = checkpoint.clone();
+    invalid.calibration = Some(playtime_protocol::conversation::ContextCalibration {
+        tokens: 0,
+        bytes: 100,
+    });
+    assert!(cfg.validate_checkpoint(&invalid).is_err());
+
+    // Legacy checkpoint JSON omitting `calibration` still deserializes cleanly
+    // and would trigger uncalibrated compaction on this ~22 KiB history.
+    let mut legacy_json = serde_json::to_value(&checkpoint).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("calibration");
+    let legacy_decoded: ConversationCheckpoint = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_decoded.calibration, None);
+    cfg.validate_checkpoint(&legacy_decoded).unwrap();
+    let uncalibrated = Chat::new(
+        cfg.clone(),
+        Some(legacy_decoded),
+        "Follow up with one short question.",
+        10,
+    );
+    assert_eq!(uncalibrated.request().purpose, RequestPurpose::Compaction);
+
+    // Resuming with the persisted calibration estimates history from real density
+    // (~5.5K tokens * 1.5 <= 12,288) and dispatches Work directly without compacting.
+    let mut turn2 = Chat::new(
+        cfg.clone(),
+        Some(checkpoint),
+        "Follow up with one short question.",
+        10,
+    );
+    assert_eq!(turn2.request().purpose, RequestPurpose::Work);
+    let saved = turn2.final_reply("Answered directly without spurious compaction.");
+    assert_eq!(saved.history.compactions, 0);
+    assert!(saved.calibration.is_some());
+    cfg.validate_checkpoint(&saved).unwrap();
 }
 
 #[test]

@@ -245,43 +245,59 @@ impl DevbotWorkspace {
                 Ok(compact_overview(val))
             }
             "devbot_goals" => {
-                let mut val = self
+                let val = self
                     .live_get_ok(&format!("/v1/projects/{project}/goals"), deadline, cancel)
                     .await?;
-                let include_all = args["include_all"].as_bool().unwrap_or(false);
-                if !include_all
-                    && let Some(goals) = val.get_mut("goals").and_then(Value::as_array_mut)
+                if let Some(goal_id) = args
+                    .get("goal_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    let total = goals.len();
-                    goals.retain(|g| {
-                        matches!(
-                            g["status"].as_str(),
-                            Some("active" | "proposed" | "paused")
-                        )
-                    });
-                    val["omitted_terminal_goals"] = json!(total.saturating_sub(goals.len()));
+                    validate_uuid_like(goal_id, "goal_id")?;
+                    return Ok(compact_single_goal_response(&val, goal_id));
                 }
-                Ok(val)
+                let include_all = args["include_all"].as_bool().unwrap_or(false);
+                Ok(compact_goals_list(val, include_all))
             }
             "devbot_appraisals" => {
-                let limit = args["limit"].as_u64().unwrap_or(3).clamp(1, 20) as usize;
-                let mut val = self
+                let limit = args["limit"].as_u64().unwrap_or(1).clamp(1, 20) as usize;
+                let val = self
                     .live_get_ok(
                         &format!("/v1/projects/{project}/appraisals"),
                         deadline,
                         cancel,
                     )
                     .await?;
-                trim_newest_first(&mut val, "appraisals", limit);
-                Ok(val)
+                Ok(compact_appraisals(val, limit))
             }
             "devbot_findings" => {
-                let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 50) as usize;
-                let mut val = self
+                let val = self
                     .live_get_ok(&format!("/v1/projects/{project}/findings"), deadline, cancel)
                     .await?;
-                trim_newest_first(&mut val, "findings", limit);
-                Ok(val)
+                if let Some(finding_id) = args
+                    .get("finding_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    validate_uuid_like(finding_id, "finding_id")?;
+                    return Ok(compact_single_finding_response(&val, finding_id));
+                }
+                let task_filter = match args
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(tid) => {
+                        validate_uuid_like(tid, "task_id")?;
+                        Some(tid.to_owned())
+                    }
+                    None => None,
+                };
+                let limit = args["limit"].as_u64().unwrap_or(6).clamp(1, 50) as usize;
+                Ok(compact_findings_list(val, task_filter.as_deref(), limit))
             }
             "devbot_outcomes" => {
                 let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
@@ -330,7 +346,7 @@ impl DevbotWorkspace {
                     )
                     .await?;
                 let mut out = Map::new();
-                out.insert("task".into(), detail);
+                out.insert("task".into(), compact_task_detail(detail));
                 if args["include_timeline"].as_bool().unwrap_or(false) {
                     let timeline = self
                         .live_get_optional(
@@ -562,25 +578,40 @@ impl DevbotWorkspace {
                 "frontier": {"present": false},
                 "recent_actions": []
             })),
-            "devbot_goals" => Ok(json!({
-                "goals_digest": "a".repeat(64),
-                "goals": [
-                    {
-                        "id": "11111111-1111-4111-8111-111111111111",
-                        "title": "Simulated primary goal",
-                        "priority": 1,
-                        "status": "active",
-                        "rationale": "Simulated active goal."
-                    },
-                    {
-                        "id": "22222222-2222-4222-8222-222222222222",
-                        "title": "Simulated proposed follow-up",
-                        "priority": 2,
-                        "status": "proposed",
-                        "rationale": "Awaiting operator approval."
-                    }
-                ]
-            })),
+            "devbot_goals" => {
+                let val = json!({
+                    "project": sim.project,
+                    "goals_digest": "a".repeat(64),
+                    "goals": [
+                        {
+                            "id": "11111111-1111-4111-8111-111111111111",
+                            "title": "Simulated primary goal",
+                            "priority": 1,
+                            "status": "active",
+                            "rationale": "Simulated active goal."
+                        },
+                        {
+                            "id": "22222222-2222-4222-8222-222222222222",
+                            "title": "Simulated proposed follow-up",
+                            "priority": 2,
+                            "status": "proposed",
+                            "rationale": "Awaiting operator approval."
+                        }
+                    ]
+                });
+                if let Some(goal_id) = args
+                    .get("goal_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    validate_uuid_like(goal_id, "goal_id")?;
+                    Ok(compact_single_goal_response(&val, goal_id))
+                } else {
+                    let include_all = args["include_all"].as_bool().unwrap_or(false);
+                    Ok(compact_goals_list(val, include_all))
+                }
+            }
             "devbot_appraisals" => Ok(json!({
                 "appraisals": [{
                     "id": "33333333-3333-4333-8333-333333333333",
@@ -779,6 +810,525 @@ fn trim_newest_first(value: &mut Value, key: &str, limit: usize) {
         }
         value["order"] = json!("newest_first");
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        (format!("{kept}..."), true)
+    } else {
+        (kept, false)
+    }
+}
+
+fn compact_string_list(items: &[Value], max_items: usize, max_chars: usize) -> (Vec<Value>, usize) {
+    let total = items.len();
+    let compact = items
+        .iter()
+        .take(max_items)
+        .map(|item| match item.as_str() {
+            Some(s) => Value::String(truncate_chars(s, max_chars).0),
+            None => item.clone(),
+        })
+        .collect();
+    (compact, total.saturating_sub(max_items))
+}
+
+fn compact_goal_result(res: &Value, max_summary_chars: usize) -> Value {
+    let Some(obj) = res.as_object() else {
+        return res.clone();
+    };
+    let mut out = Map::new();
+    for key in ["recorded_at", "kind", "task", "finding_id", "commit", "progress_id"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(summary) = obj.get("summary").and_then(Value::as_str) {
+        out.insert("summary".into(), Value::String(truncate_chars(summary, max_summary_chars).0));
+    }
+    Value::Object(out)
+}
+
+fn compact_single_goal_response(val: &Value, goal_id: &str) -> Value {
+    let Some(goals) = val.get("goals").and_then(Value::as_array) else {
+        return val.clone();
+    };
+    let Some(found) = goals.iter().find(|g| g["id"].as_str() == Some(goal_id)) else {
+        return json!({
+            "ok": false,
+            "error": format!("Goal {goal_id} not found"),
+        });
+    };
+    let mut goal = found.clone();
+    if let Some(obj) = goal.as_object_mut()
+        && let Some(results) = obj.get("results").and_then(Value::as_array)
+    {
+        let total = results.len();
+        let keep = 12usize;
+        let recent: Vec<Value> = results
+            .iter()
+            .rev()
+            .take(keep)
+            .map(|r| compact_goal_result(r, 400))
+            .collect();
+        obj.insert("results_count".into(), json!(total));
+        if total > keep {
+            obj.insert("omitted_older_results".into(), json!(total - keep));
+        }
+        obj.insert("results".into(), Value::Array(recent));
+    }
+    let mut out = Map::new();
+    for key in ["project", "goals_digest"] {
+        if let Some(v) = val.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    out.insert("goal".into(), goal);
+    Value::Object(out)
+}
+
+fn goal_status_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("active") => 0,
+        Some("proposed") => 1,
+        Some("paused") => 2,
+        Some("achieved") => 3,
+        Some("declined") => 4,
+        Some("superseded") => 5,
+        _ => 6,
+    }
+}
+
+fn compact_goal_summary(goal: &Value) -> Value {
+    let Some(obj) = goal.as_object() else {
+        return goal.clone();
+    };
+    let mut out = Map::new();
+    for key in [
+        "id",
+        "title",
+        "status",
+        "priority",
+        "recommended_profile",
+        "source",
+        "created_at",
+        "updated_at",
+        "base_commit",
+        "superseded_by",
+    ] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(rationale) = obj.get("rationale").and_then(Value::as_str) {
+        let (short, cut) = truncate_chars(rationale, 360);
+        out.insert("rationale".into(), Value::String(short));
+        if cut {
+            out.insert("rationale_truncated".into(), json!(true));
+        }
+    }
+    if let Some(note) = obj.get("operator_note").and_then(Value::as_str) {
+        let (short, cut) = truncate_chars(note, 360);
+        out.insert("operator_note".into(), Value::String(short));
+        if cut {
+            out.insert("operator_note_truncated".into(), json!(true));
+        }
+    }
+    if let Some(criteria) = obj.get("success_criteria").and_then(Value::as_array) {
+        let (short, omitted) = compact_string_list(criteria, 4, 200);
+        out.insert("success_criteria".into(), Value::Array(short));
+        if omitted > 0 {
+            out.insert("omitted_criteria".into(), json!(omitted));
+        }
+    }
+    if let Some(plan) = obj.get("measurement_plan").and_then(Value::as_array)
+        && !plan.is_empty()
+    {
+        let (short, omitted) = compact_string_list(plan, 3, 180);
+        out.insert("measurement_plan".into(), Value::Array(short));
+        if omitted > 0 {
+            out.insert("omitted_measurements".into(), json!(omitted));
+        }
+    }
+    if let Some(results) = obj.get("results").and_then(Value::as_array) {
+        out.insert("results_count".into(), json!(results.len()));
+        if !results.is_empty() {
+            let recent: Vec<Value> = results
+                .iter()
+                .rev()
+                .take(2)
+                .map(|r| compact_goal_result(r, 200))
+                .collect();
+            out.insert("recent_results".into(), Value::Array(recent));
+        }
+    }
+    Value::Object(out)
+}
+
+fn compact_goals_list(mut val: Value, include_all: bool) -> Value {
+    let Some(goals) = val.get_mut("goals").and_then(Value::as_array_mut) else {
+        return val;
+    };
+    let mut omitted_terminal = 0usize;
+    if !include_all {
+        let before = goals.len();
+        goals.retain(|g| {
+            matches!(
+                g["status"].as_str(),
+                Some("active" | "proposed" | "paused")
+            )
+        });
+        omitted_terminal = before.saturating_sub(goals.len());
+    }
+    goals.sort_by(|a, b| {
+        let ra = goal_status_rank(a["status"].as_str());
+        let rb = goal_status_rank(b["status"].as_str());
+        ra.cmp(&rb)
+            .then_with(|| {
+                if ra == 0 {
+                    let pa = a["priority"].as_u64().unwrap_or(u64::MAX);
+                    let pb = b["priority"].as_u64().unwrap_or(u64::MAX);
+                    pa.cmp(&pb)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| {
+                let ta = a["updated_at"]
+                    .as_str()
+                    .or_else(|| a["created_at"].as_str())
+                    .unwrap_or("");
+                let tb = b["updated_at"]
+                    .as_str()
+                    .or_else(|| b["created_at"].as_str())
+                    .unwrap_or("");
+                tb.cmp(ta)
+            })
+    });
+    let compacted: Vec<Value> = goals.iter().map(compact_goal_summary).collect();
+    *goals = compacted;
+    if !include_all {
+        val["omitted_terminal_goals"] = json!(omitted_terminal);
+    }
+    val["hint"] = json!(
+        "Pass goal_id to inspect full rationale, criteria, operator_note, and result history for one goal."
+    );
+    val
+}
+
+fn compact_single_finding_response(val: &Value, finding_id: &str) -> Value {
+    let Some(findings) = val.get("findings").and_then(Value::as_array) else {
+        return val.clone();
+    };
+    let Some(found) = findings.iter().find(|f| f["id"].as_str() == Some(finding_id)) else {
+        return json!({
+            "ok": false,
+            "error": format!("Finding {finding_id} not found"),
+        });
+    };
+    let mut out = Map::new();
+    for key in ["project", "findings_digest"] {
+        if let Some(v) = val.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    out.insert("finding".into(), found.clone());
+    Value::Object(out)
+}
+
+fn compact_finding_summary(finding: &Value) -> Value {
+    let Some(obj) = finding.as_object() else {
+        return finding.clone();
+    };
+    let mut out = Map::new();
+    for key in [
+        "id",
+        "recorded_at",
+        "task",
+        "conclusion",
+        "base_commit",
+        "superseded_by",
+    ] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    for (key, limit) in [
+        ("task_title", 120),
+        ("question", 220),
+        ("hypothesis", 220),
+        ("measured_result", 300),
+        ("follow_up", 220),
+    ] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str) {
+            out.insert(key.into(), Value::String(truncate_chars(text, limit).0));
+        }
+    }
+    if let Some(questions) = obj.get("open_questions").and_then(Value::as_array)
+        && !questions.is_empty()
+    {
+        let (short, _) = compact_string_list(questions, 2, 160);
+        out.insert("open_questions".into(), Value::Array(short));
+    }
+    if let Some(refs) = obj.get("evidence_refs").and_then(Value::as_array) {
+        out.insert("evidence_refs_count".into(), json!(refs.len()));
+    }
+    if obj.get("probe_log").is_some_and(|v| !v.is_null()) {
+        out.insert("has_probe_log".into(), json!(true));
+    }
+    Value::Object(out)
+}
+
+fn compact_findings_list(mut val: Value, task_filter: Option<&str>, limit: usize) -> Value {
+    if let Some(tid) = task_filter
+        && let Some(findings) = val.get_mut("findings").and_then(Value::as_array_mut)
+    {
+        findings.retain(|f| f["task"].as_str() == Some(tid));
+    }
+    trim_newest_first(&mut val, "findings", limit);
+    if let Some(findings) = val.get_mut("findings").and_then(Value::as_array_mut) {
+        *findings = findings.iter().map(compact_finding_summary).collect();
+    }
+    val["hint"] = json!(
+        "Pass finding_id to inspect full probe, prediction, probe_log, and evidence_refs."
+    );
+    val
+}
+
+fn compact_older_appraisal(appraisal: &Value) -> Value {
+    let Some(obj) = appraisal.as_object() else {
+        return appraisal.clone();
+    };
+    let mut out = Map::new();
+    for key in ["id", "recorded_at", "base_commit", "reason", "proposed_goals"] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(summary) = obj.get("state_summary").and_then(Value::as_str) {
+        out.insert(
+            "state_summary".into(),
+            Value::String(truncate_chars(summary, 400).0),
+        );
+    }
+    if let Some(caps) = obj.get("verified_capabilities").and_then(Value::as_array) {
+        out.insert("verified_capabilities_count".into(), json!(caps.len()));
+    }
+    if let Some(gaps) = obj.get("gaps").and_then(Value::as_array) {
+        out.insert("gaps_count".into(), json!(gaps.len()));
+    }
+    if let Some(assessments) = obj.get("goal_assessments").and_then(Value::as_array) {
+        let short: Vec<Value> = assessments
+            .iter()
+            .map(|a| {
+                let mut row = Map::new();
+                for k in ["goal_id", "status"] {
+                    if let Some(v) = a.get(k) {
+                        row.insert(k.into(), v.clone());
+                    }
+                }
+                if let Some(s) = a.get("summary").and_then(Value::as_str) {
+                    row.insert("summary".into(), Value::String(truncate_chars(s, 160).0));
+                }
+                Value::Object(row)
+            })
+            .collect();
+        out.insert("goal_assessments".into(), Value::Array(short));
+    }
+    Value::Object(out)
+}
+
+fn compact_appraisals(mut val: Value, limit: usize) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        // `appraisals[0]` is already the newest appraisal after trimming; removing
+        // the duplicate top-level `latest` avoids doubling payload size.
+        obj.remove("latest");
+    }
+    trim_newest_first(&mut val, "appraisals", limit);
+    if let Some(appraisals) = val.get_mut("appraisals").and_then(Value::as_array_mut) {
+        for entry in appraisals.iter_mut().skip(1) {
+            *entry = compact_older_appraisal(entry);
+        }
+    }
+    val
+}
+
+fn compact_local_execution(local: &Value) -> Value {
+    let Some(mut obj) = local.as_object().cloned() else {
+        return local.clone();
+    };
+    if let Some(progress) = obj.get_mut("progress").and_then(Value::as_object_mut) {
+        for role in ["worker", "verification", "review"] {
+            if let Some(entry) = progress.get_mut(role).and_then(Value::as_object_mut)
+                && let Some(detail) = entry.get("detail").and_then(Value::as_str)
+            {
+                let (short, cut) = truncate_chars(detail, 1200);
+                if cut {
+                    entry.insert("detail".into(), Value::String(short));
+                    entry.insert("detail_truncated".into(), json!(true));
+                }
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn compact_task_record(task: &Value) -> Value {
+    let Some(obj) = task.as_object() else {
+        return task.clone();
+    };
+    let mut out = Map::new();
+    // Always preserve lifecycle, authority, claim, review, decision, integration,
+    // retirement, and question state verbatim before any prose fields.
+    for key in [
+        "title",
+        "revision",
+        "base",
+        "approval",
+        "claim",
+        "question",
+        "answers",
+        "candidate",
+        "checkpoint",
+        "review",
+        "decision",
+        "integration",
+        "rebase",
+        "retired",
+        "released",
+        "stopped",
+        "ledger",
+    ] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(body) = obj.get("body").and_then(Value::as_str) {
+        let (short, cut) = truncate_chars(body, 1200);
+        out.insert("body".into(), Value::String(short));
+        if cut {
+            out.insert("body_truncated".into(), json!(true));
+            out.insert("body_bytes".into(), json!(body.len()));
+        }
+    }
+    if let Some(mission) = obj.get("mission").and_then(Value::as_object) {
+        let mut compact = Map::new();
+        if let Some(id) = mission.get("id") {
+            compact.insert("id".into(), id.clone());
+        }
+        if let Some(text) = mission.get("mission").and_then(Value::as_str) {
+            compact.insert("mission_bytes".into(), json!(text.len()));
+            compact.insert("excerpt".into(), Value::String(truncate_chars(text, 300).0));
+        }
+        out.insert("mission".into(), Value::Object(compact));
+    }
+    if let Some(plan_wrap) = obj.get("plan").and_then(Value::as_object) {
+        let mut compact = Map::new();
+        for k in ["id", "phase", "revision", "run"] {
+            if let Some(v) = plan_wrap.get(k) {
+                compact.insert(k.into(), v.clone());
+            }
+        }
+        if let Some(plan) = plan_wrap.get("plan").and_then(Value::as_object) {
+            let mut inner = Map::new();
+            if let Some(steps) = plan.get("steps").and_then(Value::as_array) {
+                let (short, omitted) = compact_string_list(steps, 8, 200);
+                inner.insert("steps".into(), Value::Array(short));
+                if omitted > 0 {
+                    inner.insert("omitted_steps".into(), json!(omitted));
+                }
+            }
+            for k in ["gaps", "baseline_failures", "baseline_deferred"] {
+                if let Some(v) = plan.get(k) {
+                    inner.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(cov) = plan.get("coverage").and_then(Value::as_array) {
+                inner.insert("coverage_count".into(), json!(cov.len()));
+            }
+            compact.insert("plan".into(), Value::Object(inner));
+        }
+        out.insert("plan".into(), Value::Object(compact));
+    }
+    if let Some(windows) = obj.get("windows").and_then(Value::as_array) {
+        let total = windows.len();
+        let keep = 4usize;
+        let start = total.saturating_sub(keep);
+        let compact: Vec<Value> = windows[start..]
+            .iter()
+            .map(|w| {
+                let mut row = Map::new();
+                for k in [
+                    "id",
+                    "window",
+                    "title",
+                    "status",
+                    "closed_by",
+                    "worker",
+                    "verification",
+                    "review",
+                    "ledger_ids",
+                ] {
+                    if let Some(v) = w.get(k)
+                        && !v.is_null()
+                    {
+                        row.insert(k.into(), v.clone());
+                    }
+                }
+                if let Some(goal) = w.get("goal").and_then(Value::as_str) {
+                    row.insert("goal".into(), Value::String(truncate_chars(goal, 300).0));
+                }
+                if let Some(summary) = w.get("summary").and_then(Value::as_str) {
+                    row.insert("summary".into(), Value::String(truncate_chars(summary, 360).0));
+                }
+                Value::Object(row)
+            })
+            .collect();
+        if start > 0 {
+            out.insert("omitted_older_windows".into(), json!(start));
+        }
+        out.insert("windows".into(), Value::Array(compact));
+    }
+    if let Some(refinements) = obj.get("refinements").and_then(Value::as_array) {
+        let total = refinements.len();
+        if total > 2 {
+            out.insert("refinements_count".into(), json!(total));
+            out.insert(
+                "refinements".into(),
+                Value::Array(refinements[total - 2..].to_vec()),
+            );
+        } else {
+            out.insert("refinements".into(), Value::Array(refinements.clone()));
+        }
+    }
+    Value::Object(out)
+}
+
+fn compact_task_detail(detail: Value) -> Value {
+    let Some(obj) = detail.as_object() else {
+        return detail;
+    };
+    let mut out = Map::new();
+    for key in ["id", "freshness", "observed_at", "error", "view"] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(local) = obj.get("local_execution") {
+        out.insert("local_execution".into(), compact_local_execution(local));
+    }
+    if let Some(task) = obj.get("task") {
+        out.insert("task".into(), compact_task_record(task));
+    }
+    Value::Object(out)
 }
 
 fn compact_frontier(frontier: &Value) -> Value {
@@ -1297,5 +1847,241 @@ mod tests {
 
         server.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_goals_keeps_large_active_and_proposed_goals_under_cap_and_supports_goal_id() {
+        let results: Vec<Value> = (0..24)
+            .map(|i| {
+                json!({
+                    "recorded_at": format!("2026-12-25T10:{i:02}:00Z"),
+                    "kind": "integrated",
+                    "task": format!("00000000-0000-4000-8000-{i:012}"),
+                    "summary": format!("Block {i} result: {}", "detailed verification metrics ".repeat(18)),
+                })
+            })
+            .collect();
+        let raw = json!({
+            "project": "7d960776-ef99-49f6-9577-1f1d3478b890",
+            "goals_digest": "a".repeat(64),
+            "goals": [
+                {
+                    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "status": "achieved",
+                    "title": "Done goal",
+                    "updated_at": "2026-12-25T08:00:00Z",
+                    "rationale": "r".repeat(1200),
+                    "results": results,
+                },
+                {
+                    "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    "status": "proposed",
+                    "title": "Proposed follow-up",
+                    "updated_at": "2026-12-25T11:00:00Z",
+                    "rationale": "Proposed follow-up rationale.",
+                    "success_criteria": ["Criterion 1"],
+                    "results": [],
+                },
+                {
+                    "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                    "status": "active",
+                    "priority": 2,
+                    "title": "Secondary active goal",
+                    "updated_at": "2026-12-25T09:00:00Z",
+                    "rationale": "x".repeat(1500),
+                    "operator_note": "n".repeat(1500),
+                    "success_criteria": ["c1", "c2", "c3", "c4", "c5", "c6"],
+                    "results": results,
+                },
+                {
+                    "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                    "status": "active",
+                    "priority": 1,
+                    "title": "Primary active goal",
+                    "updated_at": "2026-12-25T12:00:00Z",
+                    "rationale": "Speed up planner.",
+                    "operator_note": "Keep zero behavioral change.",
+                    "results": results,
+                }
+            ]
+        });
+        assert!(serde_json::to_string(&raw).unwrap().len() > 20_000);
+
+        let list = compact_goals_list(raw.clone(), false);
+        let list_json = serde_json::to_string(&list).unwrap();
+        assert!(list_json.len() < 8_192, "compacted goals list was {} bytes", list_json.len());
+        assert_eq!(list["omitted_terminal_goals"], 1);
+        let goals = list["goals"].as_array().unwrap();
+        assert_eq!(goals.len(), 3);
+        // Active goals sorted by priority ascending first, then proposed.
+        assert_eq!(goals[0]["id"], "dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+        assert_eq!(goals[1]["id"], "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        assert_eq!(goals[2]["id"], "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        assert_eq!(goals[1]["results_count"], 24);
+        assert_eq!(goals[1]["recent_results"].as_array().unwrap().len(), 2);
+        assert_eq!(goals[1]["omitted_criteria"], 2);
+        assert_eq!(goals[1]["operator_note_truncated"], true);
+
+        // Single-goal lookup returns full untruncated rationale/operator_note and up to 12 results.
+        let single = compact_single_goal_response(&raw, "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        assert_eq!(single["goal"]["rationale"].as_str().unwrap().len(), 1500);
+        assert_eq!(single["goal"]["operator_note"].as_str().unwrap().len(), 1500);
+        assert_eq!(single["goal"]["results"].as_array().unwrap().len(), 12);
+        assert_eq!(single["goal"]["omitted_older_results"], 12);
+    }
+
+    #[test]
+    fn compact_findings_and_appraisals_fit_under_cap_and_support_filters() {
+        let findings: Vec<Value> = (0..22)
+            .map(|i| {
+                json!({
+                    "id": format!("11111111-1111-4111-8111-{i:012}"),
+                    "recorded_at": format!("2026-12-25T10:{i:02}:00Z"),
+                    "task": if i % 5 == 0 {
+                        "22222222-2222-4222-8222-000000000001"
+                    } else {
+                        "22222222-2222-4222-8222-000000000002"
+                    },
+                    "task_title": format!("SMB-{i}: Detailed title"),
+                    "conclusion": "supported",
+                    "question": "q".repeat(400),
+                    "hypothesis": "h".repeat(400),
+                    "probe": "p".repeat(1200),
+                    "measured_result": "m".repeat(800),
+                    "follow_up": "f".repeat(400),
+                    "evidence_refs": ["ref1", "ref2"],
+                    "probe_log": {"exit_code": 0, "log_path": "a.log", "log_sha256": "0".repeat(64)}
+                })
+            })
+            .collect();
+        let raw_findings = json!({
+            "project": "7d960776-ef99-49f6-9577-1f1d3478b890",
+            "findings_digest": "b".repeat(64),
+            "findings": findings,
+        });
+        assert!(serde_json::to_string(&raw_findings).unwrap().len() > 60_000);
+
+        let list = compact_findings_list(raw_findings.clone(), None, 6);
+        let list_json = serde_json::to_string(&list).unwrap();
+        assert!(list_json.len() < 12_000, "findings list was {} bytes", list_json.len());
+        assert_eq!(list["findings"].as_array().unwrap().len(), 6);
+        assert_eq!(list["omitted_older"], 16);
+        assert_eq!(list["findings"][0]["id"], "11111111-1111-4111-8111-000000000021");
+        assert_eq!(list["findings"][0]["has_probe_log"], true);
+        assert!(list["findings"][0].get("probe").is_none());
+
+        let filtered = compact_findings_list(
+            raw_findings.clone(),
+            Some("22222222-2222-4222-8222-000000000001"),
+            6,
+        );
+        assert_eq!(filtered["findings"].as_array().unwrap().len(), 5);
+
+        let single =
+            compact_single_finding_response(&raw_findings, "11111111-1111-4111-8111-000000000003");
+        assert_eq!(single["finding"]["probe"].as_str().unwrap().len(), 1200);
+
+        let appraisal = json!({
+            "id": "33333333-3333-4333-8333-000000000001",
+            "recorded_at": "2026-12-25T12:00:00Z",
+            "base_commit": "4cc9151fca34d2d895e6abb185d2fcb81b115c9b",
+            "reason": "boundary",
+            "state_summary": "s".repeat(1200),
+            "verified_capabilities": vec!["cap"; 12],
+            "gaps": vec!["gap"; 12],
+            "goal_assessments": [{"goal_id": "g1", "status": "advancing", "summary": "ok"}]
+        });
+        let raw_appraisals = json!({
+            "project": "7d960776-ef99-49f6-9577-1f1d3478b890",
+            "appraisals": [appraisal.clone(), appraisal.clone()],
+            "latest": appraisal,
+        });
+        let compact = compact_appraisals(raw_appraisals, 1);
+        assert!(compact.get("latest").is_none());
+        assert_eq!(compact["appraisals"].as_array().unwrap().len(), 1);
+        assert_eq!(compact["omitted_older"], 1);
+    }
+
+    #[test]
+    fn compact_task_detail_preserves_lifecycle_state_and_worker_detail_under_cap() {
+        let raw = json!({
+            "id": "9a2ca2f2-1dff-8936-84e6-11e54301d251",
+            "freshness": "observed",
+            "observed_at": "2026-12-26T00:00:00Z",
+            "view": {
+                "status": "retired",
+                "title": "SMB-889: Diagnose continuous World 1",
+                "authorization_current": false,
+                "candidate": null,
+                "question": null,
+                "workspace": null
+            },
+            "local_execution": {
+                "worker_status": "blocked",
+                "retirement_status": "cancelled",
+                "release_status": "released",
+                "progress": {
+                    "worker": {
+                        "status": "blocked",
+                        "detail": "Blocked by Playtime 90s exec command cap on full continuous run."
+                    }
+                }
+            },
+            "task": {
+                "title": "SMB-889: Diagnose continuous World 1",
+                "revision": "9a2ca2f2-1dff-8936-84e6-11e54301d251",
+                "base": "4cc9151fca34d2d895e6abb185d2fcb81b115c9b",
+                "body": "B".repeat(4500),
+                "mission": {
+                    "id": "m1",
+                    "mission": "M".repeat(4500)
+                },
+                "plan": {
+                    "id": "p1",
+                    "phase": "setup",
+                    "plan": {
+                        "steps": ["step 1", "step 2"],
+                        "gaps": [],
+                        "baseline_failures": [],
+                        "baseline_deferred": [],
+                        "coverage": vec![json!({"blob": "C".repeat(1500)}); 5]
+                    }
+                },
+                "claim": null,
+                "retired": {
+                    "id": "87d74207-0000-4000-8000-000000000001",
+                    "outcome": "cancelled",
+                    "reason": "Blocked by 90s exec cap; close cleanly."
+                },
+                "released": true,
+                "stopped": false,
+                "windows": vec![json!({
+                    "id": "w1",
+                    "status": "blocked",
+                    "goal": "G".repeat(600),
+                    "summary": "S".repeat(600),
+                    "compaction_pairs_sha256": "0".repeat(64)
+                }); 6]
+            }
+        });
+        assert!(serde_json::to_string(&raw).unwrap().len() > 20_000);
+
+        let compacted = compact_task_detail(raw);
+        let encoded = serde_json::to_string(&compacted).unwrap();
+        assert!(encoded.len() < 8_192, "compacted task detail was {} bytes", encoded.len());
+        assert_eq!(compacted["view"]["status"], "retired");
+        assert_eq!(compacted["task"]["retired"]["outcome"], "cancelled");
+        assert_eq!(compacted["task"]["released"], true);
+        assert_eq!(compacted["task"]["body_truncated"], true);
+        assert_eq!(compacted["task"]["mission"]["mission_bytes"], 4500);
+        assert_eq!(compacted["task"]["plan"]["plan"]["coverage_count"], 5);
+        assert_eq!(compacted["task"]["omitted_older_windows"], 2);
+        assert_eq!(compacted["task"]["windows"].as_array().unwrap().len(), 4);
+        assert!(
+            compacted["local_execution"]["progress"]["worker"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("90s exec command cap")
+        );
     }
 }
