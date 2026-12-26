@@ -251,6 +251,10 @@ any others. Every pin participates in path checks.
   read-only `dry_run` preview. Live `dry_run` previews reject responses without
   `dry_run: true` and trigger bounded `/stop` cleanup if a supervisor
   unexpectedly returns a `step_id`.
+* `drive_around` runs a bounded onboard autonomous roam (`POST /roam`) in
+  `cruise` (default) or `explore` mode for up to 45 s (`duration_s`, optional
+  `max_distance_m`, `speed_mps`, `home_radius_m`), polling `/motion` until
+  the supervisor settles and issuing bounded `/stop` cleanup if interrupted.
 * `step` accepts 5–25 cm forward or pivots of 5–90° either way. All wheel
   requests require an idle supervisor, explicit motion permission and a
   confirmed disconnected tether. Charging and full estimates veto motion.
@@ -272,7 +276,7 @@ On the Pi, the daemon owns landmark storage and the final collision veto.
 
 The live adapter reads `/status`, `/motion`, `/snapshot.jpg`, `/map?cells=1`,
 `/viewpoints` and `/lidar/sectors`. It posts to `/gimbal`, `/landmarks`,
-`/step`, `/path`, `/goto`, `/orbit` and `/stop`. Path/goto/orbit acceptance
+`/step`, `/path`, `/goto`, `/orbit`, `/roam` and `/stop`. Path/goto/orbit acceptance
 starts polling for the matching completed step (following at most one eligible
 `goto` replan handoff). Explicit 4xx motion rejections clear dispatch ownership
 immediately on headers so truncated or delayed error bodies never send a global

@@ -211,5 +211,26 @@ mod tests {
             )
             .is_some()
         );
+        assert!(validate_call(&tools, "drive_around", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "drive_around",
+                &json!({"mode":"cruise","duration_s":25,"max_distance_m":4.0,"speed_mps":0.16,"home_radius_m":2.5})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "drive_around",
+                &json!({"mode":"explore","duration_s":30})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "drive_around", &json!({"mode":"turbo"})).is_some());
+        assert!(validate_call(&tools, "drive_around", &json!({"duration_s":90})).is_some());
+        assert!(validate_call(&tools, "drive_around", &json!({"speed_mps":0.5})).is_some());
+        assert!(validate_call(&tools, "drive_around", &json!({"unknown_key":1})).is_some());
     }
 }

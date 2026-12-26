@@ -468,6 +468,7 @@ impl MouseWorkspace {
                     "forward_coverage_ok": status["motion"]["lidar"]["forward_coverage_ok"],
                     "reflex_veto": status["motion"]["lidar"]["reflex_veto"],
                     "motion_mode": status["motion"]["mode"],
+                    "roam_active": status["motion"]["roam"]["active"].as_bool().unwrap_or(false),
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
                 });
@@ -737,6 +738,10 @@ impl MouseWorkspace {
                 .orbit_tool(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "drive_around" => self
+                .drive_around_tool(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
             "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
             "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
             "step" => self
@@ -755,7 +760,12 @@ impl MouseWorkspace {
             && res.is_err()
             && matches!(
                 request.name.as_str(),
-                "move_path" | "step" | "navigate_to_viewpoint" | "goto" | "orbit_landmark"
+                "move_path"
+                    | "step"
+                    | "navigate_to_viewpoint"
+                    | "goto"
+                    | "orbit_landmark"
+                    | "drive_around"
             )
         {
             let _ = self.cleanup(Instant::now() + Duration::from_secs(1)).await;
@@ -885,6 +895,7 @@ impl MouseWorkspace {
                     "path_remaining_m",
                     "path_splices",
                     "path_lease_remaining_ms",
+                    "roam",
                 ] {
                     if let Some(v) = status["motion"].get(k).filter(|v| !v.is_null()) {
                         out[k] = v.clone();
@@ -1507,6 +1518,7 @@ mod tests {
             "navigate_to_viewpoint",
             "goto",
             "orbit_landmark",
+            "drive_around",
         ] {
             assert!(
                 ToolProfile::MouseV1
