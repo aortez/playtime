@@ -1939,6 +1939,26 @@ fn summarize_tool_result(val: &Value) -> String {
         );
     }
     let mut parts = Vec::new();
+    if val.get("oled").is_some() || val.get("leds").is_some() {
+        let mut bits = Vec::new();
+        if let Some(oled) = val.get("oled") {
+            if oled["cleared"] == true {
+                bits.push("OLED cleared".into());
+            } else if let Some(mood) = oled["mood"].as_str() {
+                bits.push(format!("OLED ({mood})"));
+            } else {
+                bits.push("OLED updated".into());
+            }
+        }
+        if let Some(leds) = val.get("leds") {
+            let io4 = leds["io4"].as_u64().unwrap_or(0);
+            let io5 = leds["io5"].as_u64().unwrap_or(0);
+            bits.push(format!("LEDs {io4}/{io5}"));
+        }
+        if !bits.is_empty() {
+            return bits.join(" · ");
+        }
+    }
     if let Some(v) = val["battery_v"].as_f64() {
         parts.push(format!("{v:.2} V"));
     }

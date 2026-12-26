@@ -108,6 +108,31 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 _ => return Some("Invalid memory action".into()),
             }
         }
+        "set_display" => {
+            let has_oled = arguments.contains_key("text")
+                || arguments.contains_key("lines")
+                || arguments.contains_key("mood");
+            let has_led =
+                arguments.contains_key("led_chassis") || arguments.contains_key("led_head");
+            if !has_oled && !has_led {
+                return Some(
+                    "set_display requires at least one of text, lines, mood, led_chassis, or led_head"
+                        .into(),
+                );
+            }
+            if let Some(t) = arguments.get("text").and_then(Value::as_str)
+                && t.chars().count() > 84
+            {
+                return Some("set_display text exceeds 84 characters".into());
+            }
+            if let Some(lines) = arguments.get("lines").and_then(Value::as_array)
+                && lines
+                    .iter()
+                    .any(|v| v.as_str().is_none_or(|s| s.chars().count() > 20))
+            {
+                return Some("set_display lines entries must be <= 20 characters".into());
+            }
+        }
         _ => {}
     }
     None
@@ -342,5 +367,17 @@ mod tests {
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":1})).is_some());
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":9})).is_some());
         assert!(validate_call(&tools, "survey_from_here", &json!({"unknown_key":1})).is_some());
+        assert!(validate_call(&tools, "set_display", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"text":"Found Totoro!","mood":"happy","ttl_s":60,"led_chassis":128})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "set_display", &json!({"mood":"clear"})).is_none());
+        assert!(validate_call(&tools, "set_display", &json!({"mood":"angry"})).is_some());
+        assert!(validate_call(&tools, "set_display", &json!({"led_head":300})).is_some());
     }
 }

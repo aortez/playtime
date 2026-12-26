@@ -2376,3 +2376,58 @@ async fn check_ready_auto_wakes_standby_and_look_retries_camera_503() {
     assert_eq!(look["height"], 48);
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn set_display_posts_oled_and_led_and_activity_fires_when_supported() {
+    let oled_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "standby": {"mode": "active", "usb_vbus_off": false},
+                "hardware": {"camera": {"mount": "fixed"}},
+                "oled": {"lines": ["", "", "", ""], "override_active": false},
+                "motion": {"lidar": {"forward_clearance_m": 0.72}}
+            }),
+        )
+    };
+    let (mut ws, server) = fixture(vec![
+        oled_status(),
+        reply(
+            "POST /oled",
+            json!({"ok": true, "lines": ["88% 12.1V ARMED", "Found Totoro!", "   (\\__/)  !", "   (^.^ ) ~<"], "mood": "happy"}),
+        ),
+        reply("POST /led", json!({"ok": true, "io4": 128, "io5": 0})),
+        // Next look pushes automatic activity because /status advertised oled support.
+        reply("POST /oled", json!({"ok": true, "preserved_override": true})),
+        oled_status(),
+        frame(20),
+        frame(21),
+    ])
+    .await;
+
+    ws.check_ready(
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let disp = call(
+        &mut ws,
+        "set_display",
+        json!({"text": "Found Totoro!", "mood": "happy", "ttl_s": 60.0, "led_chassis": 128, "led_head": 0}),
+    )
+    .await;
+    assert_eq!(disp["ok"], true, "{disp}");
+    assert_eq!(disp["oled"]["mood"], "happy");
+    assert_eq!(disp["leds"]["io4"], 128);
+
+    let look = call(&mut ws, "look", json!({})).await;
+    assert_eq!(look["ok"], true, "{look}");
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted[0]["source"], "llm");
+    assert_eq!(posted[0]["text"], "Found Totoro!");
+    assert_eq!(posted[1]["io4"], 128);
+    assert_eq!(posted[1]["io5"], 0);
+    assert_eq!(posted[2]["source"], "activity");
+}

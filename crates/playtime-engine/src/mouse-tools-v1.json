@@ -507,6 +507,62 @@
   {
     "type": "function",
     "function": {
+      "name": "set_display",
+      "description": "Set OLED text/mood (4x20 ASCII) and/or LEDs (0-255).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 84
+          },
+          "lines": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "type": "string",
+              "maxLength": 20
+            }
+          },
+          "mood": {
+            "type": "string",
+            "enum": [
+              "mouse",
+              "curious",
+              "happy",
+              "scurry",
+              "sleep",
+              "alert",
+              "clear"
+            ]
+          },
+          "show_header": {
+            "type": "boolean"
+          },
+          "ttl_s": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 3600
+          },
+          "led_chassis": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "led_head": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "stop",
       "description": "Emergency zero-velocity stop.",
       "parameters": {
