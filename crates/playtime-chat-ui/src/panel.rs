@@ -323,14 +323,14 @@ impl ChatPanel {
                             theme.emerald,
                             theme.tint_emerald,
                             MotionMode::Armed,
-                            "Click to start a motion-armed session (--allow-motion). In read-only mode, proposed moves appear as Confirm & Run cards.",
+                            "Click to arm autonomous bounded motion for the next turn in this chat (--allow-motion).",
                         ),
                         MotionMode::Armed => (
                             "Motion armed",
                             theme.amber,
                             theme.tint_amber,
                             MotionMode::ReadOnly,
-                            "Autonomous bounded motion is enabled for this session. Click to switch back to Read-only.",
+                            "Autonomous bounded motion is armed for this chat. Click to disarm back to Read-only.",
                         ),
                     };
                     let btn = egui::Button::new(RichText::new(label).small().strong().color(fg))

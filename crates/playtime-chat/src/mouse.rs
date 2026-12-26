@@ -238,7 +238,6 @@ impl MouseWorkspace {
         json!({
             "profile": PROFILE,
             "target": target,
-            "allow_motion": self.allow_motion,
             "notes_path": self.notes_path,
         })
     }
@@ -251,12 +250,10 @@ impl MouseWorkspace {
             }
             MouseTarget::Simulated(_) => "Simulated Mouse rover.".into(),
         };
-        let motion = if self.allow_motion {
-            "Motion armed (--allow-motion); refused unless tether_state=='disconnected' and not charging/full."
-        } else {
-            "Motion disarmed (inspection only); wheel moves refused."
-        };
-        format!("{mode} {motion} Notes: {}.", self.notes_path.display())
+        format!(
+            "{mode} Operator toggles motion_armed live; call get_vitals before wheel moves. Notes: {}.",
+            self.notes_path.display()
+        )
     }
 
     pub fn target_label(&self) -> String {
@@ -2224,6 +2221,160 @@ mod tests {
             0,
             "invalid planner call in mixed batch must reject whole batch before executing valid pivot"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allow_motion_toggles_mid_session_without_changing_binding_or_inventory() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-midchat-arm-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let notes = dir.join("mouse-notes.md");
+        let session_dir = dir.join("session");
+
+        let make_target = || {
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            })
+        };
+        let ws_disarmed = MouseWorkspace::open(make_target(), false, notes.clone()).unwrap();
+        let ws_armed = MouseWorkspace::open(make_target(), true, notes.clone()).unwrap();
+        assert_eq!(ws_disarmed.binding(), ws_armed.binding());
+        assert_eq!(ws_disarmed.inventory(), ws_armed.inventory());
+
+        let make_cfg = |ws: &MouseWorkspace| ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("1".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.mouse_instructions(),
+            inventory: ws.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::MouseV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 42,
+                limits: CommonLimits {
+                    wall_seconds: 120.try_into().unwrap(),
+                    generated_tokens: 4096.try_into().unwrap(),
+                    tokens_per_call: 1024.try_into().unwrap(),
+                    context_tokens: 65536.try_into().unwrap(),
+                    model_seconds: 60.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 1024.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+
+        let cfg_turn1 = make_cfg(&ws_disarmed);
+        let cfg_turn2 = make_cfg(&ws_armed);
+        assert_eq!(
+            cfg_turn1.fingerprint().unwrap(),
+            cfg_turn2.fingerprint().unwrap()
+        );
+
+        // Turn 1: disarmed session stays parked and reports allow_motion_flag=false.
+        let ws1 = Arc::new(Mutex::new(ws_disarmed));
+        let session1 = Session::create(&session_dir, cfg_turn1).unwrap();
+        let effects1 = Arc::new(Mutex::new(MouseEffects {
+            inner: ScriptedModel {
+                replies: VecDeque::from([
+                    ModelResponse {
+                        message: json!({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "get_vitals", "arguments": {}}},
+                                {"function": {"name": "step", "arguments": {"kind": "pivot", "angle_deg": 30.0}}}
+                            ]
+                        }),
+                        done: true,
+                        generated_tokens: Some(20),
+                        prompt_tokens: Some(500),
+                    },
+                    ModelResponse {
+                        message: json!({
+                            "role": "assistant",
+                            "content": "Motion is disarmed, staying parked."
+                        }),
+                        done: true,
+                        generated_tokens: Some(10),
+                        prompt_tokens: Some(600),
+                    },
+                ]),
+                seen_requests: Vec::new(),
+            },
+            workspace: ws1.clone(),
+        }));
+        let (tx1, _rx1) = runtime::events();
+        let done1 = runtime::run_turn(
+            session1,
+            "Pivot right 30 degrees".into(),
+            effects1,
+            tx1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done1.result.reason, StopReason::AgentFinished);
+        assert_eq!(ws1.lock().await.sim.as_ref().unwrap().steps_executed, 0);
+        drop(done1.session);
+
+        // Turn 2: reopen the EXACT SAME session directory with allow_motion=true -> wheel step runs.
+        let ws2 = Arc::new(Mutex::new(ws_armed));
+        let session2 = Session::open(&session_dir, &cfg_turn2).unwrap();
+        let effects2 = Arc::new(Mutex::new(MouseEffects {
+            inner: ScriptedModel {
+                replies: VecDeque::from([
+                    ModelResponse {
+                        message: json!({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "get_vitals", "arguments": {}}},
+                                {"function": {"name": "step", "arguments": {"kind": "pivot", "angle_deg": 30.0}}}
+                            ]
+                        }),
+                        done: true,
+                        generated_tokens: Some(20),
+                        prompt_tokens: Some(700),
+                    },
+                    ModelResponse {
+                        message: json!({
+                            "role": "assistant",
+                            "content": "Pivoted right 30 degrees."
+                        }),
+                        done: true,
+                        generated_tokens: Some(10),
+                        prompt_tokens: Some(800),
+                    },
+                ]),
+                seen_requests: Vec::new(),
+            },
+            workspace: ws2.clone(),
+        }));
+        let (tx2, _rx2) = runtime::events();
+        let done2 = runtime::run_turn(
+            session2,
+            "Armed now, go ahead and pivot.".into(),
+            effects2,
+            tx2,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done2.result.reason, StopReason::AgentFinished);
+        assert_eq!(ws2.lock().await.sim.as_ref().unwrap().steps_executed, 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

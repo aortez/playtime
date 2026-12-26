@@ -307,7 +307,7 @@ impl PlaytimeRunner {
             ChatPreset::Mouse => {
                 let note = match self.motion_mode {
                     MotionMode::ReadOnly => {
-                        "Read-only by default. Proposed moves appear as Confirm & Run cards."
+                        "Read-only (click Read-only above to arm motion in this chat)."
                     }
                     MotionMode::Armed => {
                         "Motion armed (--allow-motion). Bounded moves run under moused Reflex safety."
@@ -638,6 +638,9 @@ impl PlaytimeRunner {
         if updated_meta.turns.is_empty() {
             updated_meta.title = derive_session_title(&prompt);
         }
+        if self.config.preset == ChatPreset::Mouse {
+            updated_meta.motion_mode = Some(self.motion_mode);
+        }
         updated_meta.turns.push(tid.clone());
         updated_meta.updated_at = now_rfc3339();
         let _ = write_atomic_private(
@@ -720,7 +723,7 @@ impl PlaytimeRunner {
         let cfg = self.config.clone();
         let session_dir = self.session_dir(&sid);
         let turn_path = self.turn_path(&sid, &tid);
-        let motion_mode = updated_meta.motion_mode.unwrap_or(self.motion_mode);
+        let motion_mode = self.motion_mode;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -1023,14 +1026,17 @@ impl ChatBackend for PlaytimeRunner {
                     return;
                 }
                 self.motion_mode = next_mode;
-                self.push_config_event();
-                // `playtime-harness` binds `allow_motion` into each session's config hash,
-                // so toggling authority opens a clean session under the new mode.
-                if let Ok(meta) = self.create_session(Some(next_mode)) {
-                    let sid = meta.id;
-                    self.push_sessions_event();
-                    self.push_history_event(&sid);
+                if let Some(sid) = self.selected_session.clone()
+                    && let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid)
+                {
+                    meta.motion_mode = Some(next_mode);
+                    meta.updated_at = now_rfc3339();
+                    let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
+                    let path = self.meta_path(&sid);
+                    let _ = write_atomic_private(&path, &bytes);
                 }
+                self.push_config_event();
+                self.push_sessions_event();
             }
             ChatCommand::ConfirmProposal {
                 session_id,
@@ -2538,5 +2544,57 @@ with open({marker:?}, "w") as f:
         assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
         assert_eq!(format_unix_rfc3339(1_766_707_205), "2025-12-26T00:00:05Z");
+    }
+
+    #[test]
+    fn toggling_motion_mode_updates_current_session_in_place() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-midchat-toggle"));
+        ensure_private_dir(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                initial_motion_mode: MotionMode::ReadOnly,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let original_sid = runner
+            .selected_session
+            .clone()
+            .expect("demo seeds an initial session");
+        assert_eq!(runner.sessions.len(), 1);
+        assert_eq!(runner.motion_mode, MotionMode::ReadOnly);
+
+        runner.dispatch(&ctx, ChatCommand::SetMotionMode(MotionMode::Armed));
+        let events = runner.poll(&ctx);
+        assert_eq!(runner.sessions.len(), 1, "must not open a new session");
+        assert_eq!(
+            runner.selected_session.as_deref(),
+            Some(original_sid.as_str())
+        );
+        assert_eq!(runner.motion_mode, MotionMode::Armed);
+        assert_eq!(runner.sessions[0].motion_mode, Some(MotionMode::Armed));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ChatEvent::ConfigUpdated(cfg) if cfg.motion_mode == Some(MotionMode::Armed)
+        )));
+
+        runner.dispatch(&ctx, ChatCommand::SetMotionMode(MotionMode::ReadOnly));
+        let _ = runner.poll(&ctx);
+        assert_eq!(runner.sessions.len(), 1);
+        assert_eq!(runner.motion_mode, MotionMode::ReadOnly);
+        assert_eq!(runner.sessions[0].motion_mode, Some(MotionMode::ReadOnly));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
