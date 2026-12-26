@@ -2191,3 +2191,123 @@ async fn map_image_exposes_ordered_trail_route_recent_steps_and_persists_experie
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_and_zones() {
+    // 1. Build a 2.6 m L-shaped live trail requiring >= 3 bounded legs to return to (0, 0).
+    let mut trail = Vec::new();
+    for i in 0..=30 {
+        trail.push(json!({"x_m": 0.0, "y_m": (i as f64) * 0.05, "heading_deg": 0.0}));
+    }
+    for i in 1..=22 {
+        trail.push(json!({"x_m": (i as f64) * 0.05, "y_m": 1.50, "heading_deg": 90.0}));
+    }
+    let end_pose = json!({"x_m": 1.10, "y_m": 1.50, "heading_deg": 90.0});
+    let map_reply = |pose: Value| {
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": 20,
+                "pose": pose,
+                "trail": trail,
+                "grid": {"cols": 8, "rows": 8, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": ".".repeat(64)},
+                "landmarks": []
+            }),
+        )
+    };
+    let views_reply = |pose: Value| {
+        reply(
+            "GET /viewpoints",
+            json!({"revision": 20, "pose": pose, "viewpoints": []}),
+        )
+    };
+
+    // Dry-run preview of target="start" + custom landmark kind + live retrace with leg-2 obstacle veto.
+    let mid_pose = json!({"x_m": 0.15, "y_m": 1.50, "heading_deg": 270.0});
+    let (mut ws, server) = fixture(vec![
+        // 1) goto {target: "start", dry_run: true}
+        map_reply(end_pose.clone()),
+        views_reply(end_pose.clone()),
+        // 2) record_landmark with custom kind="plushie"
+        map_reply(end_pose.clone()),
+        views_reply(end_pose.clone()),
+        reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "green_totoro", "kind": "plushie"}})),
+        // 3) live goto {target: "start"}: initial scene, leg 1 vitals+scene+path+motion+after_scene, leg 2 vitals+scene+path+veto
+        map_reply(end_pose.clone()),
+        views_reply(end_pose.clone()),
+        status(),
+        map_reply(end_pose.clone()),
+        views_reply(end_pose.clone()),
+        reply("POST /path", json!({"ok": true, "step_id": 51})),
+        reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 51, "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 95.0}})),
+        map_reply(mid_pose.clone()),
+        views_reply(mid_pose.clone()),
+        status(),
+        map_reply(mid_pose.clone()),
+        views_reply(mid_pose.clone()),
+        reply("POST /path", json!({"ok": true, "step_id": 52})),
+        reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 52, "stop_reason": "obstacle_veto", "settled_at_rest": true, "travel_cm": 15.0}})),
+    ])
+    .await;
+
+    let preview = call(&mut ws, "goto", json!({"target": "start", "dry_run": true})).await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["mode"], "trail_retrace");
+    assert_eq!(preview["dry_run"], true);
+    assert!(
+        preview["legs_planned"].as_u64().unwrap() >= 3,
+        "2.6m L-trail should split into >=3 bounded legs: {preview}"
+    );
+    assert_eq!(preview["plan"]["goal_world"], json!([0.0, 0.0]));
+
+    let pin = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "green_totoro", "kind": "plushie", "bearing_deg": 0.0, "range_m": 0.6, "radius_m": 0.08, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(pin["ok"], true, "{pin}");
+
+    let exec = call(&mut ws, "goto", json!({"target": "start"})).await;
+    assert_eq!(exec["ok"], false, "{exec}");
+    assert_eq!(exec["mode"], "trail_retrace");
+    assert_eq!(exec["arrived"], false);
+    assert_eq!(exec["legs_completed"], 1);
+    assert_eq!(exec["aborted_reason"], "obstacle_veto");
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted[0]["kind"], "plushie");
+    assert!(!posted[1]["waypoints"].as_array().unwrap().is_empty());
+
+    // 4. Sim look & survey_from_here expose 3-zone forward_zones_m detecting the low red box ahead.
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            fixed_camera: true,
+            ..Default::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let look_res = call(&mut sim_ws, "look", json!({})).await;
+    assert_eq!(look_res["ok"], true);
+    assert_eq!(look_res["forward_zones_m"]["source"], "lidar_and_tof");
+    assert!(
+        look_res["forward_zones_m"]["center_low_m"]
+            .as_f64()
+            .unwrap()
+            < 0.45,
+        "expected center_low_m to flag red box: {look_res}"
+    );
+    let survey_res = call(&mut sim_ws, "survey_from_here", json!({"stops": 2})).await;
+    assert_eq!(survey_res["ok"], true);
+    assert!(
+        survey_res["stops"][0]["forward_zones_m"]["center_low_m"]
+            .as_f64()
+            .unwrap()
+            < 0.45,
+        "expected stop 1 forward_zones_m to report center low box: {survey_res}"
+    );
+}

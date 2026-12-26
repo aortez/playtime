@@ -1634,6 +1634,22 @@ fn summarize_tool_result(val: &Value) -> String {
     } else if val["motion_since_last_check"]["moved"] == true {
         parts.push("moved recently".into());
     }
+    if val["mode"].as_str() == Some("trail_retrace") {
+        if val["dry_run"] == true {
+            if let Some(legs) = val["legs_planned"].as_u64() {
+                parts.push(format!("retrace preview · {legs} leg(s)"));
+            }
+        } else if let (Some(done), Some(planned)) =
+            (val["legs_completed"].as_u64(), val["legs_planned"].as_u64())
+        {
+            let status = if val["arrived"] == true {
+                "arrived"
+            } else {
+                val["aborted_reason"].as_str().unwrap_or("partial")
+            };
+            parts.push(format!("retrace {done}/{planned} legs · {status}"));
+        }
+    }
     if let (Some(done), Some(req)) = (
         val["stops_completed"].as_u64(),
         val["stops_requested"].as_u64(),

@@ -693,14 +693,18 @@ impl MouseWorkspace {
         tilt: Option<f64>,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<(CameraMount, Option<(f64, f64)>, u64)> {
+    ) -> Result<(CameraMount, Option<(f64, f64)>, u64, Option<f64>)> {
         let status = self
             .live_get_json("/status", deadline, cancel.clone())
             .await?;
         let mount = CameraMount::from_status(&status);
+        let forward_clearance_m = status["motion"]["lidar"]["forward_clearance_m"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1000.0).round() / 1000.0);
         if pan.is_none() && tilt.is_none() {
             let pose = mount.gimbal(&status).and_then(|g| gimbal_pose(g).ok());
-            return Ok((mount, pose, 0));
+            return Ok((mount, pose, 0, forward_clearance_m));
         }
         mount.require_gimbal()?;
         let old = gimbal_pose(&status["motion"])?;
@@ -719,7 +723,7 @@ impl MouseWorkspace {
             Ok(())
         })
         .await?;
-        Ok((mount, Some(pos), ms))
+        Ok((mount, Some(pos), ms, forward_clearance_m))
     }
 
     // The first JPEG can be from the stream cache, even once the servo is still.
@@ -767,7 +771,7 @@ impl MouseWorkspace {
     ) -> Result<(Value, ImageAttachment)> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let (mount, pose, wait_ms) = self
+                let (mount, pose, wait_ms, forward_clearance_m) = self
                     .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
                     .await?;
                 let jpeg = self.fresh_frame(deadline, cancel).await?;
@@ -782,7 +786,7 @@ impl MouseWorkspace {
                 let img = ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label))
                     .map_err(|e| e.0)?;
                 self.save_tool_image(&img.sha256, "jpg", &jpeg);
-                let meta = json!({
+                let mut meta = json!({
                     "ok": true,
                     "source": "live",
                     "camera_mount": mount,
@@ -794,6 +798,9 @@ impl MouseWorkspace {
                     "bytes": jpeg.len(),
                     "sha256": img.sha256,
                 });
+                if let Some(clr) = forward_clearance_m {
+                    meta["forward_clearance_m"] = json!(clr);
+                }
                 Ok((meta, img))
             }
             MouseTarget::Simulated(_) => {
@@ -829,7 +836,10 @@ impl MouseWorkspace {
                 .map_err(|e| e.0)?;
                 let pixels = tiny_skia::Pixmap::decode_png(&png)?;
                 let edges = sim.inspection.observe(id, frame, &pixels);
-                let meta = json!({
+                let (raw_mm, kind_strs) = sim.depth_frame();
+                let forward_zones_m =
+                    survey::forward_zones_from_sim(raw_mm, kind_strs, &sim.sectors);
+                let mut meta = json!({
                     "ok": true,
                     "source": "simulated",
                     "frame_id":id,
@@ -842,6 +852,9 @@ impl MouseWorkspace {
                     "bytes": png.len(),
                     "sha256": img.sha256,
                 });
+                if let Some(zones) = forward_zones_m {
+                    meta["forward_zones_m"] = zones;
+                }
 
                 let png_copy = png.clone();
                 sim.frames.push(sim::Exposure { id, frame, png });
@@ -1631,6 +1644,9 @@ fn compact_terrain_telemetry(terrain: &Value) -> Value {
             "grid_note".into(),
             json!("8x8 millimeter ranges: row 0 top/far to row 7 bottom/near-floor (4000 = no return / far)"),
         );
+    }
+    if let Some(zones) = survey::forward_zones_from_live_terrain(terrain) {
+        obj.insert("forward_zones_m".into(), zones);
     }
     Value::Object(obj)
 }

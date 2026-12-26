@@ -16,10 +16,14 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             let has_dx = arguments.contains_key("dx_m");
             let has_dy = arguments.contains_key("dy_m");
             let has_lm = arguments.contains_key("landmark");
+            let has_target = arguments.contains_key("target");
             if has_x != has_y || has_dx != has_dy {
                 return Some("Incomplete coordinate pair for goto".into());
             }
-            let targets = usize::from(has_x) + usize::from(has_dx) + usize::from(has_lm);
+            let targets = usize::from(has_x)
+                + usize::from(has_dx)
+                + usize::from(has_lm)
+                + usize::from(has_target);
             if targets != 1 {
                 return Some("goto requires exactly one target".into());
             }
@@ -172,6 +176,15 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            validate_call(
+                &tools,
+                "goto",
+                &json!({"target":"start","follow_trail":true,"max_legs":4,"dry_run":true})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "goto", &json!({"target":"start","landmark":"a"})).is_some());
         assert!(validate_call(&tools, "goto", &json!({"x_m":"bad"})).is_some());
         assert!(validate_call(&tools, "get_vitals", &json!({})).is_none());
         assert!(validate_call(&tools, "get_vitals", &json!({"include_terrain": true})).is_none());

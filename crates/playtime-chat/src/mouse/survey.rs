@@ -198,6 +198,106 @@ impl SurveyDepth {
         depth
     }
 
+    pub(super) fn from_sim_depth(raw_mm: [[u16; 8]; 8], kind_strs: [[&'static str; 8]; 8]) -> Self {
+        let mut kinds = [[DepthKind::None; 8]; 8];
+        for r in 0..8 {
+            for col in 0..8 {
+                kinds[r][col] = DepthKind::from_str(kind_strs[r][col]);
+            }
+        }
+        Self::from_grid(raw_mm, kinds, None, None)
+    }
+
+    /// Summarize nearest non-floor obstacles across three forward horizontal zones
+    /// (left `col 0..=2`, center `col 3..=4`, right `col 5..=7`), optionally fused
+    /// with 2D LiDAR 15-deg sectors (`10..=11` left, `12` center, `13..=14` right).
+    pub(super) fn forward_zones_json(
+        &self,
+        lidar_sectors: Option<&[Option<f64>; 24]>,
+    ) -> Option<Value> {
+        let round_mm = |m: f64| (m * 1000.0).round() / 1000.0;
+        let zone_tof = |cols: std::ops::RangeInclusive<usize>| -> (Option<f64>, Option<f64>) {
+            let mut min_any: Option<f64> = None;
+            let mut min_low: Option<f64> = None;
+            if !self.available {
+                return (None, None);
+            }
+            for r in 0..8 {
+                for c in cols.clone() {
+                    let mm = self.raw_mm[r][c];
+                    if mm == 0 || mm >= 3900 {
+                        continue;
+                    }
+                    let d_m = f64::from(mm) / 1000.0;
+                    match self.kinds[r][c] {
+                        DepthKind::Low => {
+                            min_low = Some(min_low.map_or(d_m, |cur| cur.min(d_m)));
+                            min_any = Some(min_any.map_or(d_m, |cur| cur.min(d_m)));
+                        }
+                        DepthKind::Raised => {
+                            min_any = Some(min_any.map_or(d_m, |cur| cur.min(d_m)));
+                        }
+                        // Fallback when live /terrain omits per-cell classification: use upper half rows
+                        // (rows 0..=3) which look near-horizontal rather than down at the floor.
+                        DepthKind::None if r <= 3 => {
+                            min_any = Some(min_any.map_or(d_m, |cur| cur.min(d_m)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (min_any, min_low)
+        };
+        let sector_min = |idxs: &[usize]| -> Option<f64> {
+            let secs = lidar_sectors?;
+            idxs.iter()
+                .filter_map(|&i| secs.get(i).copied().flatten())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .reduce(f64::min)
+        };
+        let merge = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+
+        let (tl, tl_low) = zone_tof(0..=2);
+        let (tc, tc_low) = zone_tof(3..=4);
+        let (tr, tr_low) = zone_tof(5..=7);
+        let left_m = merge(tl, sector_min(&[10, 11]));
+        let center_m = merge(tc, sector_min(&[12]));
+        let right_m = merge(tr, sector_min(&[13, 14]));
+        if left_m.is_none() && center_m.is_none() && right_m.is_none() {
+            return None;
+        }
+        let source = match (self.available, lidar_sectors.is_some()) {
+            (true, true) => "lidar_and_tof",
+            (true, false) => "tof_8x8",
+            (false, true) => "lidar",
+            (false, false) => return None,
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("source".into(), json!(source));
+        if let Some(v) = left_m {
+            obj.insert("left_m".into(), json!(round_mm(v)));
+        }
+        if let Some(v) = center_m {
+            obj.insert("center_m".into(), json!(round_mm(v)));
+        }
+        if let Some(v) = right_m {
+            obj.insert("right_m".into(), json!(round_mm(v)));
+        }
+        if let Some(v) = tl_low {
+            obj.insert("left_low_m".into(), json!(round_mm(v)));
+        }
+        if let Some(v) = tc_low {
+            obj.insert("center_low_m".into(), json!(round_mm(v)));
+        }
+        if let Some(v) = tr_low {
+            obj.insert("right_low_m".into(), json!(round_mm(v)));
+        }
+        Some(Value::Object(obj))
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "available": self.available,
@@ -213,6 +313,18 @@ impl SurveyDepth {
     }
 }
 
+pub(super) fn forward_zones_from_live_terrain(terrain: &Value) -> Option<Value> {
+    SurveyDepth::from_live_terrain(terrain).forward_zones_json(None)
+}
+
+pub(super) fn forward_zones_from_sim(
+    raw_mm: [[u16; 8]; 8],
+    kind_strs: [[&'static str; 8]; 8],
+    lidar_sectors: &[Option<f64>; 24],
+) -> Option<Value> {
+    SurveyDepth::from_sim_depth(raw_mm, kind_strs).forward_zones_json(Some(lidar_sectors))
+}
+
 struct SurveyStop {
     index: usize,
     nominal_bearing_deg: f64,
@@ -220,6 +332,7 @@ struct SurveyStop {
     forward_clearance_m: Option<f64>,
     reflex_veto: bool,
     depth: Option<SurveyDepth>,
+    forward_zones_m: Option<Value>,
     frame_bytes: Vec<u8>,
 }
 
@@ -588,6 +701,7 @@ impl MouseWorkspace {
                     } else {
                         None
                     };
+                    let forward_zones_m = depth.as_ref().and_then(|d| d.forward_zones_json(None));
                     SurveyStop {
                         index: idx + 1,
                         nominal_bearing_deg: nominal_bearing,
@@ -595,6 +709,7 @@ impl MouseWorkspace {
                         forward_clearance_m,
                         reflex_veto,
                         depth,
+                        forward_zones_m,
                         frame_bytes,
                     }
                 }
@@ -603,16 +718,16 @@ impl MouseWorkspace {
                     let png = sim.camera(frame)?;
                     let depth = if include_depth {
                         let (raw_mm, kind_strs) = sim.depth_frame();
-                        let mut kinds = [[DepthKind::None; 8]; 8];
-                        for r in 0..8 {
-                            for col in 0..8 {
-                                kinds[r][col] = DepthKind::from_str(kind_strs[r][col]);
-                            }
-                        }
-                        Some(SurveyDepth::from_grid(raw_mm, kinds, None, None))
+                        Some(SurveyDepth::from_sim_depth(raw_mm, kind_strs))
                     } else {
                         None
                     };
+                    let forward_zones_m = depth
+                        .as_ref()
+                        .and_then(|d| d.forward_zones_json(Some(&sim.sectors)))
+                        .or_else(|| {
+                            SurveyDepth::unavailable().forward_zones_json(Some(&sim.sectors))
+                        });
                     SurveyStop {
                         index: idx + 1,
                         nominal_bearing_deg: nominal_bearing,
@@ -620,6 +735,7 @@ impl MouseWorkspace {
                         forward_clearance_m: Some(sim.forward_clearance_m),
                         reflex_veto: sim.forward_clearance_m < 0.25,
                         depth,
+                        forward_zones_m,
                         frame_bytes: png,
                     }
                 }
@@ -779,6 +895,9 @@ impl MouseWorkspace {
                 });
                 if let Some(d) = &s.depth {
                     item["tof"] = d.to_json();
+                }
+                if let Some(zones) = &s.forward_zones_m {
+                    item["forward_zones_m"] = zones.clone();
                 }
                 item
             })
