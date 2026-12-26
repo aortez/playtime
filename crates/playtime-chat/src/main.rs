@@ -54,7 +54,20 @@ const WALL_SECONDS: u64 = 1800;
 const MODEL_SECONDS: u64 = 600;
 const TOKENS_PER_CALL: u64 = 16384;
 const GENERATED_TOKENS: u64 = 65536;
-const SUMMARY_TOKENS: u64 = 4096;
+const SUMMARY_TOKENS: u64 = 16384;
+
+/// Default compaction summary allowance scaled safely to the locked context
+/// and per-call output cap: 16k on 128K+ context models, 8k on 64K+, 4k below.
+fn default_summary_tokens(context_tokens: u64, tokens_per_call: u64) -> u64 {
+    let desired = if context_tokens >= 131_072 {
+        SUMMARY_TOKENS
+    } else if context_tokens >= 65_536 {
+        8192
+    } else {
+        4096
+    };
+    desired.min(tokens_per_call)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
 enum Preset {
@@ -159,7 +172,7 @@ struct Args {
     /// Generated tokens per turn (default: 65536, or a saved session's own).
     #[arg(long)]
     generated_tokens: Option<u64>,
-    /// Output tokens per compaction summary (default: 4096, or a saved session's own).
+    /// Output tokens per compaction summary (default: 16384 on 128K+ context, else 8192/4096; or a saved session's own).
     #[arg(long)]
     summary_tokens: Option<u64>,
     #[arg(long, default_value_t = 16384)]
@@ -226,7 +239,7 @@ fn config(
                 model_seconds: MODEL_SECONDS.try_into()?,
                 command_seconds: (match args.preset {
                     Preset::CodingHost => 300,
-                    Preset::Mouse => 60,
+                    Preset::Mouse => 120,
                     Preset::Workshop => 90,
                 })
                 .try_into()?,
@@ -247,7 +260,12 @@ fn config(
         },
         compaction: CompactionSettings {
             allow_finish_run: false,
-            summary_tokens: args.summary_tokens.unwrap_or(SUMMARY_TOKENS).try_into()?,
+            summary_tokens: args
+                .summary_tokens
+                .unwrap_or_else(|| {
+                    default_summary_tokens(context, args.tokens_per_call.unwrap_or(TOKENS_PER_CALL))
+                })
+                .try_into()?,
             ..Default::default()
         },
     };
@@ -1026,5 +1044,11 @@ mod limit_arguments {
         assert_eq!(parse(&given).summary_tokens, tokens(8192));
         let zero = Args::try_parse_from(base.iter().chain(&["--wall-seconds", "0"])).unwrap();
         assert!(explicit_limits(&zero).is_err());
+
+        assert_eq!(default_summary_tokens(131_072, 16_384), 16_384);
+        assert_eq!(default_summary_tokens(262_144, 16_384), 16_384);
+        assert_eq!(default_summary_tokens(131_072, 8_192), 8_192);
+        assert_eq!(default_summary_tokens(65_536, 16_384), 8_192);
+        assert_eq!(default_summary_tokens(32_768, 16_384), 4_096);
     }
 }

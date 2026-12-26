@@ -121,8 +121,59 @@ impl Canvas {
             x += font.h_advance(id);
         }
     }
+    pub(super) fn circle_stroke(&mut self, (x, y): XY, r: f32, width: f32, c: Color) {
+        if let Some(path) = PathBuilder::from_circle(x, y, r) {
+            let stroke = Stroke {
+                width,
+                ..Default::default()
+            };
+            self.pix
+                .stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
+        }
+    }
+    pub(super) fn blit_rgb(&mut self, dx: u32, dy: u32, sw: u32, sh: u32, rgb: &[u8]) {
+        let cw = self.pix.width();
+        let ch = self.pix.height();
+        let dst = self.pix.data_mut();
+        for sy in 0..sh {
+            let ty = dy + sy;
+            if ty >= ch {
+                break;
+            }
+            for sx in 0..sw {
+                let tx = dx + sx;
+                if tx >= cw {
+                    break;
+                }
+                let si = ((sy * sw + sx) * 3) as usize;
+                let di = ((ty * cw + tx) * 4) as usize;
+                if si + 2 < rgb.len() && di + 3 < dst.len() {
+                    dst[di] = rgb[si];
+                    dst[di + 1] = rgb[si + 1];
+                    dst[di + 2] = rgb[si + 2];
+                    dst[di + 3] = 255;
+                }
+            }
+        }
+    }
     pub(super) fn finish(self) -> Result<Vec<u8>, String> {
         self.pix.encode_png().map_err(|e| e.to_string())
+    }
+    pub(super) fn finish_jpeg(self, quality: u8) -> Result<Vec<u8>, String> {
+        let w = self.pix.width();
+        let h = self.pix.height();
+        let rgba = self.pix.data();
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())?;
+        Ok(out)
     }
 }
 

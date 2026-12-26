@@ -364,6 +364,7 @@ impl PlaytimeRunner {
             controls_enabled: ready,
             motion_mode,
             emergency_stop_available,
+            notes_available: self.config.preset == ChatPreset::Mouse,
         }
     }
 
@@ -493,6 +494,34 @@ impl PlaytimeRunner {
         turns
     }
 
+    fn session_notes_path(&self, sid: &str) -> Option<PathBuf> {
+        if self.config.preset != ChatPreset::Mouse {
+            return None;
+        }
+        let meta = self.sessions.iter().find(|s| s.id == sid)?;
+        let sdir = self.session_dir(sid);
+        let pt_dir = sdir.join(&meta.playtime_dir);
+        let recover_src = meta
+            .recover_from_playtime_dir
+            .as_deref()
+            .map(|src| sdir.join(src));
+        Some(resolve_mouse_notes_path(
+            &sdir,
+            &pt_dir,
+            recover_src.as_deref(),
+        ))
+    }
+
+    fn push_notes_event(&mut self, sid: &str) {
+        if let Some(path) = self.session_notes_path(sid) {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            self.pending_events.push(ChatEvent::NotesUpdated {
+                session_id: sid.to_owned(),
+                content,
+            });
+        }
+    }
+
     fn push_history_event(&mut self, sid: &str) {
         let Some(meta) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
             return;
@@ -515,6 +544,7 @@ impl PlaytimeRunner {
             needs_recovery: meta.needs_recovery,
             active_turn: None,
         });
+        self.push_notes_event(sid);
     }
 
     fn seed_demo_session(&mut self) {
@@ -946,10 +976,11 @@ impl ChatBackend for PlaytimeRunner {
                     }
                     self.push_sessions_event();
                     self.pending_events.push(ChatEvent::TurnFinished {
-                        session_id,
+                        session_id: session_id.clone(),
                         turn,
                         context,
                     });
+                    self.push_notes_event(&session_id);
                 }
                 WorkerMsg::ProposalStatus {
                     session_id,
@@ -1055,6 +1086,54 @@ impl ChatBackend for PlaytimeRunner {
             }
             ChatCommand::EmergencyStopRover => {
                 self.trigger_emergency_stop(ctx);
+            }
+            ChatCommand::SaveNotes {
+                session_id,
+                content,
+            } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.session_notes_path(&session_id) {
+                    if content.len() > 16 * 1024 {
+                        self.pending_events
+                            .push(ChatEvent::Error(Some("Notes exceed 16 KiB limit.".into())));
+                        return;
+                    }
+                    if let Some(parent) = path.parent() {
+                        let _ = ensure_private_dir(parent);
+                    }
+                    if let Err(err) = write_atomic_private(&path, content.as_bytes()) {
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Failed to save notes: {err}"
+                        ))));
+                    } else {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.push_notes_event(&session_id);
+                    }
+                }
+            }
+            ChatCommand::ClearNotes { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.session_notes_path(&session_id) {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_notes_event(&session_id);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_notes_event(&session_id);
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "Failed to clear notes: {err}"
+                            ))));
+                        }
+                    }
+                }
             }
             ChatCommand::ClosePanel => {}
         }
@@ -1392,6 +1471,17 @@ fn summarize_tool_result(val: &Value) -> String {
         parts.push("MOVING".into());
     } else if val["motion_since_last_check"]["moved"] == true {
         parts.push("moved recently".into());
+    }
+    if let (Some(done), Some(req)) = (
+        val["stops_completed"].as_u64(),
+        val["stops_requested"].as_u64(),
+    ) {
+        let hazards = val["low_hazards"].as_array().map_or(0, Vec::len);
+        if hazards > 0 {
+            parts.push(format!("{done}/{req} stops · {hazards} low hazard(s)"));
+        } else {
+            parts.push(format!("{done}/{req} stops · 360° pano + depth"));
+        }
     }
     if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
         parts.push(format!("{w}x{h}"));
@@ -2943,6 +3033,58 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert!(lines[1].contains("--prompt"));
         assert!(!lines[1].contains("--recover-interrupted"));
         assert!(lines[1].contains(&bound_notes.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_and_clear_notes_commands_manage_per_session_memory_file() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-notes-ui-test"));
+        ensure_private_dir(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let sid = runner.selected_session.clone().unwrap();
+        let notes_path = runner.session_notes_path(&sid).unwrap();
+        assert!(!notes_path.exists());
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SaveNotes {
+                session_id: sid.clone(),
+                content: "- Green Totoro at 0°".into(),
+            },
+        );
+        let events = runner.poll(&ctx);
+        assert_eq!(
+            fs::read_to_string(&notes_path).unwrap(),
+            "- Green Totoro at 0°"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::NotesUpdated { content, .. } if content == "- Green Totoro at 0°"
+        )));
+
+        runner.dispatch(&ctx, ChatCommand::ClearNotes { session_id: sid });
+        let events = runner.poll(&ctx);
+        assert!(!notes_path.exists());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::NotesUpdated { content, .. } if content.is_empty()
+        )));
 
         let _ = fs::remove_dir_all(&tmp);
     }

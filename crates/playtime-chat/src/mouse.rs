@@ -13,6 +13,7 @@ mod inspection;
 mod landmarks;
 mod sim;
 mod spatial;
+mod survey;
 use crate::{Result, runtime::Effects};
 use landmarks::{Landmark, MapPose, Point, SpatialMap};
 use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
@@ -903,6 +904,10 @@ impl MouseWorkspace {
                 .drive_around_tool(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "survey_from_here" => {
+                self.survey_from_here_tool(&request.arguments, deadline, cancel)
+                    .await
+            }
             "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
             "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
             "step" => self
@@ -927,6 +932,7 @@ impl MouseWorkspace {
                     | "goto"
                     | "orbit_landmark"
                     | "drive_around"
+                    | "survey_from_here"
             )
         {
             let _ = self.cleanup(Instant::now() + Duration::from_secs(1)).await;

@@ -1,0 +1,1076 @@
+//! 360-degree in-place survey (`survey_from_here`): pivots step-by-step across
+//! `stops` headings (default 6 x 60° for full IMX708 visual overlap), captures
+//! a settled camera frame + 8x8 ToF depth grid + LiDAR clearance at each stop,
+//! and returns a stitched labeled panorama JPEG plus a 360° polar depth ring PNG.
+
+use super::draw::Canvas;
+use super::landmarks::{MapPose, Point};
+use super::spatial::veto;
+use super::{MouseTarget, MouseWorkspace};
+use crate::Result;
+use image::imageops::FilterType;
+use playtime_engine::{ImageAttachment, Outcome};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_STOPS: usize = 6;
+const MIN_STOPS: usize = 2;
+const MAX_STOPS: usize = 8;
+const TOF_HFOV_DEG: f64 = 45.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthKind {
+    None,
+    Floor,
+    Low,
+    Raised,
+    Drop,
+}
+
+impl DepthKind {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "floor" => Self::Floor,
+            "low" => Self::Low,
+            "raised" => Self::Raised,
+            "drop" => Self::Drop,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SurveyDepth {
+    available: bool,
+    finding: String,
+    raw_mm: [[u16; 8]; 8],
+    kinds: [[DepthKind; 8]; 8],
+    nearest_mm: Option<u16>,
+    nearest_low_mm: Option<u16>,
+    floor_cells: usize,
+    low_cells: usize,
+    raised_cells: usize,
+    drop_cells: usize,
+    col_min_mm: [Option<u16>; 8],
+}
+
+impl SurveyDepth {
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            finding: "unavailable".into(),
+            raw_mm: [[0; 8]; 8],
+            kinds: [[DepthKind::None; 8]; 8],
+            nearest_mm: None,
+            nearest_low_mm: None,
+            floor_cells: 0,
+            low_cells: 0,
+            raised_cells: 0,
+            drop_cells: 0,
+            col_min_mm: [None; 8],
+        }
+    }
+
+    fn from_grid(
+        raw_mm: [[u16; 8]; 8],
+        kinds: [[DepthKind; 8]; 8],
+        finding_override: Option<String>,
+        nearest_low_override: Option<u16>,
+    ) -> Self {
+        let mut nearest_mm: Option<u16> = None;
+        let mut nearest_low_mm: Option<u16> = nearest_low_override;
+        let mut floor_cells = 0usize;
+        let mut low_cells = 0usize;
+        let mut raised_cells = 0usize;
+        let mut drop_cells = 0usize;
+        let mut col_min_mm: [Option<u16>; 8] = [None; 8];
+
+        for r in 0..8 {
+            for c in 0..8 {
+                let mm = raw_mm[r][c];
+                let valid_mm = (mm > 0 && mm < 3900).then_some(mm);
+                if let Some(d) = valid_mm {
+                    nearest_mm = Some(nearest_mm.map_or(d, |cur| cur.min(d)));
+                    col_min_mm[c] = Some(col_min_mm[c].map_or(d, |cur| cur.min(d)));
+                }
+                match kinds[r][c] {
+                    DepthKind::Floor => floor_cells += 1,
+                    DepthKind::Low => {
+                        low_cells += 1;
+                        if let Some(d) = valid_mm {
+                            nearest_low_mm = Some(nearest_low_mm.map_or(d, |cur| cur.min(d)));
+                        }
+                    }
+                    DepthKind::Raised => raised_cells += 1,
+                    DepthKind::Drop => drop_cells += 1,
+                    DepthKind::None => {}
+                }
+            }
+        }
+
+        let finding = finding_override.unwrap_or_else(|| {
+            if drop_cells > 0 {
+                "drop".into()
+            } else if low_cells > 0 {
+                "low".into()
+            } else if floor_cells > 0 {
+                "floor".into()
+            } else if raised_cells > 0 {
+                "raised".into()
+            } else {
+                "unknown".into()
+            }
+        });
+
+        Self {
+            available: nearest_mm.is_some()
+                || floor_cells + low_cells + raised_cells + drop_cells > 0,
+            finding,
+            raw_mm,
+            kinds,
+            nearest_mm,
+            nearest_low_mm,
+            floor_cells,
+            low_cells,
+            raised_cells,
+            drop_cells,
+            col_min_mm,
+        }
+    }
+
+    fn from_live_terrain(v: &Value) -> Self {
+        let mut raw_mm = [[0u16; 8]; 8];
+        if let Some(rows) = v["depth"]["raw_mm"].as_array() {
+            for (r, row) in rows.iter().take(8).enumerate() {
+                if let Some(cols) = row.as_array() {
+                    for (c, val) in cols.iter().take(8).enumerate() {
+                        if let Some(mm) = val.as_u64() {
+                            raw_mm[r][c] = mm.min(u64::from(u16::MAX)) as u16;
+                        }
+                    }
+                }
+            }
+        }
+        let mut kinds = [[DepthKind::None; 8]; 8];
+        for path in [
+            v["observation"]["estimate"]["local_map"]["samples"].as_array(),
+            v["observation"]["estimate"]["evidence"].as_array(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in path {
+                if let (Some(r), Some(c), Some(k)) = (
+                    item.get("row").and_then(Value::as_u64),
+                    item.get("col").and_then(Value::as_u64),
+                    item.get("kind").and_then(Value::as_str),
+                ) && (r as usize) < 8
+                    && (c as usize) < 8
+                {
+                    let parsed = DepthKind::from_str(k);
+                    if parsed != DepthKind::None {
+                        kinds[r as usize][c as usize] = parsed;
+                    }
+                }
+            }
+        }
+        let summary = &v["summary"];
+        let finding = summary
+            .get("finding")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let nearest_low_mm = summary
+            .get("nearest_low_mm")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .map(|x| x.round().clamp(1.0, f64::from(u16::MAX)) as u16);
+        let mut depth = Self::from_grid(raw_mm, kinds, finding, nearest_low_mm);
+        if let Some(n) = summary.get("low").and_then(Value::as_u64) {
+            depth.low_cells = depth.low_cells.max(n as usize);
+        }
+        if let Some(n) = summary.get("raised").and_then(Value::as_u64) {
+            depth.raised_cells = depth.raised_cells.max(n as usize);
+        }
+        if let Some(n) = summary.get("supported").and_then(Value::as_u64) {
+            depth.floor_cells = depth.floor_cells.max(n as usize);
+        }
+        depth
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "available": self.available,
+            "finding": self.finding,
+            "nearest_mm": self.nearest_mm,
+            "nearest_low_mm": self.nearest_low_mm,
+            "floor_cells": self.floor_cells,
+            "low_cells": self.low_cells,
+            "raised_cells": self.raised_cells,
+            "drop_cells": self.drop_cells,
+            "col_min_mm": self.col_min_mm,
+        })
+    }
+}
+
+struct SurveyStop {
+    index: usize,
+    nominal_bearing_deg: f64,
+    pose: MapPose,
+    forward_clearance_m: Option<f64>,
+    reflex_veto: bool,
+    depth: Option<SurveyDepth>,
+    frame_bytes: Vec<u8>,
+}
+
+/// Break a requested turn angle into safe `[-90, 90]` degree `/step` legs.
+fn pivot_legs(delta_deg: f64) -> Vec<f64> {
+    let abs = delta_deg.abs();
+    if abs < 5.0 {
+        return Vec::new();
+    }
+    let count = (abs / 90.0).ceil().max(1.0) as usize;
+    let leg = delta_deg / count as f64;
+    vec![leg; count]
+}
+
+fn parse_status_pose(status: &Value) -> MapPose {
+    let p = &status["world"]["pose"];
+    let x = p.get("x_m").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = p.get("y_m").and_then(Value::as_f64).unwrap_or(0.0);
+    let heading = p.get("heading_deg").and_then(Value::as_f64).unwrap_or(0.0);
+    MapPose {
+        position: Point::new(x, y),
+        heading_deg: heading,
+    }
+}
+
+fn format_bearing_label(index: usize, deg: f64) -> String {
+    let norm = deg.rem_euclid(360.0).round() as i32;
+    let tag = match norm {
+        0 | 360 => "0° (start)".to_owned(),
+        180 => "+180° (rear)".to_owned(),
+        90 => "+90° (right)".to_owned(),
+        270 => "+270° (left)".to_owned(),
+        n => format!("+{n}°"),
+    };
+    format!("#{index} {tag}")
+}
+
+/// Render all survey frames into a compact, labeled contact-sheet panorama JPEG.
+fn render_survey_panorama(
+    stops: &[SurveyStop],
+) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+    let count = stops.len().max(1);
+    let (cols, tile_w, tile_h) = match count {
+        1..=3 => (count as u32, 320u32, 240u32),
+        4 => (2, 320, 240),
+        5..=6 => (3, 320, 240),
+        _ => (4, 280, 210),
+    };
+    let rows = (count as u32).div_ceil(cols);
+    let header_h = 26u32;
+    let gap = 4u32;
+    let cell_w = tile_w;
+    let cell_h = header_h + tile_h;
+    let width = cols * cell_w + (cols + 1) * gap;
+    let height = rows * cell_h + (rows + 1) * gap;
+
+    let mut canvas = Canvas::new(width, height);
+    canvas.rect(0.0, 0.0, width as f32, height as f32, [10, 17, 24, 255]);
+
+    for (i, stop) in stops.iter().enumerate() {
+        let col = (i as u32) % cols;
+        let row = (i as u32) / cols;
+        let x0 = gap + col * (cell_w + gap);
+        let y0 = gap + row * (cell_h + gap);
+
+        // Header bar background
+        canvas.rect(
+            x0 as f32,
+            y0 as f32,
+            cell_w as f32,
+            header_h as f32,
+            [18, 30, 42, 255],
+        );
+        let title = format_bearing_label(stop.index, stop.nominal_bearing_deg);
+        canvas.text(
+            x0 as f32 + 6.0,
+            y0 as f32 + 18.0,
+            13.0,
+            &title,
+            [228, 238, 248, 255],
+        );
+
+        let clr_str = stop
+            .forward_clearance_m
+            .map(|c| format!("clr {c:.2}m"))
+            .unwrap_or_else(|| "clr n/a".into());
+        let (tof_str, tof_col) = match &stop.depth {
+            Some(d) if d.available && d.drop_cells > 0 => ("DROP".into(), [248, 113, 113, 255]),
+            Some(d) if d.available && d.low_cells > 0 => {
+                let mm = d
+                    .nearest_low_mm
+                    .map(|m| format!("LOW {m}mm"))
+                    .unwrap_or_else(|| "LOW".into());
+                (mm, [245, 178, 66, 255])
+            }
+            Some(d) if d.available => ("ToF ok".into(), [71, 224, 172, 255]),
+            Some(_) => ("ToF n/a".into(), [130, 150, 168, 255]),
+            None => (String::new(), [130, 150, 168, 255]),
+        };
+        let right_label = if tof_str.is_empty() {
+            clr_str
+        } else {
+            format!("{clr_str} · {tof_str}")
+        };
+        let approx_w = right_label.len() as f32 * 6.8;
+        let rx = (x0 as f32 + cell_w as f32 - approx_w - 6.0).max(x0 as f32 + 125.0);
+        canvas.text(rx, y0 as f32 + 18.0, 12.0, &right_label, tof_col);
+
+        // Decode and resize camera image cleanly into the tile body
+        let img_y = y0 + header_h;
+        match image::load_from_memory(&stop.frame_bytes) {
+            Ok(dyn_img) => {
+                let resized = dyn_img
+                    .resize_exact(tile_w, tile_h, FilterType::Triangle)
+                    .to_rgb8();
+                canvas.blit_rgb(x0, img_y, tile_w, tile_h, resized.as_raw());
+            }
+            Err(_) => {
+                canvas.rect(
+                    x0 as f32,
+                    img_y as f32,
+                    tile_w as f32,
+                    tile_h as f32,
+                    [28, 36, 46, 255],
+                );
+                canvas.text(
+                    x0 as f32 + 16.0,
+                    img_y as f32 + tile_h as f32 * 0.5,
+                    14.0,
+                    "(decode failed)",
+                    [248, 113, 113, 255],
+                );
+            }
+        }
+    }
+
+    let jpeg = canvas.finish_jpeg(86)?;
+    Ok((jpeg, width, height))
+}
+
+/// Render a 360° polar radar plot combining ToF 8x8 depth cells and LiDAR
+/// forward clearances around the full survey circle (forward = start heading up).
+fn render_survey_depth_ring(
+    stops: &[SurveyStop],
+) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+    const SIZE: u32 = 560;
+    const CX: f32 = 280.0;
+    const CY: f32 = 290.0;
+    const MAX_R_M: f64 = 2.2;
+    const MAX_R_PX: f32 = 215.0;
+    const PPM: f32 = MAX_R_PX / MAX_R_M as f32;
+
+    let mut c = Canvas::new(SIZE, SIZE);
+    c.rect(0.0, 0.0, SIZE as f32, SIZE as f32, [13, 22, 32, 255]);
+
+    // Title + legend bar
+    c.rect(0.0, 0.0, SIZE as f32, 42.0, [18, 30, 42, 255]);
+    c.text(
+        14.0,
+        19.0,
+        14.0,
+        "360° Survey Depth + LiDAR Ring (start heading UP)",
+        [228, 238, 248, 255],
+    );
+    c.text(
+        14.0,
+        35.0,
+        11.5,
+        "teal=ToF floor  amber=ToF LOW hazard  blue=ToF wall  cyan=LiDAR clr",
+        [154, 178, 198, 255],
+    );
+
+    // Concentric range rings at 0.5m, 1.0m, 1.5m, 2.0m
+    for ring_m in [0.5_f32, 1.0, 1.5, 2.0] {
+        let r_px = ring_m * PPM;
+        c.circle_stroke((CX, CY), r_px, 1.0, [36, 54, 70, 255]);
+        c.text(
+            CX + 4.0,
+            CY - r_px + 11.0,
+            10.5,
+            &format!("{ring_m:.1}m"),
+            [112, 134, 154, 255],
+        );
+    }
+
+    // Radial spokes every 60° (or matching stops)
+    for deg in (0..360).step_by(60) {
+        let rad = (deg as f32).to_radians();
+        let ex = CX + rad.sin() * (MAX_R_PX + 8.0);
+        let ey = CY - rad.cos() * (MAX_R_PX + 8.0);
+        c.line((CX, CY), (ex, ey), 1.0, [30, 46, 62, 255]);
+        let lx = CX + rad.sin() * (MAX_R_PX + 22.0) - 14.0;
+        let ly = CY - rad.cos() * (MAX_R_PX + 22.0) + 4.0;
+        let lbl = if deg == 0 {
+            "0°".to_owned()
+        } else {
+            format!("+{deg}°")
+        };
+        c.text(lx, ly, 11.5, &lbl, [160, 184, 204, 255]);
+    }
+
+    // Plot each stop's ToF depth cells and LiDAR forward clearance arc
+    for stop in stops {
+        let base_deg = stop.nominal_bearing_deg;
+
+        if let Some(depth) = &stop.depth
+            && depth.available
+        {
+            for row in 0..8 {
+                for col in 0..8 {
+                    let mm = depth.raw_mm[row][col];
+                    if mm == 0 || mm >= 3900 {
+                        continue;
+                    }
+                    let dist_m = (f64::from(mm) / 1000.0).min(MAX_R_M);
+                    let col_offset_deg = ((col as f64 + 0.5) / 8.0 - 0.5) * TOF_HFOV_DEG;
+                    let ang = (base_deg + col_offset_deg).to_radians();
+                    let r_px = (dist_m as f32) * PPM;
+                    let px = CX + (ang.sin() as f32) * r_px;
+                    let py = CY - (ang.cos() as f32) * r_px;
+                    let (col_rgba, radius) = match depth.kinds[row][col] {
+                        DepthKind::Drop => ([248, 86, 86, 255], 4.2),
+                        DepthKind::Low => ([248, 178, 56, 255], 4.0),
+                        DepthKind::Raised => ([136, 192, 240, 255], 2.8),
+                        DepthKind::Floor => ([52, 188, 168, 255], 2.4),
+                        DepthKind::None => ([92, 116, 138, 255], 2.0),
+                    };
+                    c.disk((px, py), radius, col_rgba);
+                }
+            }
+        }
+
+        // LiDAR forward clearance arc across ±22° for this stop
+        if let Some(clr) = stop.forward_clearance_m
+            && clr.is_finite()
+            && clr > 0.0
+        {
+            let r_px = (clr.min(MAX_R_M) as f32) * PPM;
+            let arc_col = if stop.reflex_veto || clr < 0.25 {
+                [248, 102, 102, 255]
+            } else {
+                [105, 227, 206, 255]
+            };
+            let segs = 8;
+            let mut prev = None;
+            for k in 0..=segs {
+                let frac = (k as f64 / segs as f64) - 0.5;
+                let ang = (base_deg + frac * 44.0).to_radians();
+                let pt = (
+                    CX + (ang.sin() as f32) * r_px,
+                    CY - (ang.cos() as f32) * r_px,
+                );
+                if let Some(p0) = prev {
+                    c.line(p0, pt, 2.5, arc_col);
+                }
+                prev = Some(pt);
+            }
+        }
+    }
+
+    // Center Mouse chassis marker facing UP
+    c.disk((CX, CY), 12.0, [24, 44, 58, 255]);
+    c.circle_stroke((CX, CY), 12.0, 1.5, [105, 227, 206, 255]);
+    c.polygon(
+        &[(CX, CY - 9.0), (CX - 6.0, CY + 6.0), (CX + 6.0, CY + 6.0)],
+        [105, 227, 206, 255],
+    );
+
+    let png = c.finish()?;
+    Ok((png, SIZE, SIZE))
+}
+
+impl MouseWorkspace {
+    pub(super) async fn survey_from_here_tool(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let stops_requested = match args.get("stops") {
+            None => DEFAULT_STOPS,
+            Some(v) => {
+                let Some(n) = v.as_u64() else {
+                    return Ok(Outcome::Tool(
+                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                    ));
+                };
+                let n = n as usize;
+                if !(MIN_STOPS..=MAX_STOPS).contains(&n) {
+                    return Ok(Outcome::Tool(
+                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                    ));
+                }
+                n
+            }
+        };
+        let clockwise = args
+            .get("clockwise")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_depth = args
+            .get("include_depth")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let return_to_start = args
+            .get("return_to_start")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if !self.allow_motion {
+            return Ok(Outcome::Tool(veto("motion_disabled")));
+        }
+        let initial_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(v) = self.motion_veto(&initial_vitals) {
+            return Ok(Outcome::Tool(v));
+        }
+
+        self.offered = None;
+        let step_angle_deg = (360.0 / stops_requested as f64) * if clockwise { 1.0 } else { -1.0 };
+        let legs_per_stop = pivot_legs(step_angle_deg);
+
+        let start_pose = match (&self.target, &self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                let status = self
+                    .live_get_json("/status", deadline, cancel.clone())
+                    .await?;
+                parse_status_pose(&status)
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => sim.pose,
+            _ => return Err("inconsistent mouse workspace state".into()),
+        };
+
+        let mut captured: Vec<SurveyStop> = Vec::with_capacity(stops_requested);
+        let mut max_excursion_m = 0.0_f64;
+        let mut aborted_reason: Option<String> = None;
+        let mut returned_to_start = false;
+
+        for idx in 0..stops_requested {
+            if cancel.is_cancelled() || deadline <= Instant::now() {
+                aborted_reason = Some("cancelled_or_deadline".into());
+                break;
+            }
+            let nominal_bearing = (idx as f64 * step_angle_deg).rem_euclid(360.0);
+
+            // Capture settled view + depth + pose/clearance at this stop.
+            let stop = match (&self.target, &mut self.sim) {
+                (MouseTarget::Live { .. }, _) => {
+                    let status = self
+                        .live_get_json("/status", deadline, cancel.clone())
+                        .await?;
+                    let pose = parse_status_pose(&status);
+                    let forward_clearance_m =
+                        status["motion"]["lidar"]["forward_clearance_m"].as_f64();
+                    let reflex_veto = status["motion"]["lidar"]["reflex_veto"]
+                        .as_bool()
+                        .unwrap_or(false);
+                    let frame_bytes = self.fresh_frame(deadline, cancel.clone()).await?;
+                    let depth = if include_depth {
+                        match self
+                            .live_get_json("/terrain", deadline, cancel.clone())
+                            .await
+                        {
+                            Ok(t) => Some(SurveyDepth::from_live_terrain(&t)),
+                            Err(_) => Some(SurveyDepth::unavailable()),
+                        }
+                    } else {
+                        None
+                    };
+                    SurveyStop {
+                        index: idx + 1,
+                        nominal_bearing_deg: nominal_bearing,
+                        pose,
+                        forward_clearance_m,
+                        reflex_veto,
+                        depth,
+                        frame_bytes,
+                    }
+                }
+                (MouseTarget::Simulated(_), Some(sim)) => {
+                    let frame = sim.optics();
+                    let png = sim.camera(frame)?;
+                    let depth = if include_depth {
+                        let (raw_mm, kind_strs) = sim.depth_frame();
+                        let mut kinds = [[DepthKind::None; 8]; 8];
+                        for r in 0..8 {
+                            for col in 0..8 {
+                                kinds[r][col] = DepthKind::from_str(kind_strs[r][col]);
+                            }
+                        }
+                        Some(SurveyDepth::from_grid(raw_mm, kinds, None, None))
+                    } else {
+                        None
+                    };
+                    SurveyStop {
+                        index: idx + 1,
+                        nominal_bearing_deg: nominal_bearing,
+                        pose: sim.pose,
+                        forward_clearance_m: Some(sim.forward_clearance_m),
+                        reflex_veto: sim.forward_clearance_m < 0.25,
+                        depth,
+                        frame_bytes: png,
+                    }
+                }
+                _ => return Err("inconsistent mouse workspace state".into()),
+            };
+
+            max_excursion_m = max_excursion_m.max(start_pose.position.distance(stop.pose.position));
+            captured.push(stop);
+
+            let is_last = idx + 1 == stops_requested;
+            let should_pivot = !is_last || return_to_start;
+            if !should_pivot {
+                break;
+            }
+
+            // Re-verify safety gates before every pivot leg.
+            let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+            if let Some(v) = self.motion_veto(&pre_vitals) {
+                aborted_reason = Some(v["reason"].as_str().unwrap_or("motion_vetoed").to_owned());
+                break;
+            }
+
+            let mut leg_failed: Option<String> = None;
+            for &leg_deg in &legs_per_stop {
+                if cancel.is_cancelled() || deadline <= Instant::now() {
+                    leg_failed = Some("cancelled_or_deadline".into());
+                    break;
+                }
+                let step_res = if let Some(sim) = self.sim.as_mut() {
+                    sim.pivot(leg_deg)
+                } else {
+                    let move_spec = format!("pivot:{leg_deg:.1}");
+                    match self
+                        .dispatch_motion(
+                            "/step",
+                            json!({"move": move_spec}),
+                            false,
+                            deadline,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            leg_failed = Some(err.to_string());
+                            break;
+                        }
+                    }
+                };
+                let ok = step_res["ok"].as_bool().unwrap_or(false);
+                let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
+                if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
+                    leg_failed = Some(
+                        step_res["stop_reason"]
+                            .as_str()
+                            .or_else(|| step_res["reason"].as_str())
+                            .or_else(|| step_res["error"].as_str())
+                            .unwrap_or("pivot_failed")
+                            .to_owned(),
+                    );
+                    break;
+                }
+            }
+            if let Some(reason) = leg_failed {
+                aborted_reason = Some(reason);
+                break;
+            }
+            if is_last && return_to_start {
+                returned_to_start = true;
+            }
+        }
+
+        let end_pose = match (&self.target, &self.sim) {
+            (MouseTarget::Live { .. }, _) => self
+                .live_get_json("/status", deadline, cancel)
+                .await
+                .map(|s| parse_status_pose(&s))
+                .unwrap_or_else(|_| captured.last().map_or(start_pose, |s| s.pose)),
+            (MouseTarget::Simulated(_), Some(sim)) => sim.pose,
+            _ => start_pose,
+        };
+        let net_drift_m = start_pose.position.distance(end_pose.position);
+        max_excursion_m = max_excursion_m.max(net_drift_m);
+
+        let mut images = Vec::new();
+        if !captured.is_empty() {
+            let (pano_jpeg, pw, ph) = render_survey_panorama(&captured)?;
+            let pano_label = format!(
+                "360° Survey Panorama ({}/{} stops, {:.0}° steps)",
+                captured.len(),
+                stops_requested,
+                step_angle_deg.abs()
+            );
+            let pano_img = ImageAttachment::from_bytes(
+                "image/jpeg",
+                &pano_jpeg,
+                Some(pw),
+                Some(ph),
+                Some(pano_label),
+            )
+            .map_err(|e| e.0)?;
+            self.save_tool_image(&pano_img.sha256, "jpg", &pano_jpeg);
+            images.push(pano_img);
+
+            if include_depth {
+                let (ring_png, rw, rh) = render_survey_depth_ring(&captured)?;
+                let ring_label = format!(
+                    "360° Polar ToF Depth + LiDAR Ring ({}/{} stops)",
+                    captured.len(),
+                    stops_requested
+                );
+                let ring_img = ImageAttachment::from_bytes(
+                    "image/png",
+                    &ring_png,
+                    Some(rw),
+                    Some(rh),
+                    Some(ring_label),
+                )
+                .map_err(|e| e.0)?;
+                self.save_tool_image(&ring_img.sha256, "png", &ring_png);
+                images.push(ring_img);
+            }
+        }
+
+        let low_hazards: Vec<Value> = captured
+            .iter()
+            .filter_map(|s| {
+                let d = s.depth.as_ref()?;
+                if d.available && (d.low_cells > 0 || d.drop_cells > 0) {
+                    Some(json!({
+                        "stop": s.index,
+                        "bearing_deg": s.nominal_bearing_deg,
+                        "finding": d.finding,
+                        "nearest_low_m": d.nearest_low_mm.map(|m| (f64::from(m) / 1000.0 * 1000.0).round() / 1000.0),
+                        "low_cells": d.low_cells,
+                        "drop_cells": d.drop_cells,
+                    }))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let stops_json: Vec<Value> = captured
+            .iter()
+            .map(|s| {
+                let mut item = json!({
+                    "index": s.index,
+                    "bearing_deg": s.nominal_bearing_deg,
+                    "heading_deg": (s.pose.heading_deg * 10.0).round() / 10.0,
+                    "forward_clearance_m": s.forward_clearance_m.map(|c| (c * 1000.0).round() / 1000.0),
+                    "reflex_veto": s.reflex_veto,
+                });
+                if let Some(d) = &s.depth {
+                    item["tof"] = d.to_json();
+                }
+                item
+            })
+            .collect();
+
+        let completed_full_circle = captured.len() == stops_requested && aborted_reason.is_none();
+        let source = match self.target {
+            MouseTarget::Live { .. } => "live",
+            MouseTarget::Simulated(_) => "simulated",
+        };
+        let result = json!({
+            "ok": !captured.is_empty() && aborted_reason.is_none(),
+            "source": source,
+            "stops_requested": stops_requested,
+            "stops_completed": captured.len(),
+            "step_angle_deg": (step_angle_deg * 10.0).round() / 10.0,
+            "completed_full_circle": completed_full_circle,
+            "returned_to_start": returned_to_start,
+            "aborted_reason": aborted_reason,
+            "start_pose": start_pose,
+            "end_pose": end_pose,
+            "net_drift_m": (net_drift_m * 1000.0).round() / 1000.0,
+            "max_excursion_m": (max_excursion_m * 1000.0).round() / 1000.0,
+            "low_hazards": low_hazards,
+            "stops": stops_json,
+        });
+
+        if images.is_empty() {
+            Ok(Outcome::Tool(result))
+        } else {
+            Ok(Outcome::ToolWithImages { result, images })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mouse::{MouseTarget, MouseWorkspace, SimMouseConfig};
+    use std::time::Duration;
+
+    #[test]
+    fn pivot_legs_always_respect_ninety_degree_step_limit() {
+        assert_eq!(pivot_legs(60.0), vec![60.0]);
+        assert_eq!(pivot_legs(-60.0), vec![-60.0]);
+        assert_eq!(pivot_legs(90.0), vec![90.0]);
+        assert_eq!(pivot_legs(120.0), vec![60.0, 60.0]);
+        assert_eq!(pivot_legs(-180.0), vec![-90.0, -90.0]);
+    }
+
+    #[tokio::test]
+    async fn sim_survey_6x60_captures_pano_and_detects_low_box_in_depth_ring() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-sim-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let notes = dir.join("mouse-notes.md");
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                fixed_camera: true,
+                ..Default::default()
+            }),
+            true,
+            notes,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(&json!({}), deadline, CancellationToken::new())
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["stops_requested"], 6);
+                assert_eq!(result["stops_completed"], 6);
+                assert_eq!(result["step_angle_deg"], 60.0);
+                assert_eq!(result["completed_full_circle"], true);
+                assert_eq!(result["returned_to_start"], true);
+                assert_eq!(images.len(), 2, "expected panorama JPEG + polar depth PNG");
+                assert_eq!(images[0].media_type, "image/jpeg");
+                assert_eq!(images[0].width, Some(976));
+                assert_eq!(images[0].height, Some(544));
+                assert_eq!(images[1].media_type, "image/png");
+                assert_eq!(images[1].width, Some(560));
+                assert_eq!(images[1].height, Some(560));
+
+                // Stop 1 (0° start heading) faces the below-LiDAR red box at (0, 0.52)
+                // and must report it in low_hazards!
+                let hazards = result["low_hazards"].as_array().unwrap();
+                assert!(
+                    hazards
+                        .iter()
+                        .any(|h| h["stop"] == 1 && h["low_cells"].as_u64().unwrap_or(0) > 0),
+                    "expected stop 1 to detect simulated low box: {hazards:?}"
+                );
+                // Both artifacts were also saved to <session>/tool-images/.
+                assert!(
+                    dir.join("tool-images")
+                        .join(format!("{}.jpg", images[0].sha256))
+                        .is_file()
+                );
+                assert!(
+                    dir.join("tool-images")
+                        .join(format!("{}.png", images[1].sha256))
+                        .is_file()
+                );
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn survey_refuses_when_disarmed_or_tethered() {
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                fixed_camera: true,
+                ..Default::default()
+            }),
+            false,
+            "unused".into(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = ws
+            .survey_from_here_tool(&json!({}), deadline, CancellationToken::new())
+            .await
+            .unwrap();
+        match out {
+            Outcome::Tool(v) => assert_eq!(v["reason"], "motion_disabled"),
+            other => panic!("expected veto Tool, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_survey_captures_terrain_pivots_and_returns_partial_on_veto() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Tiny valid 16x16 JPEG for loopback /snapshot.jpg.
+        let tiny_jpeg = {
+            let mut c = Canvas::new(16, 16);
+            c.rect(0.0, 0.0, 16.0, 16.0, [40, 120, 180, 255]);
+            c.finish_jpeg(80).unwrap()
+        };
+        let step_calls = Arc::new(AtomicUsize::new(0));
+        let srv_steps = Arc::clone(&step_calls);
+        let srv_jpeg = tiny_jpeg.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (ct, body): (&str, Vec<u8>) = if first_line.starts_with("GET /status ") {
+                    let step_n = srv_steps.load(Ordering::Relaxed);
+                    let h = step_n as f64 * 60.0;
+                    let last_step = if step_n == 0 {
+                        Value::Null
+                    } else if step_n == 1 {
+                        json!({
+                            "step_id": 1,
+                            "move_spec": "pivot:60.0",
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 60.0
+                        })
+                    } else {
+                        json!({
+                            "step_id": step_n,
+                            "move_spec": "pivot:60.0",
+                            "stop_reason": "reflex_veto",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 4.0
+                        })
+                    };
+                    let j = json!({
+                        "hardware": {"camera": {"mount": "fixed"}},
+                        "world": {"pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": h}},
+                        "power": {"tether_state": "disconnected", "state": "discharging", "v_volts": 11.8},
+                        "motion": {
+                            "motion_enabled": true,
+                            "mode": "idle",
+                            "last_step": last_step,
+                            "lidar": {"forward_clearance_m": 0.85, "forward_coverage_ok": true, "reflex_veto": false}
+                        }
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /motion ") {
+                    let step_n = srv_steps.load(Ordering::Relaxed);
+                    let last_step = if step_n == 0 {
+                        Value::Null
+                    } else if step_n == 1 {
+                        json!({
+                            "step_id": 1,
+                            "move_spec": "pivot:60.0",
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 60.0
+                        })
+                    } else {
+                        json!({
+                            "step_id": step_n,
+                            "move_spec": "pivot:60.0",
+                            "stop_reason": "reflex_veto",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 4.0
+                        })
+                    };
+                    let j = json!({
+                        "motion_enabled": true,
+                        "mode": "idle",
+                        "active_step_id": null,
+                        "last_step": last_step
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /snapshot.jpg ") {
+                    ("image/jpeg", srv_jpeg.clone())
+                } else if first_line.starts_with("GET /terrain ") {
+                    let mut raw = vec![vec![1200u16; 8]; 8];
+                    raw[5][3] = 340;
+                    let j = json!({
+                        "depth": {"raw_mm": raw},
+                        "observation": {"estimate": {"local_map": {"samples": [
+                            {"row": 5, "col": 3, "kind": "low"},
+                            {"row": 6, "col": 4, "kind": "floor"}
+                        ]}}},
+                        "summary": {"finding": "low", "nearest_low_mm": 340.0, "low": 1, "supported": 1, "raised": 0}
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("POST /step ") {
+                    let call = srv_steps.fetch_add(1, Ordering::Relaxed) + 1;
+                    let j = json!({"ok": true, "accepted": true, "step_id": call});
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else {
+                    ("application/json", b"{\"ok\":true}".to_vec())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-live-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Live {
+                base_url: format!("http://{addr}"),
+            },
+            true,
+            dir.join("mouse-notes.md"),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(&json!({"stops": 6}), deadline, CancellationToken::new())
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["source"], "live");
+                assert_eq!(result["stops_completed"], 2);
+                assert_eq!(result["completed_full_circle"], false);
+                assert_eq!(result["aborted_reason"], "reflex_veto");
+                assert_eq!(images.len(), 2);
+                let hazards = result["low_hazards"].as_array().unwrap();
+                assert!(!hazards.is_empty());
+                assert_eq!(hazards[0]["nearest_low_m"], 0.34);
+            }
+            other => panic!("expected partial ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
