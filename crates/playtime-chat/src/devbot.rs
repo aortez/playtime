@@ -525,7 +525,8 @@ impl DevbotWorkspace {
                 ],
                 "pending_inbox_notes": 0,
                 "findings_count": 1,
-                "frontier": {"present": false}
+                "frontier": {"present": false},
+                "recent_actions": []
             })),
             "devbot_goals" => Ok(json!({
                 "goals_digest": "a".repeat(64),
