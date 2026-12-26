@@ -6,8 +6,9 @@
 
 use crate::{
     model::{
-        ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
-        ProposalStatus, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+        ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
+        MouseSpatialAnnotation, ProposalCard, ProposalStatus, SurveyStopAnnotation, ToolStatus,
+        ToolTrace, TurnImage, TurnStatus, TurnUsage,
     },
     panel::{ChatBackend, ChatCommand, ChatEvent},
 };
@@ -593,6 +594,7 @@ impl PlaytimeRunner {
                     status: ToolStatus::Done,
                     summary: Some("11.85 V · unplugged · clr 0.78 m".into()),
                     detail: Some("{\n  \"battery_v\": 11.85,\n  \"tether_state\": \"disconnected\",\n  \"forward_clearance_m\": 0.78\n}".into()),
+                    spatial: None,
                 },
                 ToolTrace {
                     index: 2,
@@ -600,6 +602,7 @@ impl PlaytimeRunner {
                     status: ToolStatus::Done,
                     summary: Some("640x480 JPEG · Fixed front camera".into()),
                     detail: None,
+                    spatial: None,
                 },
                 ToolTrace {
                     index: 3,
@@ -607,6 +610,7 @@ impl PlaytimeRunner {
                     status: ToolStatus::Error,
                     summary: Some("motion_disabled — queued for operator confirmation".into()),
                     detail: Some("{\n  \"mode\": \"cruise\",\n  \"duration_s\": 20.0,\n  \"speed_mps\": 0.14\n}".into()),
+                    spatial: None,
                 },
             ],
             images: Vec::new(),
@@ -1318,6 +1322,7 @@ impl TurnStreamReducer {
                         status: ToolStatus::Running,
                         summary: None,
                         detail,
+                        spatial: None,
                     });
                     self.live_status = Some(format!("tool:{name}"));
                     self.pending_tool_name = Some(name);
@@ -1338,6 +1343,11 @@ impl TurnStreamReducer {
                         ToolStatus::Error
                     };
                     last.summary = Some(summary);
+                    if self.preset == ChatPreset::Mouse
+                        && let Some(name) = tool_name.as_deref()
+                    {
+                        last.spatial = extract_mouse_spatial(name, val);
+                    }
                     if let Ok(pretty) = serde_json::to_string_pretty(val) {
                         let clipped = truncate_chars(&pretty, MAX_DETAIL_CHARS);
                         last.detail = Some(match last.detail.take() {
@@ -1476,6 +1486,101 @@ impl TurnStreamReducer {
             }
             _ => None,
         }
+    }
+}
+
+fn extract_mouse_spatial(tool_name: &str, val: &Value) -> Option<MouseSpatialAnnotation> {
+    match tool_name {
+        "survey_from_here" => {
+            let start = val.get("start_pose")?;
+            let start_x_m = start["x_m"].as_f64()?;
+            let start_y_m = start["y_m"].as_f64()?;
+            let start_heading_deg = start["heading_deg"].as_f64().unwrap_or(0.0);
+            if !start_x_m.is_finite() || !start_y_m.is_finite() || !start_heading_deg.is_finite() {
+                return None;
+            }
+            let stops: Vec<SurveyStopAnnotation> = val["stops"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| {
+                    let index = s["index"].as_u64()?;
+                    let bearing_deg = s["bearing_deg"].as_f64()?;
+                    let heading_deg = s["heading_deg"]
+                        .as_f64()
+                        .unwrap_or(start_heading_deg + bearing_deg);
+                    let forward_clearance_m = s["forward_clearance_m"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let tof = s.get("tof");
+                    let low_cells = tof.and_then(|t| t["low_cells"].as_u64()).unwrap_or(0);
+                    let drop_cells = tof.and_then(|t| t["drop_cells"].as_u64()).unwrap_or(0);
+                    let nearest_low_m = tof
+                        .and_then(|t| t["nearest_low_mm"].as_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|mm| mm / 1000.0);
+                    Some(SurveyStopAnnotation {
+                        index,
+                        bearing_deg,
+                        heading_deg,
+                        forward_clearance_m,
+                        low_hazard: low_cells > 0 || drop_cells > 0,
+                        nearest_low_m,
+                    })
+                })
+                .collect();
+            (!stops.is_empty()).then_some(MouseSpatialAnnotation::Survey {
+                start_x_m,
+                start_y_m,
+                start_heading_deg,
+                stops,
+            })
+        }
+        "goto" | "orbit_landmark" | "navigate_to_viewpoint" | "move_path" => {
+            let plan = val
+                .get("plan")
+                .filter(|v| v.is_object())
+                .or_else(|| val.get("initial_plan").filter(|v| v.is_object()))?;
+            let mut world_waypoints: Vec<[f64; 2]> = plan
+                .get("world_waypoints")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pt| {
+                            let a = pt.as_array()?;
+                            let x = a.first()?.as_f64()?;
+                            let y = a.get(1)?.as_f64()?;
+                            (x.is_finite() && y.is_finite()).then_some([x, y])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if world_waypoints.is_empty()
+                && let Some(goal) = plan.get("goal_world").and_then(Value::as_array)
+                && let (Some(x), Some(y)) = (
+                    goal.first().and_then(Value::as_f64),
+                    goal.get(1).and_then(Value::as_f64),
+                )
+                && x.is_finite()
+                && y.is_finite()
+            {
+                world_waypoints.push([x, y]);
+            }
+            if world_waypoints.is_empty() {
+                return None;
+            }
+            let dry_run = val["dry_run"].as_bool().unwrap_or(false);
+            let label = if dry_run {
+                format!("{tool_name} (preview)")
+            } else {
+                tool_name.to_owned()
+            };
+            Some(MouseSpatialAnnotation::PlannedRoute {
+                label,
+                dry_run,
+                world_waypoints,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -3369,5 +3474,57 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert!(updated.needs_recovery);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reducer_extracts_spatial_annotations_for_survey_and_planned_goto() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-spatial".into(),
+                prompt: "Survey and plan goto".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::Armed,
+            Some(131_072),
+            75,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"survey_from_here","arguments":{}}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"stops_requested":2,"stops_completed":2,"start_pose":{"x_m":0.15,"y_m":-0.2,"heading_deg":10.0},"stops":[{"index":1,"bearing_deg":0.0,"heading_deg":10.0,"forward_clearance_m":0.7,"tof":{"low_cells":12,"drop_cells":0,"nearest_low_mm":340}},{"index":2,"bearing_deg":60.0,"heading_deg":70.0,"forward_clearance_m":1.4,"tof":{"low_cells":0,"drop_cells":0}}]}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"goto","arguments":{"x_m":0.5,"y_m":0.8,"dry_run":true}}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"dry_run":true,"plan":{"goal_world":[0.5,0.8],"world_waypoints":[[0.2,0.3],[0.5,0.8]]}}}}"#,
+        );
+
+        assert_eq!(reducer.turn.tools.len(), 2);
+        match reducer.turn.tools[0].spatial.as_ref() {
+            Some(MouseSpatialAnnotation::Survey {
+                start_x_m,
+                start_y_m,
+                stops,
+                ..
+            }) => {
+                assert_eq!((*start_x_m, *start_y_m), (0.15, -0.2));
+                assert_eq!(stops.len(), 2);
+                assert!(stops[0].low_hazard);
+                assert_eq!(stops[0].nearest_low_m, Some(0.34));
+                assert!(!stops[1].low_hazard);
+            }
+            other => panic!("expected Survey annotation, got {other:?}"),
+        }
+        assert_eq!(
+            reducer.turn.tools[1].spatial,
+            Some(MouseSpatialAnnotation::PlannedRoute {
+                label: "goto (preview)".into(),
+                dry_run: true,
+                world_waypoints: vec![[0.2, 0.3], [0.5, 0.8]],
+            })
+        );
     }
 }

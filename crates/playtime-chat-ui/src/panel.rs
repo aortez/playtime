@@ -128,6 +128,7 @@ pub struct ChatPanel {
     notes_draft: String,
     notes_open: bool,
     notes_dirty: bool,
+    media_open: bool,
 }
 
 impl Default for ChatPanel {
@@ -161,6 +162,7 @@ impl ChatPanel {
             notes_draft: String::new(),
             notes_open: false,
             notes_dirty: false,
+            media_open: false,
         }
     }
 
@@ -173,6 +175,28 @@ impl ChatPanel {
         self.open = true;
         self.composer = prompt;
         self.focus_composer = true;
+    }
+
+    /// Insert or replace prompt text in the composer (appends cleanly when the
+    /// user already started typing) and focus the input box.
+    pub fn insert_prompt(&mut self, text: &str) {
+        self.open = true;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if self.composer.trim().is_empty() {
+                self.composer = trimmed.to_owned();
+            } else {
+                if !self.composer.ends_with([' ', '\n']) {
+                    self.composer.push(' ');
+                }
+                self.composer.push_str(trimmed);
+            }
+        }
+        self.focus_composer = true;
+    }
+
+    pub fn live_status(&self) -> Option<&str> {
+        self.live_status.as_deref()
     }
 
     pub fn selected_session(&self) -> Option<&str> {
@@ -215,6 +239,7 @@ impl ChatPanel {
                 if self.selected_session.as_deref() != Some(session_id.as_str()) {
                     self.notes_dirty = false;
                     self.notes_open = false;
+                    self.media_open = false;
                 }
                 self.selected_session = Some(session_id);
                 self.turns = turns;
@@ -418,6 +443,31 @@ impl ChatPanel {
                     }
                 }
             }
+            let media_count: usize = self.turns.iter().map(|t| t.images.len()).sum();
+            if media_count > 0 {
+                let (fg, bg) = if self.media_open {
+                    (theme.sky, theme.tint_sky)
+                } else {
+                    (theme.ink_secondary, theme.tint_neutral)
+                };
+                let media_btn = egui::Button::new(
+                    RichText::new(format!("Media ({media_count})"))
+                        .small()
+                        .strong()
+                        .color(fg),
+                )
+                .fill(bg)
+                .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(media_btn)
+                    .on_hover_text(
+                        "Browse and enlarge any panorama, depth ring, map, or camera frame captured in this chat",
+                    )
+                    .clicked()
+                {
+                    self.media_open = !self.media_open;
+                }
+            }
             if let Some(banner) = &self.status_banner {
                 theme.pill_with_dot(ui, banner, theme.sky, theme.tint_sky, true);
             }
@@ -436,6 +486,10 @@ impl ChatPanel {
         {
             ui.add_space(4.0);
             self.draw_notes_editor(ui, controls, &sid, &mut commands);
+        }
+        if self.media_open && self.turns.iter().any(|t| !t.images.is_empty()) {
+            ui.add_space(4.0);
+            self.draw_media_gallery(ui);
         }
 
         // 3. Session selector dropdown
@@ -512,6 +566,103 @@ impl ChatPanel {
         }
 
         commands
+    }
+
+    fn draw_media_gallery(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
+        let entries: Vec<(usize, TurnImage)> = self
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .flat_map(|(t_idx, t)| {
+                t.images
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .map(move |img| (t_idx + 1, img))
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        theme
+            .card_frame(Stroke::new(1.0, theme.sky.linear_multiply(0.45)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Session Media ({})", entries.len()))
+                            .small()
+                            .strong()
+                            .color(theme.sky),
+                    );
+                    ui.label(
+                        RichText::new("Click any image to enlarge")
+                            .small()
+                            .color(theme.ink_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.media_open = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("playtime-chat-media-gallery")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (turn_num, img) in &entries {
+                                self.ensure_image_texture(ui.ctx(), img);
+                                egui::Frame::NONE
+                                    .fill(theme.bg_inset)
+                                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(132.0);
+                                        if let Some(tex) = self.textures.get(&img.id) {
+                                            let sz = tex.size_vec2();
+                                            let scale =
+                                                (124.0 / sz.x.max(1.0)).min(76.0 / sz.y.max(1.0));
+                                            let resp = ui.add(
+                                                egui::Image::new((tex.id(), sz * scale))
+                                                    .sense(egui::Sense::click()),
+                                            );
+                                            if resp.on_hover_text("Click to enlarge").clicked() {
+                                                self.enlarged_image =
+                                                    Some((img.id.clone(), img.label.clone()));
+                                            }
+                                        }
+                                        let caption = format!("T{turn_num} · {}", img.label);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(caption)
+                                                    .small()
+                                                    .color(theme.ink_secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn ensure_image_texture(&mut self, ctx: &egui::Context, img: &TurnImage) {
+        if !self.textures.contains_key(&img.id)
+            && !img.bytes.is_empty()
+            && let Ok(decoded) = image::load_from_memory(&img.bytes)
+        {
+            let rgba = decoded.to_rgba8();
+            let color_img = ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let tex = ctx.load_texture(&img.id, color_img, TextureOptions::LINEAR);
+            self.textures.insert(img.id.clone(), tex);
+        }
     }
 
     fn draw_notes_editor(
@@ -1001,20 +1152,7 @@ impl ChatPanel {
     }
 
     fn draw_inline_image(&mut self, ui: &mut egui::Ui, img: &TurnImage, max_width: f32) {
-        if !self.textures.contains_key(&img.id)
-            && !img.bytes.is_empty()
-            && let Ok(decoded) = image::load_from_memory(&img.bytes)
-        {
-            let rgba = decoded.to_rgba8();
-            let color_img = ColorImage::from_rgba_unmultiplied(
-                [rgba.width() as usize, rgba.height() as usize],
-                rgba.as_raw(),
-            );
-            let tex = ui
-                .ctx()
-                .load_texture(&img.id, color_img, TextureOptions::LINEAR);
-            self.textures.insert(img.id.clone(), tex);
-        }
+        self.ensure_image_texture(ui.ctx(), img);
         let Some(tex) = self.textures.get(&img.id) else {
             return;
         };
@@ -1285,6 +1423,7 @@ mod tests {
                     status: ToolStatus::Done,
                     summary: Some("11.9 V · unplugged".into()),
                     detail: Some("{\"battery_v\": 11.9}".into()),
+                    spatial: None,
                 }],
                 proposals: vec![ProposalCard {
                     id: "p1".into(),
@@ -1377,6 +1516,61 @@ mod tests {
             vec![ChatCommand::SendPrompt {
                 session_id: None,
                 prompt: "Inspect current clearance".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn media_gallery_and_insert_prompt_work_cleanly() {
+        let mut png = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 180, 160, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let mut panel = ChatPanel::new(ChatConfigView::default());
+        panel.insert_prompt("Check (x_m=+0.40, y_m=+0.80)");
+        panel.insert_prompt("and pin any obstacle.");
+        panel.apply_event(ChatEvent::HistoryLoaded {
+            session_id: "s1".into(),
+            turns: vec![ChatTurn {
+                id: "t1".into(),
+                prompt: "Survey".into(),
+                status: TurnStatus::Completed,
+                images: vec![TurnImage {
+                    id: "pano-1".into(),
+                    label: "360° Survey Panorama".into(),
+                    mime: "image/png".into(),
+                    bytes: png,
+                }],
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(520.0, 620.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+        assert!(harness.query_by_label("Media (1)").is_some());
+        harness.get_by_label("Media (1)").click();
+        harness.run();
+        assert!(harness.query_by_label("Session Media (1)").is_some());
+        harness.get_by_label("Send").click();
+        harness.run();
+        drop(harness);
+
+        assert_eq!(
+            backend.dispatched,
+            vec![ChatCommand::SendPrompt {
+                session_id: Some("s1".into()),
+                prompt: "Check (x_m=+0.40, y_m=+0.80) and pin any obstacle.".into(),
             }]
         );
     }

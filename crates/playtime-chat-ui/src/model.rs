@@ -115,8 +115,42 @@ pub enum ToolStatus {
     Error,
 }
 
+/// One captured heading stop inside a `survey_from_here` spatial overlay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurveyStopAnnotation {
+    pub index: u64,
+    pub bearing_deg: f64,
+    pub heading_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_clearance_m: Option<f64>,
+    #[serde(default)]
+    pub low_hazard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_low_m: Option<f64>,
+}
+
+/// Structured spatial geometry extracted from untruncated Mouse tool results so
+/// host map/3D views (e.g. `mouse-desktop`) can overlay surveys and planned
+/// routes cleanly without scraping truncated tool detail text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MouseSpatialAnnotation {
+    Survey {
+        start_x_m: f64,
+        start_y_m: f64,
+        start_heading_deg: f64,
+        stops: Vec<SurveyStopAnnotation>,
+    },
+    PlannedRoute {
+        label: String,
+        #[serde(default)]
+        dry_run: bool,
+        world_waypoints: Vec<[f64; 2]>,
+    },
+}
+
 /// One tool invocation inside a chat turn.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolTrace {
     pub index: usize,
     pub name: String,
@@ -125,6 +159,8 @@ pub struct ToolTrace {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<MouseSpatialAnnotation>,
 }
 
 /// Inline image captured during a turn (e.g., Mouse `look` JPEG or map PNG).
