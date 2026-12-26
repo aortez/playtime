@@ -1936,6 +1936,11 @@ async fn get_vitals_reports_live_and_external_motion_across_checks() {
     ])
     .await;
     ws.allow_motion = false;
+    let tmp = std::env::temp_dir().join(format!(
+        "mouse-vitals-motion-test-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    ws.notes_path = tmp.join("mouse-notes.md");
 
     let v1 = call(&mut ws, "get_vitals", json!({})).await;
     assert_eq!(v1["moving_now"], false, "{v1}");
@@ -1966,5 +1971,94 @@ async fn get_vitals_reports_live_and_external_motion_across_checks() {
             .contains("chat motion is disarmed"),
         "{v3}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(server.await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn get_vitals_exposes_rich_host_identity_acoustic_and_optional_terrain() {
+    let rich_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "uptime_s": 7200.4,
+                "clients": 2,
+                "power": {"v_volts": 11.82, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+                "esp32": {"fw": 7, "power_w": 5.5, "current_a": 0.46, "ticks_l": 100, "ticks_r": 100},
+                "hardware": {
+                    "schema": "mouse.hardware.v1",
+                    "sensor_rig": "centered",
+                    "camera": {"mount": "fixed", "source": "rpicam", "projection_calibrated": false},
+                    "encoder_wheels": ["front_left", "front_right"],
+                    "lidar": {"height_mm": 150.0},
+                    "microphone": "chassis_mic",
+                    "front_depth": {"enabled": true, "calibration": "mouse_centered_v1", "mount": {"forward_mm": 95.0, "height_mm": 130.0}}
+                },
+                "host": {
+                    "cpu_cores": 4,
+                    "cpu_freq_mhz": 1500.0,
+                    "cpu_governor": "schedutil",
+                    "cpu_temp_c": 46.85,
+                    "cpu_usage_ratio": 0.052,
+                    "load1": 0.42, "load5": 0.31, "load15": 0.18,
+                    "mem_used_bytes": 262_144_000, "mem_total_bytes": 4_294_967_296u64, "mem_used_ratio": 0.061,
+                    "disk": {"used_bytes": 6_442_450_944u64, "available_bytes": 23_622_320_128u64, "total_bytes": 30_064_771_072u64, "used_ratio": 0.214},
+                    "fan": {"rpm": 2100, "pwm_ratio": 0.35},
+                    "pmic_power": {"ext5v_volts": 5.39, "total_watts": 1.83, "vdd_core_watts": 0.46, "wifi_watts": 0.21},
+                    "ipv4": "192.168.1.99",
+                    "wifi": [{"iface": "wlan0", "signal_dbm": -42.0, "link_quality": 68.0, "retries": 12}],
+                    "net": [{"iface": "wlan0", "carrier": true, "rx_bytes": 10_485_760, "tx_bytes": 52_428_800, "rx_errors": 0, "tx_errors": 1}]
+                },
+                "acoustic": {
+                    "state": "running", "sensor": "chassis_mic", "channels": 2, "sample_rate_hz": 48000, "age_ms": 14,
+                    "baseline_ready": true, "baseline_rms_dbfs": -59.6, "clipped_frames_total": 3, "xruns_total": 0,
+                    "latest": {"rms_dbfs": -58.2, "peak_hz": 140.6, "spectral_flux": 3.1, "clipped": false},
+                    "delta": {"delta_rms_db": 1.4, "transient": false}
+                },
+                "motion": {
+                    "mode": "idle", "motion_enabled": true,
+                    "lidar": {"forward_clearance_m": 0.65, "forward_coverage_ok": true, "reflex_veto": false}
+                }
+            }),
+        )
+    };
+    let terrain_reply = reply(
+        "GET /terrain",
+        json!({
+            "schema": "mouse.terrain.v1",
+            "summary": {"state": "observed", "age_ms": 15, "finding": "untrusted_tilt", "supported": 22, "low": 0, "raised": 4},
+            "depth": {"raw_mm": [[4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000], [240, 240, 240, 240, 240, 240, 240, 240]]}
+        }),
+    );
+
+    let (mut ws, server) = fixture(vec![rich_status(), rich_status(), terrain_reply]).await;
+
+    // 1. Default get_vitals {} fetches ONLY /status and returns identity, host, acoustic, front_depth.
+    let v = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v["identity"]["platform"], "Waveshare RaspRover 4WD");
+    assert_eq!(v["identity"]["sbc"], "Raspberry Pi 5");
+    assert_eq!(v["identity"]["front_depth"], "DFRobot VL53L7CX 8x8 ToF");
+    assert_eq!(v["host"]["cpu_usage_pct"], 5.2);
+    assert_eq!(v["host"]["ram_used_mib"], 250.0);
+    assert_eq!(v["host"]["disk"]["used_pct"], 21.4);
+    assert_eq!(v["host"]["fan"]["rpm"], 2100);
+    assert_eq!(v["host"]["pmic"]["total_w"], 1.83);
+    assert_eq!(v["host"]["wifi"]["signal_dbm"], -42.0);
+    assert_eq!(v["host"]["wifi"]["rx_mib"], 10.0);
+    assert!(
+        v["host"].get("ipv4").is_none(),
+        "private IPv4 must stay omitted"
+    );
+    assert_eq!(v["acoustic"]["rms_dbfs"], -58.2);
+    assert_eq!(v["acoustic"]["peak_hz"], 140.6);
+    assert_eq!(v["front_depth"]["enabled"], true);
+    assert!(v.get("front_terrain").is_none());
+
+    // 2. get_vitals {"include_terrain": true} also fetches /terrain and returns the 8x8 depth summary + raw_mm.
+    let vt = call(&mut ws, "get_vitals", json!({"include_terrain": true})).await;
+    assert_eq!(vt["front_terrain"]["ok"], true);
+    assert_eq!(vt["front_terrain"]["supported"], 22);
+    assert_eq!(vt["front_terrain"]["raised"], 4);
+    assert_eq!(vt["front_terrain"]["raw_mm"][1][0], 240);
     assert!(server.await.unwrap().is_empty());
 }

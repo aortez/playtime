@@ -1070,14 +1070,21 @@ pub struct TurnStreamReducer {
     pending_tool_args: Option<Value>,
 }
 
-/// Side effect noticed while reducing one `--json` line (e.g., capture a live
-/// Mouse snapshot image after a successful `look` tool call).
+/// Image reference emitted by a Mouse tool result (`look`, `panorama`,
+/// or `get_map_image`) for inline display in [`crate::ChatPanel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MouseImageRef {
+    pub sha256: Option<String>,
+    pub ext: &'static str,
+    pub label: String,
+    pub fallback_snapshot: bool,
+}
+
+/// Side effect noticed while reducing one `--json` line (e.g., attach exact
+/// tool-rendered images saved under `<playtime_session>/tool-images/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamHook {
-    FetchMouseLookImage {
-        sha256: Option<String>,
-        label: String,
-    },
+    AttachMouseImages(Vec<MouseImageRef>),
 }
 
 impl TurnStreamReducer {
@@ -1244,8 +1251,63 @@ impl TurnStreamReducer {
                             .as_str()
                             .map(|m| format!("Mouse look ({m})"))
                             .unwrap_or_else(|| "Mouse look".into());
+                        let ext = if val["source"].as_str() == Some("simulated") {
+                            "png"
+                        } else {
+                            "jpg"
+                        };
                         let sha256 = val["sha256"].as_str().map(str::to_owned);
-                        return Some(StreamHook::FetchMouseLookImage { sha256, label });
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256,
+                            ext,
+                            label,
+                            fallback_snapshot: true,
+                        }]));
+                    }
+                    if ok && tool_name.as_deref() == Some("panorama") {
+                        let frames: Vec<MouseImageRef> = val["frames"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                            .filter_map(|(i, f)| {
+                                let sha = f["sha256"].as_str()?.to_owned();
+                                let ext = if f["source"].as_str() == Some("simulated") {
+                                    "png"
+                                } else {
+                                    "jpg"
+                                };
+                                let label = f["pan_deg"]
+                                    .as_f64()
+                                    .map(|p| format!("Panorama pan {p:+.0}°"))
+                                    .unwrap_or_else(|| format!("Panorama #{}", i + 1));
+                                Some(MouseImageRef {
+                                    sha256: Some(sha),
+                                    ext,
+                                    label,
+                                    fallback_snapshot: false,
+                                })
+                            })
+                            .collect();
+                        if !frames.is_empty() {
+                            return Some(StreamHook::AttachMouseImages(frames));
+                        }
+                    }
+                    if ok && tool_name.as_deref() == Some("get_map_image") {
+                        let rev = val["space"]["revision"].as_u64();
+                        let label = match rev {
+                            Some(r) => format!("Mouse map rev {r}"),
+                            None => "Mouse map".into(),
+                        };
+                        let sha256 = val["image_sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "png",
+                                label,
+                                fallback_snapshot: false,
+                            }]));
+                        }
                     }
                 }
                 None
@@ -1634,27 +1696,41 @@ fn run_playtime_chat_turn(
                         reducer.trigger_percent = t;
                     }
                     let hook = reducer.apply_json_line(&line);
-                    if let Some(StreamHook::FetchMouseLookImage { sha256, label }) = hook
-                        && let Some(ref base_url) = cfg.mouse.url
-                        && let Ok((200, bytes)) =
-                            http_get_bytes(base_url, "/snapshot.jpg", Duration::from_secs(2))
-                    {
-                        let img_id = sha256.unwrap_or_else(|| {
-                            format!("{}-img-{}", reducer.turn.id, reducer.turn.images.len() + 1)
-                        });
-                        let img_dir = session_dir.join("images");
-                        if ensure_private_dir(&img_dir).is_ok() {
-                            let _ = write_atomic_private(
-                                &img_dir.join(format!("{img_id}.jpg")),
-                                &bytes,
+                    if let Some(StreamHook::AttachMouseImages(refs)) = hook {
+                        for img_ref in refs {
+                            let loaded = load_mouse_tool_image(
+                                &playtime_session_dir,
+                                &img_ref,
+                                cfg.mouse.url.as_deref(),
                             );
+                            if let Some((ext, bytes)) = loaded {
+                                let img_id = img_ref.sha256.unwrap_or_else(|| {
+                                    format!(
+                                        "{}-img-{}",
+                                        reducer.turn.id,
+                                        reducer.turn.images.len() + 1
+                                    )
+                                });
+                                let img_dir = session_dir.join("images");
+                                if ensure_private_dir(&img_dir).is_ok() {
+                                    let _ = write_atomic_private(
+                                        &img_dir.join(format!("{img_id}.{ext}")),
+                                        &bytes,
+                                    );
+                                }
+                                let mime = if ext == "png" {
+                                    "image/png"
+                                } else {
+                                    "image/jpeg"
+                                };
+                                reducer.turn.images.push(TurnImage {
+                                    id: img_id,
+                                    label: img_ref.label,
+                                    mime: mime.into(),
+                                    bytes,
+                                });
+                            }
                         }
-                        reducer.turn.images.push(TurnImage {
-                            id: img_id,
-                            label,
-                            mime: "image/jpeg".into(),
-                            bytes,
-                        });
                     }
                     let _ = tx.send(WorkerMsg::TurnEvent(ChatEvent::TurnUpdated {
                         session_id: session_id.clone(),
@@ -1883,6 +1959,36 @@ fn resolve_held_model_lock(launcher: &Path, lock_name: &str) -> PathBuf {
     raw
 }
 
+fn load_mouse_tool_image(
+    playtime_session_dir: &Path,
+    img_ref: &MouseImageRef,
+    mouse_url: Option<&str>,
+) -> Option<(&'static str, Vec<u8>)> {
+    if let Some(sha) = img_ref.sha256.as_deref()
+        && !sha.is_empty()
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let dir = playtime_session_dir.join("tool-images");
+        let alt_ext = if img_ref.ext == "png" { "jpg" } else { "png" };
+        for ext in [img_ref.ext, alt_ext] {
+            let path = dir.join(format!("{sha}.{ext}"));
+            if let Ok(bytes) = fs::read(&path)
+                && !bytes.is_empty()
+            {
+                return Some((ext, bytes));
+            }
+        }
+    }
+    if img_ref.fallback_snapshot
+        && let Some(base_url) = mouse_url
+        && let Ok((200, bytes)) = http_get_bytes(base_url, "/snapshot.jpg", Duration::from_secs(2))
+        && !bytes.is_empty()
+    {
+        return Some(("jpg", bytes));
+    }
+    None
+}
+
 fn read_playtime_config_context(playtime_dir: &Path) -> Option<(u64, u64)> {
     let raw = fs::read(playtime_dir.join("config.json")).ok()?;
     let val: Value = serde_json::from_slice(&raw).ok()?;
@@ -2109,9 +2215,11 @@ mod tests {
             r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"thinking":"Check camera first."}}}"#,
             r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"look","arguments":{}}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"camera_mount":"fixed","width":640,"height":480,"sha256":"abc123"}}}"#,
-            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"drive_around","arguments":{"mode":"cruise","duration_s":15.0,"speed_mps":0.14}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"get_map_image","arguments":{}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"image_sha256":"deadbeef","space":{"revision":4877}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"tool","data":{"name":"drive_around","arguments":{"mode":"cruise","duration_s":15.0,"speed_mps":0.14}}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"reason":"motion_disabled","vetoed":true}}}"#,
-            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"model","data":{"purpose":"compaction","context_input_bound":198000}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":5,"kind":{"kind":"model","data":{"purpose":"compaction","context_input_bound":198000}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Proposed a 15s cruise card."}}}"#,
             r#"{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_finished","usage":{"known_generated_tokens":345}}}}"#,
         ];
@@ -2125,16 +2233,27 @@ mod tests {
 
         assert_eq!(
             hooks,
-            vec![StreamHook::FetchMouseLookImage {
-                sha256: Some("abc123".into()),
-                label: "Mouse look (fixed)".into(),
-            }]
+            vec![
+                StreamHook::AttachMouseImages(vec![MouseImageRef {
+                    sha256: Some("abc123".into()),
+                    ext: "jpg",
+                    label: "Mouse look (fixed)".into(),
+                    fallback_snapshot: true,
+                }]),
+                StreamHook::AttachMouseImages(vec![MouseImageRef {
+                    sha256: Some("deadbeef".into()),
+                    ext: "png",
+                    label: "Mouse map rev 4877".into(),
+                    fallback_snapshot: false,
+                }]),
+            ]
         );
         assert_eq!(reducer.turn.thinking_text, "Check camera first.");
         assert_eq!(reducer.turn.assistant_text, "Proposed a 15s cruise card.");
-        assert_eq!(reducer.turn.tools.len(), 2);
+        assert_eq!(reducer.turn.tools.len(), 3);
         assert_eq!(reducer.turn.tools[0].status, ToolStatus::Done);
-        assert_eq!(reducer.turn.tools[1].status, ToolStatus::Error);
+        assert_eq!(reducer.turn.tools[1].status, ToolStatus::Done);
+        assert_eq!(reducer.turn.tools[2].status, ToolStatus::Error);
         assert_eq!(reducer.turn.proposals.len(), 1);
         assert_eq!(reducer.turn.proposals[0].action, "drive_around");
         assert_eq!(reducer.turn.proposals[0].status, ProposalStatus::Pending);

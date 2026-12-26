@@ -430,7 +430,7 @@ impl ChatPanel {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_size([720.0, 540.0])
+                .default_size([920.0, 740.0])
                 .show(ui.ctx(), |ui| {
                     if let Some(tex) = self.textures.get(&img_id) {
                         let avail = ui.available_size();
@@ -864,8 +864,8 @@ impl ChatPanel {
             return;
         };
         let tex_sz = tex.size_vec2();
-        let target_w = max_width.min(280.0);
-        let scale = (target_w / tex_sz.x.max(1.0)).min(180.0 / tex_sz.y.max(1.0));
+        let target_w = max_width.min(340.0);
+        let scale = (target_w / tex_sz.x.max(1.0)).min(260.0 / tex_sz.y.max(1.0));
         let draw_sz = tex_sz * scale;
         egui::Frame::NONE
             .fill(self.theme.bg_inset)
