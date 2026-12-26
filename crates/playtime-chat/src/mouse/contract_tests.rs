@@ -2062,3 +2062,132 @@ async fn get_vitals_exposes_rich_host_identity_acoustic_and_optional_terrain() {
     assert_eq!(vt["front_terrain"]["raw_mm"][1][0], 240);
     assert!(server.await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn map_image_exposes_ordered_trail_route_recent_steps_and_persists_experience() {
+    // Build a 60-point L-shaped live trail with headings so decimation + geometry are verified.
+    let mut trail = Vec::new();
+    for i in 0..30 {
+        trail.push(json!({"x_m": 0.0, "y_m": (i as f64) * 0.04, "heading_deg": 0.0}));
+    }
+    for i in 1..=30 {
+        trail.push(json!({"x_m": (i as f64) * 0.04, "y_m": 29.0 * 0.04, "heading_deg": 90.0}));
+    }
+    let status_with_history = || {
+        reply(
+            "GET /status",
+            json!({
+                "uptime_s": 400.0,
+                "power": {"tether_state": "disconnected", "state": "discharging"},
+                "hardware": {"camera_mount": "fixed"},
+                "world": {"revision": 12, "pose": {"x_m": 1.2, "y_m": 1.16, "heading_deg": 90.0}, "trail_points": 60, "trail_saved_to_disk": false},
+                "motion": {
+                    "mode": "idle",
+                    "motion_enabled": true,
+                    "lidar": {"forward_clearance_m": 0.9, "forward_coverage_ok": true, "reflex_veto": false},
+                    "last_step": {"step_id": 2, "move_spec": "forward:0.20", "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 20.0, "gyro_deg": 0.5, "duration_ms": 900},
+                    "recent_steps": [
+                        {"step_id": 1, "move_spec": "pivot:90", "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 18.0, "gyro_deg": 89.2, "duration_ms": 1100, "start_pose": {"x_m": 0.0, "y_m": 1.16, "heading_deg": 0.0}, "end_pose": {"x_m": 0.0, "y_m": 1.16, "heading_deg": 90.0}},
+                        {"step_id": 2, "move_spec": "forward:0.20", "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 20.0, "gyro_deg": 0.5, "duration_ms": 900, "start_pose": {"x_m": 0.0, "y_m": 1.16, "heading_deg": 90.0}, "end_pose": {"x_m": 0.2, "y_m": 1.16, "heading_deg": 90.0}}
+                    ]
+                }
+            }),
+        )
+    };
+    let map_reply = reply(
+        "GET /map?cells=1",
+        json!({
+            "revision": 12,
+            "pose": {"x_m": 1.2, "y_m": 1.16, "heading_deg": 90.0},
+            "trail": trail,
+            "trail_saved_to_disk": false,
+            "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 1.0, "cells": "................"},
+            "landmarks": []
+        }),
+    );
+    let views_reply = reply(
+        "GET /viewpoints",
+        json!({"revision": 12, "pose": {"x_m": 1.2, "y_m": 1.16, "heading_deg": 90.0}, "viewpoints": []}),
+    );
+    let sectors_reply = reply(
+        "GET /lidar/sectors",
+        json!({"scan_age_ms": 20, "sectors": []}),
+    );
+
+    let (mut ws, server) = fixture(vec![
+        status_with_history(),
+        status_with_history(),
+        map_reply,
+        views_reply,
+        sectors_reply,
+    ])
+    .await;
+
+    let state = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(state["recent_steps"].as_array().unwrap().len(), 2);
+    assert_eq!(state["recent_steps"][0]["move_spec"], "pivot:90");
+    assert_eq!(state["recent_steps"][0]["end_pose"]["heading_deg"], 90.0);
+    assert_eq!(state["world"]["trail_points"], 60);
+    assert_eq!(state["world"]["trail_saved_to_disk"], false);
+
+    let img = call(&mut ws, "get_map_image", json!({})).await;
+    let ts = &img["space"]["trail_summary"];
+    assert_eq!(ts["points"], 60);
+    assert_eq!(ts["saved_to_disk"], false);
+    assert_eq!(ts["decimated_from"], 60);
+    assert!(ts["length_m"].as_f64().unwrap() > 2.3);
+    assert!(ts["net_displacement_m"].as_f64().unwrap() > 1.6);
+    let route = ts["route"].as_array().unwrap();
+    assert!(
+        route.len() <= 32 && route.len() >= 3,
+        "L-turn should preserve start, corner, and end cleanly: {route:?}"
+    );
+    assert_eq!(route[0]["x_m"], 0.0);
+    assert_eq!(route[0]["y_m"], 0.0);
+    assert_eq!(route[0]["heading_deg"], 0.0);
+    assert_eq!(route.last().unwrap()["x_m"], 1.2);
+    assert_eq!(route.last().unwrap()["heading_deg"], 90.0);
+    assert_eq!(img["body"]["recent_steps"].as_array().unwrap().len(), 2);
+    assert!(server.await.unwrap().is_empty());
+
+    // Experience persistence across MouseWorkspace::open invocations in the same session dir.
+    let tmp = std::env::temp_dir().join(format!(
+        "playtime-mouse-exp-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let notes = tmp.join("mouse-notes.md");
+    {
+        let mut sim1 = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+        let _ = call(&mut sim1, "step", json!({"kind": "pivot", "angle_deg": 45})).await;
+        assert_eq!(sim1.recent.len(), 1);
+    }
+    {
+        let sim2 = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            }),
+            true,
+            notes,
+        )
+        .unwrap();
+        assert_eq!(
+            sim2.recent.len(),
+            1,
+            "experience must persist across turns in the same session"
+        );
+        assert_eq!(sim2.recent[0]["tool"], "step");
+        assert_eq!(sim2.recent[0]["angle_deg"], 45);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -458,6 +458,8 @@ mod projection_tests {
             pan_deg: Some(0.),
             camera_fov_deg: Some(60.),
             trail: vec![],
+            trail_headings_deg: vec![],
+            trail_saved_to_disk: false,
             landmarks: vec![],
             viewpoints: vec![],
         };
