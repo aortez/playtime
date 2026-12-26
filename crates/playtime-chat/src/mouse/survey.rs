@@ -53,6 +53,7 @@ struct SurveyDepth {
     raised_cells: usize,
     drop_cells: usize,
     col_min_mm: [Option<u16>; 8],
+    floor_transition: Option<Value>,
 }
 
 impl SurveyDepth {
@@ -69,6 +70,7 @@ impl SurveyDepth {
             raised_cells: 0,
             drop_cells: 0,
             col_min_mm: [None; 8],
+            floor_transition: None,
         }
     }
 
@@ -136,6 +138,7 @@ impl SurveyDepth {
             raised_cells,
             drop_cells,
             col_min_mm,
+            floor_transition: None,
         }
     }
 
@@ -154,6 +157,7 @@ impl SurveyDepth {
         }
         let mut kinds = [[DepthKind::None; 8]; 8];
         for path in [
+            v["observation"]["local_map"]["samples"].as_array(),
             v["observation"]["estimate"]["local_map"]["samples"].as_array(),
             v["observation"]["estimate"]["evidence"].as_array(),
         ]
@@ -195,6 +199,7 @@ impl SurveyDepth {
         if let Some(n) = summary.get("supported").and_then(Value::as_u64) {
             depth.floor_cells = depth.floor_cells.max(n as usize);
         }
+        depth.floor_transition = floor_transition_from_live_terrain(v);
         depth
     }
 
@@ -299,7 +304,7 @@ impl SurveyDepth {
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "available": self.available,
             "finding": self.finding,
             "nearest_mm": self.nearest_mm,
@@ -309,8 +314,178 @@ impl SurveyDepth {
             "raised_cells": self.raised_cells,
             "drop_cells": self.drop_cells,
             "col_min_mm": self.col_min_mm,
-        })
+        });
+        if let Some(ft) = &self.floor_transition {
+            out["floor_transition"] = ft.clone();
+        }
+        out
     }
+}
+
+/// Derive a compact carpet/hardwood floor-edge cue from `moused`'s calibrated
+/// lower-three-row ToF cell heights (`observation.estimate.cells` = rows 5, 6, 7),
+/// even when IMU tilt is withheld (`finding == "untrusted_tilt"`).
+pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Value> {
+    let rows = terrain
+        .pointer("/observation/estimate/cells")
+        .and_then(Value::as_array)?;
+    if rows.len() < 3 {
+        return None;
+    }
+    let forward_offset_mm = terrain
+        .pointer("/depth/mount/forward_mm")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(95.0);
+
+    let parse_row = |idx: usize| -> [Option<(f64, f64)>; 8] {
+        let mut out = [None; 8];
+        if let Some(cols) = rows.get(idx).and_then(Value::as_array) {
+            for (c, cell) in cols.iter().take(8).enumerate() {
+                let Some(xyz) = cell.get("xyz_mm").and_then(Value::as_array) else {
+                    continue;
+                };
+                if let (Some(y_body), Some(z)) = (
+                    xyz.get(1).and_then(Value::as_f64),
+                    xyz.get(2).and_then(Value::as_f64),
+                ) && y_body.is_finite()
+                    && z.is_finite()
+                {
+                    out[c] = Some((y_body - forward_offset_mm, z));
+                }
+            }
+        }
+        out
+    };
+
+    let r5 = parse_row(0);
+    let r6 = parse_row(1);
+    let r7 = parse_row(2);
+
+    let r6_vals: Vec<(f64, f64)> = r6.into_iter().flatten().collect();
+    let r7_vals: Vec<(f64, f64)> = r7.into_iter().flatten().collect();
+    if r6_vals.len() < 5 || r7_vals.len() < 5 {
+        return None;
+    }
+    let mean_z = |v: &[(f64, f64)]| v.iter().map(|(_, z)| *z).sum::<f64>() / v.len() as f64;
+    let mean_y = |v: &[(f64, f64)]| v.iter().map(|(y, _)| *y).sum::<f64>() / v.len() as f64;
+    let round1 = |x: f64| (x * 10.0).round() / 10.0;
+    let round2 = |x: f64| (x * 100.0).round() / 100.0;
+
+    let r7_mean_z = mean_z(&r7_vals);
+    let r6_mean_z = mean_z(&r6_vals);
+    let r7_mean_y = mean_y(&r7_vals);
+    let r6_mean_y = mean_y(&r6_vals);
+
+    let mut paired_dz = Vec::new();
+    let mut drop_cols = 0usize;
+    let mut rise_cols = 0usize;
+    for c in 0..8 {
+        if let (Some((_, z6)), Some((_, z7))) = (r6[c], r7[c]) {
+            let dz = z6 - z7;
+            paired_dz.push(dz);
+            if dz <= -6.0 {
+                drop_cols += 1;
+            } else if dz >= 6.0 {
+                rise_cols += 1;
+            }
+        }
+    }
+    if paired_dz.len() < 5 {
+        return None;
+    }
+    let r6_minus_r7 = paired_dz.iter().sum::<f64>() / paired_dz.len() as f64;
+
+    let r5_vals: Vec<(f64, f64)> = r5.into_iter().flatten().collect();
+    let r5_mean_z = (!r5_vals.is_empty()).then(|| mean_z(&r5_vals));
+    let r5_below_cols = r5_vals.iter().filter(|(_, z)| *z <= -20.0).count();
+    let r5_far_raw_cols = terrain
+        .pointer("/depth/raw_mm/5")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter(|&mm| (460..3900).contains(&mm))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let (status, estimated_edge_m, note) = if r7_mean_z <= -18.0 {
+        (
+            "lower_or_specular_surface",
+            Some(round2((r7_mean_y / 1000.0).max(0.18))),
+            format!(
+                "Near floor (~{:.0}-{:.0} cm ahead) reads {:.1} mm below nominal carpet plane (consistent with smooth hardwood / specular floor ahead).",
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0,
+                -r7_mean_z
+            ),
+        )
+    } else if r6_minus_r7 <= -8.0 && drop_cols >= 5 {
+        let edge_m = round2(((r7_mean_y + r6_mean_y) * 0.5 / 1000.0).max(0.20));
+        (
+            "drop_ahead",
+            Some(edge_m),
+            format!(
+                "Floor drops {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with carpet-to-hardwood border or step-down).",
+                -r6_minus_r7,
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0,
+                drop_cols,
+                paired_dz.len()
+            ),
+        )
+    } else if r6_minus_r7 >= 8.0 && rise_cols >= 5 {
+        let edge_m = round2(((r7_mean_y + r6_mean_y) * 0.5 / 1000.0).max(0.20));
+        (
+            "step_up_ahead",
+            Some(edge_m),
+            format!(
+                "Floor rises {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with hardwood-to-carpet lip or threshold).",
+                r6_minus_r7,
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0,
+                rise_cols,
+                paired_dz.len()
+            ),
+        )
+    } else if r6_minus_r7.abs() < 6.0
+        && r5_mean_z.is_none_or(|z| z <= 5.0)
+        && (r5_below_cols >= 2 || (r5_vals.len() <= 4 && r5_far_raw_cols >= 2))
+    {
+        (
+            "far_drop_or_specular",
+            Some(0.36),
+            "Near floor (~21-30 cm) is level, but far row (~40-50 cm) shows drop/specular scatter (possible carpet-to-hardwood edge ~34-40 cm ahead).".to_owned(),
+        )
+    } else {
+        (
+            "level",
+            None,
+            "Near floor rows (~21-30 cm ahead) are level.".to_owned(),
+        )
+    };
+
+    let tilt_untrusted = terrain.pointer("/summary/finding").and_then(Value::as_str)
+        == Some("untrusted_tilt")
+        || terrain.pointer("/summary/tilt").is_none_or(Value::is_null);
+
+    let mut obj = json!({
+        "status": status,
+        "row7_mean_z_mm": round1(r7_mean_z),
+        "row6_mean_z_mm": round1(r6_mean_z),
+        "row6_minus_row7_mm": round1(r6_minus_r7),
+        "row5_valid_cols": r5_vals.len(),
+        "tilt_untrusted": tilt_untrusted,
+        "note": note,
+    });
+    if let Some(z5) = r5_mean_z {
+        obj["row5_mean_z_mm"] = json!(round1(z5));
+    }
+    if let Some(edge_m) = estimated_edge_m {
+        obj["estimated_edge_m"] = json!(edge_m);
+    }
+    Some(obj)
 }
 
 pub(super) fn forward_zones_from_live_terrain(terrain: &Value) -> Option<Value> {
@@ -883,6 +1058,25 @@ impl MouseWorkspace {
             })
             .collect();
 
+        let floor_transitions: Vec<Value> = captured
+            .iter()
+            .filter_map(|s| {
+                let ft = s.depth.as_ref()?.floor_transition.as_ref()?;
+                let status = ft["status"].as_str()?;
+                if status == "level" {
+                    return None;
+                }
+                Some(json!({
+                    "stop": s.index,
+                    "bearing_deg": s.nominal_bearing_deg,
+                    "status": status,
+                    "row6_minus_row7_mm": ft["row6_minus_row7_mm"],
+                    "estimated_edge_m": ft["estimated_edge_m"],
+                    "note": ft["note"],
+                }))
+            })
+            .collect();
+
         let stops_json: Vec<Value> = captured
             .iter()
             .map(|s| {
@@ -924,6 +1118,7 @@ impl MouseWorkspace {
             "panorama_sha256": panorama_sha256,
             "depth_ring_sha256": depth_ring_sha256,
             "low_hazards": low_hazards,
+            "floor_transitions": floor_transitions,
             "stops": stops_json,
         });
 
@@ -948,6 +1143,103 @@ mod tests {
         assert_eq!(pivot_legs(90.0), vec![90.0]);
         assert_eq!(pivot_legs(120.0), vec![60.0, 60.0]);
         assert_eq!(pivot_legs(-180.0), vec![-90.0, -90.0]);
+    }
+
+    #[test]
+    fn floor_transition_classifies_carpet_border_drop_hardwood_and_level() {
+        let make_row = |y_body: f64, zs: [Option<f64>; 8]| -> Value {
+            Value::Array(
+                zs.into_iter()
+                    .enumerate()
+                    .map(|(c, opt)| match opt {
+                        Some(z) => json!({
+                            "xyz_mm": [(c as f64 - 3.5) * 35.0, y_body, z],
+                            "depth_mm": 300,
+                            "mad_mm": 1.2,
+                        }),
+                        None => Value::Null,
+                    })
+                    .collect(),
+            )
+        };
+        let wrap = |r5: Value, r6: Value, r7: Value| {
+            json!({
+                "summary": {"finding": "untrusted_tilt", "tilt": null},
+                "depth": {"mount": {"forward_mm": 95.0}},
+                "observation": {"estimate": {"cells": [r5, r6, r7]}}
+            })
+        };
+
+        // 1. Level carpet across all three rows.
+        let level = wrap(
+            make_row(520.0, [Some(-4.0); 8]),
+            make_row(395.0, [Some(-6.0); 8]),
+            make_row(315.0, [Some(-5.5); 8]),
+        );
+        let ft_level = floor_transition_from_live_terrain(&level).unwrap();
+        assert_eq!(ft_level["status"], "level");
+        assert_eq!(ft_level["tilt_untrusted"], true);
+
+        // 2. Border ~34 cm ahead: rows 6-7 level on carpet, row 5 drops/scatters on hardwood.
+        let far = wrap(
+            make_row(
+                540.0,
+                [
+                    Some(-8.6),
+                    Some(-5.6),
+                    Some(3.9),
+                    Some(-5.4),
+                    None,
+                    Some(-26.3),
+                    Some(-77.1),
+                    Some(-55.0),
+                ],
+            ),
+            make_row(395.0, [Some(-6.7); 8]),
+            make_row(315.0, [Some(-5.7); 8]),
+        );
+        let ft_far = floor_transition_from_live_terrain(&far).unwrap();
+        assert_eq!(ft_far["status"], "far_drop_or_specular");
+
+        // 3. Border ~27 cm ahead: row 7 on carpet (-6.7 mm), row 6 on hardwood (-20.1 mm).
+        let drop = wrap(
+            make_row(
+                650.0,
+                [
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(-74.8),
+                    Some(-64.6),
+                    Some(-44.7),
+                ],
+            ),
+            make_row(423.0, [Some(-20.1); 8]),
+            make_row(314.0, [Some(-6.7); 8]),
+        );
+        let ft_drop = floor_transition_from_live_terrain(&drop).unwrap();
+        assert_eq!(ft_drop["status"], "drop_ahead");
+        assert_eq!(ft_drop["row6_minus_row7_mm"], -13.4);
+
+        // 4. Both row 7 (-24.4 mm) and row 6 (-40.2 mm) on hardwood.
+        let hw = wrap(
+            make_row(760.0, [Some(-75.2); 8]),
+            make_row(467.0, [Some(-40.2); 8]),
+            make_row(342.0, [Some(-24.4); 8]),
+        );
+        let ft_hw = floor_transition_from_live_terrain(&hw).unwrap();
+        assert_eq!(ft_hw["status"], "lower_or_specular_surface");
+
+        // 5. Step-up lip (hardwood -> carpet).
+        let up = wrap(
+            make_row(520.0, [Some(-4.0); 8]),
+            make_row(395.0, [Some(-5.0); 8]),
+            make_row(315.0, [Some(-16.0); 8]),
+        );
+        let ft_up = floor_transition_from_live_terrain(&up).unwrap();
+        assert_eq!(ft_up["status"], "step_up_ahead");
     }
 
     #[tokio::test]
