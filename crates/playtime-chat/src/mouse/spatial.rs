@@ -440,6 +440,7 @@ impl MouseWorkspace {
                 | "navigate_to_viewpoint"
                 | "goto"
                 | "orbit_landmark"
+                | "drive_around"
                 | "stop"
                 | "look"
                 | "panorama"
@@ -464,8 +465,12 @@ impl MouseWorkspace {
             "ok",
             "settled",
             "step_id",
+            "roam_id",
+            "mode",
             "move",
             "travel_cm",
+            "distance_m",
+            "elapsed_s",
             "gyro_deg",
             "pose",
             "camera_mount",
@@ -524,7 +529,7 @@ impl MouseWorkspace {
         if v["motion_armed"] != true {
             return Some(veto("motion_disabled"));
         }
-        if v["motion_mode"] != "idle" {
+        if v["motion_mode"] != "idle" || v["roam_active"] == true {
             return Some(veto("motion_busy"));
         }
         None
@@ -1196,5 +1201,264 @@ impl MouseWorkspace {
         self.offered = None;
         self.dispatch_motion("/orbit", payload, false, deadline, cancel)
             .await
+    }
+
+    pub(super) async fn drive_around_tool(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mode = match args.get("mode").and_then(Value::as_str).map(str::trim) {
+            None | Some("") | Some("cruise") => "cruise",
+            Some("explore") => "explore",
+            Some(other) => {
+                return Err(format!(
+                    "invalid drive_around mode '{other}' (expected 'cruise' or 'explore')"
+                )
+                .into());
+            }
+        };
+        let duration_s = match args.get("duration_s") {
+            None => 20.0,
+            Some(v) => {
+                let d = v.as_f64().ok_or("duration_s must be a finite number")?;
+                if !d.is_finite() || !(3.0..=45.0).contains(&d) {
+                    return Err("duration_s must be in [3, 45]".into());
+                }
+                d
+            }
+        };
+        let max_distance_m = match args.get("max_distance_m") {
+            None => None,
+            Some(v) => {
+                let d = v.as_f64().ok_or("max_distance_m must be a finite number")?;
+                if !d.is_finite() || !(0.2..=12.0).contains(&d) {
+                    return Err("max_distance_m must be in [0.2, 12]".into());
+                }
+                Some(d)
+            }
+        };
+        let speed_mps = match args.get("speed_mps") {
+            None => 0.16,
+            Some(v) => {
+                let s = v.as_f64().ok_or("speed_mps must be a finite number")?;
+                if !s.is_finite() || !(0.08..=0.20).contains(&s) {
+                    return Err("speed_mps must be in [0.08, 0.20]".into());
+                }
+                s
+            }
+        };
+        let home_radius_m = match args.get("home_radius_m") {
+            None => None,
+            Some(v) => {
+                let r = v.as_f64().ok_or("home_radius_m must be a finite number")?;
+                if !r.is_finite() || !(0.4..=6.0).contains(&r) {
+                    return Err("home_radius_m must be in [0.4, 6]".into());
+                }
+                Some(r)
+            }
+        };
+
+        if !self.allow_motion {
+            return Ok(veto("motion_disabled"));
+        }
+        let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(v) = self.motion_veto(&body) {
+            return Ok(v);
+        }
+
+        self.offered = None;
+        if let Some(sim) = &mut self.sim {
+            let start = sim.pose.position;
+            let map = sim.map();
+            let mut candidate_paths: Vec<Vec<Point>> = map
+                .viewpoints
+                .iter()
+                .filter(|v| !v.path.is_empty())
+                .map(|v| v.path.clone())
+                .collect();
+            for dist in [0.55_f64, 0.35] {
+                for deg in [0.0_f64, 25.0, -25.0, 45.0, -45.0] {
+                    let rad = deg.to_radians();
+                    let goal = sim.pose.world(dist * rad.cos(), dist * rad.sin());
+                    if let Some(p) = sim.plan(goal) {
+                        candidate_paths.push(p);
+                    }
+                }
+            }
+            let mut first_veto: Option<Value> = None;
+            let mut chosen: Option<Vec<Point>> = None;
+            for path in candidate_paths {
+                if home_radius_m.is_some_and(|rad| path.iter().any(|p| p.distance(start) > rad)) {
+                    continue;
+                }
+                let mut len = 0.0;
+                let mut prev = start;
+                for &pt in &path {
+                    len += prev.distance(pt);
+                    prev = pt;
+                }
+                if max_distance_m.is_some_and(|lim| len > lim) {
+                    continue;
+                }
+                if let Some(veto_v) = sim.visual_check(&path) {
+                    if first_veto.is_none() {
+                        first_veto = Some(veto_v);
+                    }
+                    continue;
+                }
+                chosen = Some(path);
+                break;
+            }
+            let Some(pts) = chosen else {
+                if let Some(v) = first_veto {
+                    return Ok(v);
+                }
+                let reason = if mode == "explore" {
+                    "frontiers_complete"
+                } else {
+                    "no_clear_route"
+                };
+                return Ok(json!({
+                    "ok": mode == "explore",
+                    "source": "simulated",
+                    "mode": mode,
+                    "duration_s": duration_s,
+                    "elapsed_s": 0.0,
+                    "distance_m": 0.0,
+                    "stop_reason": reason,
+                    "settled": true,
+                    "pose": sim.pose,
+                }));
+            };
+            let res = sim.follow(&pts);
+            if res["ok"] != true {
+                return Ok(res);
+            }
+            let dist_m = res["travel_cm"].as_f64().unwrap_or(0.0) / 100.0;
+            let elapsed_s = (dist_m / speed_mps).min(duration_s);
+            let stop_reason = if mode == "explore" {
+                "frontiers_complete"
+            } else {
+                "duration_complete"
+            };
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "mode": mode,
+                "duration_s": duration_s,
+                "elapsed_s": (elapsed_s * 100.0).round() / 100.0,
+                "distance_m": (dist_m * 1000.0).round() / 1000.0,
+                "stop_reason": stop_reason,
+                "settled": true,
+                "pose": sim.pose,
+            }));
+        }
+
+        let mut payload = json!({
+            "mode": mode,
+            "duration_s": duration_s,
+            "speed_mps": speed_mps,
+        });
+        if let Some(d) = max_distance_m {
+            payload["max_distance_m"] = json!(d);
+        }
+        if let Some(r) = home_radius_m {
+            payload["home_radius_m"] = json!(r);
+        }
+
+        let (http_status, resp) = match self
+            .live_post_motion("/roam", &payload, false, deadline, cancel.clone())
+            .await?
+        {
+            LivePostOutcome::Rejected(v) => return Ok(v),
+            LivePostOutcome::Accepted { status, body } => (status, body),
+        };
+        let roam = &resp["roam"];
+        let roam_id = resp["roam_id"]
+            .as_u64()
+            .or_else(|| roam["id"].as_u64())
+            .ok_or("missing accepted roam id")?;
+        if http_status == 200 && roam["active"] == false {
+            let status_obj = &resp["status"];
+            let settled = status_obj.is_null() || is_consistent_idle(status_obj);
+            if !settled {
+                self.motion_dispatched = true;
+                return Err(
+                    "contradictory roam completion snapshot on POST /roam; inspect motion state"
+                        .into(),
+                );
+            }
+            self.motion_dispatched = false;
+            let stop_reason = roam["last_stop_reason"]
+                .as_str()
+                .unwrap_or("frontiers_complete");
+            return Ok(json!({
+                "ok": matches!(stop_reason, "duration_complete" | "distance_complete" | "frontiers_complete"),
+                "source": "live",
+                "roam_id": roam_id,
+                "mode": roam["mode"].as_str().unwrap_or(mode),
+                "duration_s": roam["duration_s"].as_f64().unwrap_or(duration_s),
+                "elapsed_s": roam["elapsed_s"].as_f64().unwrap_or(0.0),
+                "distance_m": roam["distance_m"].as_f64().unwrap_or(0.0),
+                "stop_reason": stop_reason,
+                "settled": true,
+            }));
+        }
+
+        loop {
+            bounded(deadline, &cancel, async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(())
+            })
+            .await?;
+            let status = self
+                .live_get_json("/motion", deadline, cancel.clone())
+                .await?;
+            let r = &status["roam"];
+            if r["id"] == roam_id && r["active"] == true {
+                continue;
+            }
+            if r["id"] == roam_id && r["active"] == false {
+                let settled = is_consistent_idle(&status);
+                let consistent_terminal = settled
+                    || is_consistent_manual_drive(&status)
+                    || consistent_active_step_id(&status).is_some();
+                if !consistent_terminal {
+                    self.motion_dispatched = true;
+                    return Err(
+                        "contradictory motion snapshot: roam reported finished while supervisor state is ambiguous"
+                            .into(),
+                    );
+                }
+                self.motion_dispatched = false;
+                let stop_reason = r["last_stop_reason"].as_str().unwrap_or("unknown");
+                let ok = settled
+                    && matches!(
+                        stop_reason,
+                        "duration_complete" | "distance_complete" | "frontiers_complete"
+                    );
+                return Ok(json!({
+                    "ok": ok,
+                    "source": "live",
+                    "roam_id": roam_id,
+                    "mode": r["mode"].as_str().unwrap_or(mode),
+                    "duration_s": r["duration_s"].as_f64().unwrap_or(duration_s),
+                    "elapsed_s": r["elapsed_s"].as_f64().unwrap_or(0.0),
+                    "distance_m": r["distance_m"].as_f64().unwrap_or(0.0),
+                    "stop_reason": stop_reason,
+                    "settled": settled,
+                }));
+            }
+            let unrelated_or_idle = is_consistent_idle(&status)
+                || is_consistent_manual_drive(&status)
+                || consistent_active_step_id(&status).is_some()
+                || (r["active"] == true && r["id"].as_u64().is_some_and(|other| other != roam_id));
+            self.motion_dispatched = !unrelated_or_idle;
+            return Err(
+                "roam completion unconfirmed, inspect motion state before continuing".into(),
+            );
+        }
     }
 }

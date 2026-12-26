@@ -1671,3 +1671,198 @@ async fn contradictory_replan_handoffs_dry_run_motion_and_truncated_arrival_are_
     }
     srv13.await.unwrap();
 }
+
+#[tokio::test]
+async fn drive_around_enforces_gates_polls_roam_and_stops_on_ambiguous_completion() {
+    let status = || {
+        reply(
+            "GET /status",
+            json!({
+                "power": {"v_volts": 11.7, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+                "esp32": {"power_w": 5.5, "current_a": 0.48},
+                "host": {"cpu_temp_c": 48.0},
+                "hardware": {"camera": {"mount": "fixed", "projection_calibrated": false}, "sensor_rig": "centered", "encoder_wheels": ["front_left", "front_right"]},
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 1.1, "forward_coverage_ok": true, "reflex_veto": false}, "roam": {"active": false, "elapsed_s": 0.0, "distance_m": 0.0, "speed_mps": 0.0, "escaping": false}}
+            }),
+        )
+    };
+
+    // 1. Disarmed live workspace vetoes before any HTTP call.
+    let mut ws_off = MouseWorkspace::open(
+        MouseTarget::Live {
+            base_url: "http://127.0.0.1:1".into(),
+        },
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    let disarmed = call(&mut ws_off, "drive_around", json!({"duration_s": 15})).await;
+    assert_eq!(disarmed["vetoed"], true);
+    assert_eq!(disarmed["reason"], "motion_disabled");
+
+    // 2. Live POST /roam: 202 -> active poll -> duration_complete; 200 immediate frontiers_complete;
+    //    409 rejection clears dispatch without /stop; tether_blocked reports ok=false.
+    let (mut ws, srv) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /roam",
+                json!({
+                    "ok": true,
+                    "roam_id": 1,
+                    "roam": {"active": true, "id": 1, "mode": "cruise", "elapsed_s": 0.0, "duration_s": 15.0, "distance_m": 0.0, "speed_mps": 0.16, "escaping": false}
+                }),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({
+                "mode": "drive",
+                "roam": {"active": true, "id": 1, "mode": "cruise", "elapsed_s": 4.5, "duration_s": 15.0, "distance_m": 0.68, "speed_mps": 0.16, "escaping": false}
+            }),
+        ),
+        reply(
+            "GET /motion",
+            json!({
+                "mode": "idle",
+                "roam": {"active": false, "id": 1, "mode": "cruise", "elapsed_s": 15.0, "duration_s": 15.0, "distance_m": 2.15, "speed_mps": 0.16, "escaping": false, "last_stop_reason": "duration_complete"}
+            }),
+        ),
+        // Immediate 200 completion in explore mode (no frontiers left).
+        status(),
+        reply(
+            "POST /roam",
+            json!({
+                "ok": true,
+                "roam_id": 2,
+                "roam": {"active": false, "id": 2, "mode": "explore", "elapsed_s": 0.0, "duration_s": 20.0, "distance_m": 0.0, "speed_mps": 0.16, "escaping": false, "last_stop_reason": "frontiers_complete"},
+                "status": {"mode": "idle"}
+            }),
+        ),
+        // Explicit 409 rejection must NOT trigger global /stop.
+        status(),
+        Reply {
+            status: 409,
+            ..reply("POST /roam", json!({"error": "tether_state=connected"}))
+        },
+        // Interrupted roam reports ok=false with exact stop_reason.
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /roam",
+                json!({
+                    "ok": true,
+                    "roam_id": 3,
+                    "roam": {"active": true, "id": 3, "mode": "cruise", "elapsed_s": 0.0, "duration_s": 15.0, "distance_m": 0.0, "speed_mps": 0.16, "escaping": false}
+                }),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({
+                "mode": "idle",
+                "roam": {"active": false, "id": 3, "mode": "cruise", "elapsed_s": 2.1, "duration_s": 15.0, "distance_m": 0.30, "speed_mps": 0.16, "escaping": false, "last_stop_reason": "tether_blocked"}
+            }),
+        ),
+    ])
+    .await;
+
+    let done = call(
+        &mut ws,
+        "drive_around",
+        json!({"mode": "cruise", "duration_s": 15, "speed_mps": 0.16}),
+    )
+    .await;
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["roam_id"], 1, "{done}");
+    assert_eq!(done["stop_reason"], "duration_complete", "{done}");
+    assert_eq!(done["distance_m"], 2.15, "{done}");
+    assert_eq!(done["settled"], true, "{done}");
+
+    let exp = call(&mut ws, "drive_around", json!({"mode": "explore"})).await;
+    assert_eq!(exp["ok"], true, "{exp}");
+    assert_eq!(exp["stop_reason"], "frontiers_complete", "{exp}");
+
+    let rej = call(&mut ws, "drive_around", json!({})).await;
+    assert_eq!(rej["ok"], false, "{rej}");
+
+    let halted = call(&mut ws, "drive_around", json!({"duration_s": 15})).await;
+    assert_eq!(halted["ok"], false, "{halted}");
+    assert_eq!(halted["stop_reason"], "tether_blocked", "{halted}");
+    srv.await.unwrap();
+
+    // 3. Ambiguous /motion snapshot after POST /roam triggers bounded POST /stop cleanup.
+    let (mut ws_amb, srv_amb) = fixture(vec![
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /roam",
+                json!({
+                    "ok": true,
+                    "roam_id": 9,
+                    "roam": {"active": true, "id": 9, "mode": "cruise", "elapsed_s": 0.0, "duration_s": 10.0, "distance_m": 0.0, "speed_mps": 0.16, "escaping": false}
+                }),
+            )
+        },
+        reply(
+            "GET /motion",
+            json!({"mode": "weird_unknown", "roam": null}),
+        ),
+        reply("POST /stop", json!({"ok": true})),
+    ])
+    .await;
+    let amb = call(&mut ws_amb, "drive_around", json!({"duration_s": 10})).await;
+    assert_eq!(amb["ok"], false, "{amb}");
+    srv_amb.await.unwrap();
+
+    // 4. Simulated drive_around enforces visual inspection before moving, then cruises once clear.
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..SimMouseConfig::default()
+        }),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let needs_look = call(&mut sim_ws, "drive_around", json!({"duration_s": 10})).await;
+    assert_eq!(needs_look["ok"], false, "{needs_look}");
+    assert_eq!(needs_look["vetoed"], true, "{needs_look}");
+    assert_eq!(
+        needs_look["reason"], "visual_inspection_required",
+        "{needs_look}"
+    );
+
+    // Pivot to face the clear right corridor (+70 deg), inspect the floor, then drive_around moves safely.
+    assert_eq!(
+        call(
+            &mut sim_ws,
+            "step",
+            json!({"kind": "pivot", "angle_deg": 70}),
+        )
+        .await["ok"],
+        true
+    );
+    let _ = call(
+        &mut sim_ws,
+        "panorama",
+        json!({"angles_deg": [-60, 0, 60], "tilt_deg": -20}),
+    )
+    .await;
+    let _ = call(
+        &mut sim_ws,
+        "panorama",
+        json!({"angles_deg": [-60, 0, 60], "tilt_deg": 0}),
+    )
+    .await;
+    let sim_done = call(&mut sim_ws, "drive_around", json!({"duration_s": 15})).await;
+    assert_eq!(sim_done["ok"], true, "{sim_done}");
+    assert!(
+        sim_done["distance_m"].as_f64().unwrap_or(0.0) > 0.1,
+        "{sim_done}"
+    );
+}
