@@ -1,0 +1,1228 @@
+//! Reusable `egui` Operator Chat panel widget ([`ChatPanel`]) and host-agnostic
+//! [`ChatBackend`] trait.
+
+use crate::{
+    markdown::render_markdown,
+    model::{
+        ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
+        ProposalStatus, ToolStatus, TurnImage, TurnStatus, TurnUsage, context_pill_spec,
+        format_tokens,
+    },
+    theme::ChatTheme,
+};
+use egui::{
+    Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// User intent emitted by [`ChatPanel`] to its [`ChatBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatCommand {
+    NewSession,
+    SelectSession(String),
+    SendPrompt {
+        session_id: Option<String>,
+        prompt: String,
+    },
+    StopTurn {
+        session_id: String,
+        turn_id: String,
+    },
+    RecoverSession {
+        session_id: String,
+    },
+    SetMotionMode(MotionMode),
+    ConfirmProposal {
+        session_id: String,
+        turn_id: String,
+        card_id: String,
+    },
+    RefreshProposal {
+        session_id: String,
+        turn_id: String,
+        card_id: String,
+    },
+    DiscardProposal {
+        session_id: String,
+        turn_id: String,
+        card_id: String,
+    },
+    EmergencyStopRover,
+    ClosePanel,
+}
+
+/// Asynchronous updates pushed from a [`ChatBackend`] into [`ChatPanel`].
+#[derive(Clone, Debug)]
+pub enum ChatEvent {
+    ConfigUpdated(ChatConfigView),
+    SessionsListed {
+        sessions: Vec<ChatSessionSummary>,
+        selected: Option<String>,
+    },
+    HistoryLoaded {
+        session_id: String,
+        turns: Vec<ChatTurn>,
+        context: Option<ChatContextSummary>,
+        needs_recovery: bool,
+        active_turn: Option<String>,
+    },
+    TurnUpdated {
+        session_id: String,
+        turn: ChatTurn,
+        live_status: Option<String>,
+        context: Option<ChatContextSummary>,
+    },
+    TurnFinished {
+        session_id: String,
+        turn: ChatTurn,
+        context: Option<ChatContextSummary>,
+    },
+    ProposalUpdated {
+        session_id: String,
+        turn_id: String,
+        card: ProposalCard,
+    },
+    StatusBanner(Option<String>),
+    Error(Option<String>),
+}
+
+/// Pluggable backend driving [`ChatPanel`] (local `playtime-chat` runner, HTTP
+/// service client, or deterministic test mock).
+pub trait ChatBackend {
+    fn poll(&mut self, ctx: &egui::Context) -> Vec<ChatEvent>;
+    fn dispatch(&mut self, ctx: &egui::Context, command: ChatCommand);
+}
+
+/// Reusable Operator Chat panel state and renderer.
+pub struct ChatPanel {
+    pub theme: ChatTheme,
+    pub config: ChatConfigView,
+    pub open: bool,
+    sessions: Vec<ChatSessionSummary>,
+    selected_session: Option<String>,
+    context: Option<ChatContextSummary>,
+    turns: Vec<ChatTurn>,
+    active_turn: Option<String>,
+    live_status: Option<String>,
+    status_banner: Option<String>,
+    needs_recovery: bool,
+    error: Option<String>,
+    composer: String,
+    focus_composer: bool,
+    show_thinking: BTreeSet<String>,
+    expanded_tools: BTreeSet<String>,
+    textures: BTreeMap<String, TextureHandle>,
+    enlarged_image: Option<(String, String)>,
+}
+
+impl Default for ChatPanel {
+    fn default() -> Self {
+        Self::new(ChatConfigView::default())
+    }
+}
+
+impl ChatPanel {
+    pub fn new(config: ChatConfigView) -> Self {
+        Self {
+            theme: ChatTheme::default(),
+            config,
+            open: true,
+            sessions: Vec::new(),
+            selected_session: None,
+            context: None,
+            turns: Vec::new(),
+            active_turn: None,
+            live_status: None,
+            status_banner: None,
+            needs_recovery: false,
+            error: None,
+            composer: String::new(),
+            focus_composer: false,
+            show_thinking: BTreeSet::new(),
+            expanded_tools: BTreeSet::new(),
+            textures: BTreeMap::new(),
+            enlarged_image: None,
+        }
+    }
+
+    pub fn with_theme(mut self, theme: ChatTheme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn open_with_prompt(&mut self, prompt: String) {
+        self.open = true;
+        self.composer = prompt;
+        self.focus_composer = true;
+    }
+
+    pub fn selected_session(&self) -> Option<&str> {
+        self.selected_session.as_deref()
+    }
+
+    pub fn turns(&self) -> &[ChatTurn] {
+        &self.turns
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active_turn.is_some()
+    }
+
+    /// Apply one backend event to the panel's view model.
+    pub fn apply_event(&mut self, event: ChatEvent) {
+        match event {
+            ChatEvent::ConfigUpdated(cfg) => {
+                self.config = cfg;
+            }
+            ChatEvent::SessionsListed { sessions, selected } => {
+                self.sessions = sessions;
+                if let Some(sel) = selected {
+                    self.selected_session = Some(sel);
+                } else if self
+                    .selected_session
+                    .as_ref()
+                    .is_none_or(|cur| !self.sessions.iter().any(|s| s.id == *cur))
+                {
+                    self.selected_session = self.sessions.first().map(|s| s.id.clone());
+                }
+            }
+            ChatEvent::HistoryLoaded {
+                session_id,
+                turns,
+                context,
+                needs_recovery,
+                active_turn,
+            } => {
+                self.selected_session = Some(session_id);
+                self.turns = turns;
+                self.context = context;
+                self.needs_recovery = needs_recovery;
+                self.active_turn = active_turn;
+                if self.active_turn.is_none() {
+                    self.live_status = None;
+                }
+                self.error = None;
+            }
+            ChatEvent::TurnUpdated {
+                session_id,
+                turn,
+                live_status,
+                context,
+            } => {
+                if self.selected_session.as_deref() != Some(session_id.as_str()) {
+                    self.selected_session = Some(session_id);
+                }
+                if turn.status == TurnStatus::Running {
+                    self.active_turn = Some(turn.id.clone());
+                }
+                if let Some(st) = live_status {
+                    self.live_status = Some(st);
+                }
+                if let Some(ctx) = context {
+                    self.context = Some(ctx);
+                }
+                upsert_turn(&mut self.turns, turn);
+            }
+            ChatEvent::TurnFinished {
+                session_id,
+                turn,
+                context,
+            } => {
+                if self.selected_session.as_deref() == Some(session_id.as_str()) {
+                    if self.active_turn.as_deref() == Some(turn.id.as_str()) {
+                        self.active_turn = None;
+                    }
+                    self.live_status = None;
+                    self.needs_recovery = turn.needs_recovery;
+                    if let Some(ctx) = context {
+                        self.context = Some(ctx);
+                    }
+                    upsert_turn(&mut self.turns, turn);
+                }
+            }
+            ChatEvent::ProposalUpdated {
+                session_id,
+                turn_id,
+                card,
+            } => {
+                if self.selected_session.as_deref() == Some(session_id.as_str())
+                    && let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id)
+                {
+                    if let Some(slot) = turn.proposals.iter_mut().find(|c| c.id == card.id) {
+                        *slot = card;
+                    } else {
+                        turn.proposals.push(card);
+                    }
+                }
+            }
+            ChatEvent::StatusBanner(banner) => {
+                self.status_banner = banner;
+            }
+            ChatEvent::Error(err) => {
+                self.error = err;
+            }
+        }
+    }
+
+    /// Poll `backend`, draw the full Operator Chat panel inside `ui`, and
+    /// dispatch any emitted user commands back to `backend`.
+    pub fn show(&mut self, ui: &mut egui::Ui, backend: &mut dyn ChatBackend) -> Vec<ChatCommand> {
+        for event in backend.poll(ui.ctx()) {
+            self.apply_event(event);
+        }
+        let commands = self.draw_ui(ui);
+        for cmd in &commands {
+            if matches!(cmd, ChatCommand::ClosePanel) {
+                self.open = false;
+            }
+            backend.dispatch(ui.ctx(), cmd.clone());
+        }
+        commands
+    }
+
+    /// Pure UI draw pass (usable either via [`Self::show`] or by callers that
+    /// drive commands manually).
+    pub fn draw_ui(&mut self, ui: &mut egui::Ui) -> Vec<ChatCommand> {
+        let mut commands = Vec::new();
+        let theme = self.theme;
+        let controls = self.config.controls_enabled;
+
+        // 1. Header bar
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new(&self.config.title).color(Color32::WHITE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.config.show_close_button && ui.button("Close").clicked() {
+                    commands.push(ChatCommand::ClosePanel);
+                }
+                if ui
+                    .add_enabled(
+                        controls && self.active_turn.is_none(),
+                        egui::Button::new("New chat"),
+                    )
+                    .clicked()
+                {
+                    commands.push(ChatCommand::NewSession);
+                }
+                if self.config.emergency_stop_available {
+                    let stop_btn =
+                        egui::Button::new(RichText::new("STOP Rover").strong().color(theme.coral))
+                            .fill(theme.tint_coral)
+                            .stroke(Stroke::new(1.2, theme.coral.linear_multiply(0.8)));
+                    if ui
+                        .add(stop_btn)
+                        .on_hover_text("Immediately send POST /stop to Mouse")
+                        .clicked()
+                    {
+                        commands.push(ChatCommand::EmergencyStopRover);
+                    }
+                }
+                if let Some(mode) = self.config.motion_mode {
+                    let (label, fg, bg, next_mode, tip) = match mode {
+                        MotionMode::ReadOnly => (
+                            "Read-only",
+                            theme.emerald,
+                            theme.tint_emerald,
+                            MotionMode::Armed,
+                            "Click to start a motion-armed session (--allow-motion). In read-only mode, proposed moves appear as Confirm & Run cards.",
+                        ),
+                        MotionMode::Armed => (
+                            "Motion armed",
+                            theme.amber,
+                            theme.tint_amber,
+                            MotionMode::ReadOnly,
+                            "Autonomous bounded motion is enabled for this session. Click to switch back to Read-only.",
+                        ),
+                    };
+                    let btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, fg.linear_multiply(0.6)));
+                    if ui
+                        .add_enabled(controls && self.active_turn.is_none(), btn)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        commands.push(ChatCommand::SetMotionMode(next_mode));
+                    }
+                }
+            });
+        });
+
+        // 2. Status pills + authority note
+        ui.horizontal_wrapped(|ui| {
+            if let Some(profile) = &self.config.profile_label {
+                theme.pill_with_dot(
+                    ui,
+                    profile,
+                    theme.violet,
+                    theme.tint_violet,
+                    self.active_turn.is_some(),
+                );
+            }
+            if let Some(ctx) = &self.context {
+                draw_context_pill(ui, &theme, ctx);
+            }
+            if let Some(banner) = &self.status_banner {
+                theme.pill_with_dot(ui, banner, theme.sky, theme.tint_sky, true);
+            }
+            if !self.config.authority_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.config.authority_note)
+                        .small()
+                        .color(theme.ink_muted),
+                );
+            }
+        });
+
+        // 3. Session selector dropdown
+        if !self.sessions.is_empty() {
+            ui.add_space(4.0);
+            let selected_text = self
+                .selected_session
+                .as_ref()
+                .and_then(|sid| self.sessions.iter().find(|s| s.id == *sid))
+                .map(format_session_label)
+                .unwrap_or_else(|| "Select session".into());
+            egui::ComboBox::from_id_salt("playtime-chat-session-picker")
+                .selected_text(selected_text)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for s in self.sessions.clone() {
+                        let is_selected = self.selected_session.as_deref() == Some(s.id.as_str());
+                        if ui
+                            .selectable_label(is_selected, format_session_label(&s))
+                            .clicked()
+                            && !is_selected
+                            && self.active_turn.is_none()
+                        {
+                            commands.push(ChatCommand::SelectSession(s.id));
+                        }
+                    }
+                });
+        }
+
+        if let Some(err) = &self.error {
+            ui.add_space(4.0);
+            ui.colored_label(theme.coral, err);
+        }
+
+        ui.separator();
+
+        // 4. Bottom-anchored composer (rendered first so Send & recovery controls stay pinned)
+        egui::Panel::bottom("playtime-chat-composer")
+            .frame(egui::Frame::NONE.inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 6,
+                bottom: 2,
+            }))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                self.draw_composer(ui, controls, &mut commands);
+            });
+
+        // 5. Scrollable transcript filling the exact remaining space
+        self.draw_transcript(ui, controls, &mut commands);
+
+        // 6. Optional enlarged inline image modal
+        if let Some((img_id, label)) = self.enlarged_image.clone() {
+            let mut open = true;
+            egui::Window::new(label)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([720.0, 540.0])
+                .show(ui.ctx(), |ui| {
+                    if let Some(tex) = self.textures.get(&img_id) {
+                        let avail = ui.available_size();
+                        let tex_sz = tex.size_vec2();
+                        let scale = (avail.x / tex_sz.x.max(1.0))
+                            .min(avail.y / tex_sz.y.max(1.0))
+                            .min(2.0);
+                        ui.image((tex.id(), tex_sz * scale));
+                    }
+                });
+            if !open {
+                self.enlarged_image = None;
+            }
+        }
+
+        commands
+    }
+
+    fn draw_composer(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        if self.needs_recovery
+            && let Some(sid) = self.selected_session.clone()
+        {
+            let config_changed = self
+                .turns
+                .last()
+                .and_then(|t| t.error.as_deref())
+                .is_some_and(|e| e.contains("session configuration differs"));
+            egui::Frame::NONE
+                .fill(theme.tint_amber)
+                .stroke(Stroke::new(1.0, theme.amber.linear_multiply(0.5)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    let msg = if config_changed {
+                        "This session was created under a different model or authority configuration. Start a new chat to continue."
+                    } else {
+                        "Previous turn stopped. Click Recover session to fork from the last completed checkpoint without replaying tools, or start a new chat."
+                    };
+                    ui.add(egui::Label::new(msg).wrap());
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !config_changed {
+                            let recover_btn = egui::Button::new(
+                                RichText::new("Recover session")
+                                    .strong()
+                                    .color(theme.ink_primary),
+                            )
+                            .fill(theme.primary_button_fill)
+                            .stroke(Stroke::new(1.0, theme.emerald.linear_multiply(0.7)));
+                            if ui
+                                .add_enabled(
+                                    controls && self.active_turn.is_none(),
+                                    recover_btn,
+                                )
+                                .clicked()
+                            {
+                                commands.push(ChatCommand::RecoverSession { session_id: sid });
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                controls && self.active_turn.is_none(),
+                                egui::Button::new("Start new chat"),
+                            )
+                            .clicked()
+                        {
+                            commands.push(ChatCommand::NewSession);
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        let can_send = controls
+            && self.active_turn.is_none()
+            && !self.needs_recovery
+            && !self.composer.trim().is_empty();
+        let input_id = ui.make_persistent_id("playtime-chat-composer-input");
+        let focused_before = ui.ctx().memory(|m| m.has_focus(input_id));
+        let shortcut_send = focused_before
+            && can_send
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+            });
+
+        let (frame_fill, frame_stroke) = if focused_before {
+            (theme.bg_box, Stroke::new(1.5, theme.sky))
+        } else if !self.composer.trim().is_empty() {
+            (theme.bg_inset, Stroke::new(1.0, theme.border_strong))
+        } else {
+            (theme.bg_sidebar, Stroke::new(1.0, theme.border_subtle))
+        };
+
+        let mut focused_now = focused_before;
+        egui::Frame::NONE
+            .fill(frame_fill)
+            .stroke(frame_stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("playtime-chat-composer-scroll")
+                    .max_height(112.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.composer)
+                                .id(input_id)
+                                .frame(egui::Frame::NONE)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(&self.config.composer_hint),
+                        );
+                        if self.focus_composer {
+                            resp.request_focus();
+                            self.focus_composer = false;
+                        }
+                        focused_now = resp.has_focus();
+                    });
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let send_btn = if can_send {
+                egui::Button::new(RichText::new("Send").strong().color(theme.ink_primary))
+                    .fill(theme.primary_button_fill)
+                    .stroke(Stroke::new(1.0, theme.emerald.linear_multiply(0.75)))
+            } else {
+                egui::Button::new("Send")
+            };
+            let clicked_send = ui.add_enabled(can_send, send_btn).clicked();
+            if (clicked_send || shortcut_send) && can_send {
+                let prompt = self.composer.trim().to_owned();
+                self.composer.clear();
+                commands.push(ChatCommand::SendPrompt {
+                    session_id: self.selected_session.clone(),
+                    prompt,
+                });
+            }
+            if let (Some(sid), Some(tid)) =
+                (self.selected_session.clone(), self.active_turn.clone())
+                && ui.button("Stop").clicked()
+            {
+                commands.push(ChatCommand::StopTurn {
+                    session_id: sid,
+                    turn_id: tid,
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (dot_color, pulse, status_label, label_color) = if self.active_turn.is_some() {
+                    (
+                        theme.sky,
+                        true,
+                        self.live_status.as_deref().unwrap_or("Thinking…"),
+                        theme.ink_muted,
+                    )
+                } else if self.needs_recovery {
+                    (
+                        theme.amber,
+                        false,
+                        "Needs recovery — see banner above",
+                        theme.amber,
+                    )
+                } else if !controls {
+                    (
+                        theme.amber,
+                        self.status_banner.is_some(),
+                        self.status_banner
+                            .as_deref()
+                            .unwrap_or("Waiting for backend…"),
+                        theme.ink_muted,
+                    )
+                } else if focused_now {
+                    (theme.sky, false, "Active · Shift+Enter to send", theme.sky)
+                } else if !self.composer.trim().is_empty() {
+                    (
+                        theme.emerald,
+                        false,
+                        "Draft ready · Shift+Enter to send",
+                        theme.ink_muted,
+                    )
+                } else {
+                    (
+                        theme.ink_muted,
+                        false,
+                        "Shift+Enter to send",
+                        theme.ink_muted,
+                    )
+                };
+                ui.label(RichText::new(status_label).small().color(label_color));
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                theme.paint_status_dot(ui.painter(), dot.center(), dot_color, pulse);
+            });
+        });
+    }
+
+    fn draw_transcript(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let panel_width = ui.available_width();
+        let transcript_height = ui.available_height().max(120.0);
+        let session_id = self.selected_session.clone().unwrap_or_default();
+        let turns_snapshot = self.turns.clone();
+
+        egui::ScrollArea::vertical()
+            .id_salt(("playtime-chat-scroll", &self.selected_session))
+            .max_height(transcript_height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_max_width((panel_width - 12.0).max(240.0));
+                if turns_snapshot.is_empty() {
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.config.empty_state_hint).color(theme.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                let card_inner_width = (panel_width - 36.0).max(220.0);
+                for turn in &turns_snapshot {
+                    ui.add_space(8.0);
+                    // User prompt bubble
+                    egui::Frame::NONE
+                        .fill(theme.tint_sky)
+                        .stroke(Stroke::new(1.0, theme.sky.linear_multiply(0.35)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(card_inner_width);
+                            ui.set_max_width(card_inner_width);
+                            ui.label(RichText::new("You").small().strong().color(theme.sky));
+                            ui.add(egui::Label::new(&turn.prompt).wrap());
+                        });
+                    ui.add_space(4.0);
+
+                    // Assistant response card
+                    theme
+                        .card_frame(Stroke::new(1.0, theme.border_subtle))
+                        .show(ui, |ui| {
+                            ui.set_width(card_inner_width);
+                            ui.set_max_width(card_inner_width);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&self.config.assistant_name)
+                                        .small()
+                                        .strong()
+                                        .color(theme.emerald),
+                                );
+                                match turn.status {
+                                    TurnStatus::Running => {
+                                        let phase =
+                                            self.live_status.as_deref().unwrap_or("working");
+                                        let (fg, bg) = if phase.contains("compacting") {
+                                            (theme.amber, theme.tint_amber)
+                                        } else {
+                                            (theme.sky, theme.tint_sky)
+                                        };
+                                        theme.pill_with_dot(ui, phase, fg, bg, true);
+                                    }
+                                    TurnStatus::Completed => {}
+                                    other => {
+                                        theme.pill_with_dot(
+                                            ui,
+                                            other.as_str(),
+                                            theme.coral,
+                                            theme.tint_coral,
+                                            false,
+                                        );
+                                    }
+                                }
+                            });
+
+                            // Compact tool activity rows
+                            if !turn.tools.is_empty() {
+                                ui.add_space(4.0);
+                                for t in &turn.tools {
+                                    let (fg, bg, pulse) = match t.status {
+                                        ToolStatus::Running => (theme.sky, theme.tint_sky, true),
+                                        ToolStatus::Error => (theme.coral, theme.tint_coral, false),
+                                        ToolStatus::Done => {
+                                            (theme.ink_secondary, theme.tint_neutral, false)
+                                        }
+                                    };
+                                    let tool_key = format!("{}:{}", turn.id, t.index);
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme.pill_with_dot(ui, &t.name, fg, bg, pulse);
+                                        if let Some(s) = t.summary.as_deref()
+                                            && !s.is_empty()
+                                        {
+                                            ui.label(
+                                                RichText::new(s).small().color(theme.ink_muted),
+                                            );
+                                        }
+                                        if t.detail.is_some() {
+                                            let open = self.expanded_tools.contains(&tool_key);
+                                            if ui
+                                                .small_button(if open { "Hide" } else { "Details" })
+                                                .clicked()
+                                            {
+                                                if open {
+                                                    self.expanded_tools.remove(&tool_key);
+                                                } else {
+                                                    self.expanded_tools.insert(tool_key.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if self.expanded_tools.contains(&tool_key)
+                                        && let Some(detail) = t.detail.as_deref()
+                                    {
+                                        egui::Frame::NONE
+                                            .fill(theme.bg_inset)
+                                            .stroke(Stroke::new(1.0, theme.border_subtle))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(detail)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(theme.ink_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    }
+                                }
+                            }
+
+                            // Inline images (e.g., Mouse camera frames or map snapshots)
+                            if !turn.images.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for img in &turn.images {
+                                        self.draw_inline_image(ui, img, card_inner_width);
+                                    }
+                                });
+                            }
+
+                            // Collapsible thinking
+                            if !turn.thinking_text.is_empty() {
+                                let expanded = self.show_thinking.contains(&turn.id);
+                                if ui
+                                    .small_button(if expanded {
+                                        "Hide thinking"
+                                    } else {
+                                        "Show thinking"
+                                    })
+                                    .clicked()
+                                {
+                                    if expanded {
+                                        self.show_thinking.remove(&turn.id);
+                                    } else {
+                                        self.show_thinking.insert(turn.id.clone());
+                                    }
+                                }
+                                if expanded {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&turn.thinking_text)
+                                                .small()
+                                                .color(theme.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+
+                            if !turn.assistant_text.is_empty() {
+                                ui.add_space(4.0);
+                                render_markdown(ui, &theme, &turn.assistant_text);
+                            }
+                            if let Some(err) = turn.error.as_deref() {
+                                ui.add_space(4.0);
+                                ui.colored_label(theme.coral, err);
+                            }
+                            if let Some(usage) = &turn.usage {
+                                draw_turn_usage_footer(ui, &theme, usage);
+                            }
+                        });
+
+                    // Action Preview / Confirm & Run cards
+                    for card in &turn.proposals {
+                        if let Some(cmd) = draw_proposal_card(
+                            ui,
+                            &theme,
+                            &session_id,
+                            &turn.id,
+                            card,
+                            card_inner_width,
+                            controls,
+                        ) {
+                            commands.push(cmd);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn draw_inline_image(&mut self, ui: &mut egui::Ui, img: &TurnImage, max_width: f32) {
+        if !self.textures.contains_key(&img.id)
+            && !img.bytes.is_empty()
+            && let Ok(decoded) = image::load_from_memory(&img.bytes)
+        {
+            let rgba = decoded.to_rgba8();
+            let color_img = ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let tex = ui
+                .ctx()
+                .load_texture(&img.id, color_img, TextureOptions::LINEAR);
+            self.textures.insert(img.id.clone(), tex);
+        }
+        let Some(tex) = self.textures.get(&img.id) else {
+            return;
+        };
+        let tex_sz = tex.size_vec2();
+        let target_w = max_width.min(280.0);
+        let scale = (target_w / tex_sz.x.max(1.0)).min(180.0 / tex_sz.y.max(1.0));
+        let draw_sz = tex_sz * scale;
+        egui::Frame::NONE
+            .fill(self.theme.bg_inset)
+            .stroke(Stroke::new(1.0, self.theme.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                let resp =
+                    ui.add(egui::Image::new((tex.id(), draw_sz)).sense(egui::Sense::click()));
+                if resp.on_hover_text("Click to enlarge").clicked() {
+                    self.enlarged_image = Some((img.id.clone(), img.label.clone()));
+                }
+                ui.label(
+                    RichText::new(&img.label)
+                        .small()
+                        .color(self.theme.ink_muted),
+                );
+            });
+    }
+}
+
+fn upsert_turn(turns: &mut Vec<ChatTurn>, turn: ChatTurn) {
+    if let Some(slot) = turns.iter_mut().find(|t| t.id == turn.id) {
+        *slot = turn;
+    } else {
+        turns.push(turn);
+    }
+}
+
+fn format_session_label(s: &ChatSessionSummary) -> String {
+    let mut parts = vec![format!("{} ({})", s.title, s.turns_count)];
+    if let Some(badge) = s.badge.as_deref()
+        && !badge.is_empty()
+    {
+        parts.push(format!("[{badge}]"));
+    }
+    if s.needs_recovery {
+        parts.push("[recovery]".into());
+    }
+    parts.join(" ")
+}
+
+fn draw_context_pill(ui: &mut egui::Ui, theme: &ChatTheme, ctx: &ChatContextSummary) {
+    let Some((label, tooltip, warn)) = context_pill_spec(ctx) else {
+        return;
+    };
+    let (fg, bg) = if warn {
+        (theme.amber, theme.tint_amber)
+    } else {
+        (theme.ink_secondary, theme.tint_neutral)
+    };
+    theme
+        .pill_with_dot(ui, &label, fg, bg, false)
+        .on_hover_text(tooltip);
+}
+
+fn draw_turn_usage_footer(ui: &mut egui::Ui, theme: &ChatTheme, usage: &TurnUsage) {
+    if usage.is_empty() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(ms) = usage.elapsed_ms {
+        parts.push(format!("{:.1}s", ms as f64 / 1000.0));
+    }
+    if let Some(calls) = usage.model_calls {
+        parts.push(if calls == 1 {
+            "1 call".into()
+        } else {
+            format!("{calls} calls")
+        });
+    }
+    if let Some(out) = usage.generated_tokens {
+        parts.push(format!("{} out", format_tokens(out)));
+    }
+    match (usage.context_input_tokens, usage.context_tokens) {
+        (Some(used), Some(total)) if total > 0 => {
+            let pct = (used.saturating_mul(100) / total).min(100);
+            parts.push(format!(
+                "ctx {}/{} ({pct}%)",
+                format_tokens(used),
+                format_tokens(total)
+            ));
+        }
+        (Some(used), None) => parts.push(format!("ctx {}", format_tokens(used))),
+        _ => {}
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if !parts.is_empty() {
+            ui.label(
+                RichText::new(parts.join(" · "))
+                    .small()
+                    .color(theme.ink_muted),
+            );
+        }
+        if usage.compacted {
+            theme.pill_with_dot(ui, "compacted", theme.amber, theme.tint_amber, false);
+        }
+    });
+}
+
+fn draw_proposal_card(
+    ui: &mut egui::Ui,
+    theme: &ChatTheme,
+    session_id: &str,
+    turn_id: &str,
+    card: &ProposalCard,
+    max_width: f32,
+    controls_enabled: bool,
+) -> Option<ChatCommand> {
+    let (fg, bg, pulse) = match card.status {
+        ProposalStatus::Completed => (theme.emerald, theme.tint_emerald, false),
+        ProposalStatus::Queued | ProposalStatus::Running => (theme.sky, theme.tint_sky, true),
+        ProposalStatus::Blocked | ProposalStatus::Failed | ProposalStatus::Interrupted => {
+            (theme.coral, theme.tint_coral, false)
+        }
+        ProposalStatus::Discarded => (theme.ink_muted, theme.tint_neutral, false),
+        ProposalStatus::Pending => (theme.amber, theme.tint_amber, false),
+    };
+
+    let mut command = None;
+    ui.add_space(4.0);
+    egui::Frame::NONE
+        .fill(theme.bg_box)
+        .stroke(Stroke::new(1.2, fg.linear_multiply(0.65)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(max_width);
+            ui.set_max_width(max_width);
+            ui.horizontal_wrapped(|ui| {
+                theme.pill_with_dot(ui, card.status.label(), fg, bg, pulse);
+                ui.strong(&card.label);
+            });
+            if !card.rationale.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&card.rationale).color(theme.ink_secondary))
+                        .wrap(),
+                );
+            }
+            for (k, v) in &card.fields {
+                if !v.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{k}: {v}"))
+                                .small()
+                                .color(theme.ink_primary),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            for eff in &card.effects {
+                ui.add(egui::Label::new(RichText::new(format!("• {eff}")).small()).wrap());
+            }
+            if let Some(err) = card.error.as_deref() {
+                ui.add(egui::Label::new(RichText::new(err).color(theme.coral)).wrap());
+            }
+            if let Some(phase) = card.progress_phase.as_deref() {
+                ui.label(RichText::new(phase).small().color(theme.emerald));
+            }
+            if card.status == ProposalStatus::Pending {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("Confirm & Run").strong().color(theme.emerald),
+                    )
+                    .fill(theme.tint_emerald)
+                    .stroke(Stroke::new(1.0, theme.emerald.linear_multiply(0.6)));
+                    if ui.add_enabled(controls_enabled, confirm_btn).clicked() {
+                        command = Some(ChatCommand::ConfirmProposal {
+                            session_id: session_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            card_id: card.id.clone(),
+                        });
+                    }
+                    if card.can_refresh
+                        && ui
+                            .add_enabled(controls_enabled, egui::Button::new("Refresh preview"))
+                            .clicked()
+                    {
+                        command = Some(ChatCommand::RefreshProposal {
+                            session_id: session_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            card_id: card.id.clone(),
+                        });
+                    }
+                    if ui
+                        .add_enabled(controls_enabled, egui::Button::new("Discard"))
+                        .clicked()
+                    {
+                        command = Some(ChatCommand::DiscardProposal {
+                            session_id: session_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            card_id: card.id.clone(),
+                        });
+                    }
+                });
+            }
+        });
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ToolTrace;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[derive(Default)]
+    struct MockBackend {
+        pending: Vec<ChatEvent>,
+        dispatched: Vec<ChatCommand>,
+    }
+
+    impl ChatBackend for MockBackend {
+        fn poll(&mut self, _ctx: &egui::Context) -> Vec<ChatEvent> {
+            std::mem::take(&mut self.pending)
+        }
+
+        fn dispatch(&mut self, _ctx: &egui::Context, command: ChatCommand) {
+            self.dispatched.push(command);
+        }
+    }
+
+    #[test]
+    fn panel_renders_markdown_tools_context_and_emits_confirm_and_motion_commands() {
+        let mut cfg = ChatConfigView {
+            title: "Mouse Chat".into(),
+            assistant_name: "Mouse".into(),
+            profile_label: Some("mario-glimmer15-q4xl-vl".into()),
+            authority_note: "Read-only by default. Moves wait for Confirm & Run.".into(),
+            motion_mode: Some(MotionMode::ReadOnly),
+            emergency_stop_available: true,
+            ..Default::default()
+        };
+        cfg.controls_enabled = true;
+
+        let mut panel = ChatPanel::new(cfg);
+        panel.apply_event(ChatEvent::SessionsListed {
+            sessions: vec![ChatSessionSummary {
+                id: "s1".into(),
+                title: "Room survey".into(),
+                turns_count: 1,
+                badge: Some("Read-only".into()),
+                ..Default::default()
+            }],
+            selected: Some("s1".into()),
+        });
+        panel.apply_event(ChatEvent::HistoryLoaded {
+            session_id: "s1".into(),
+            turns: vec![ChatTurn {
+                id: "t1".into(),
+                prompt: "Look around and propose a short cruise.".into(),
+                status: TurnStatus::Completed,
+                assistant_text: "## Floor check\n- Clear ahead `0.84 m`\n- Ready to **cruise**"
+                    .into(),
+                thinking_text: "Checking vitals first.".into(),
+                tools: vec![ToolTrace {
+                    index: 1,
+                    name: "get_vitals".into(),
+                    status: ToolStatus::Done,
+                    summary: Some("11.9 V · unplugged".into()),
+                    detail: Some("{\"battery_v\": 11.9}".into()),
+                }],
+                proposals: vec![ProposalCard {
+                    id: "p1".into(),
+                    action: "drive_around".into(),
+                    label: "Drive around (cruise)".into(),
+                    rationale: "Explore center obstacle safely.".into(),
+                    fields: vec![("Duration".into(), "20 s".into())],
+                    effects: vec!["POST /roam on live Mouse".into()],
+                    status: ProposalStatus::Pending,
+                    ..Default::default()
+                }],
+                usage: Some(TurnUsage {
+                    context_input_tokens: Some(20_600),
+                    context_tokens: Some(262_144),
+                    generated_tokens: Some(4_400),
+                    model_calls: Some(6),
+                    elapsed_ms: Some(27_300),
+                    compacted: false,
+                }),
+                ..Default::default()
+            }],
+            context: Some(ChatContextSummary {
+                context_tokens: Some(262_144),
+                used_tokens: Some(20_600),
+                percent: Some(7),
+                trigger_percent: 75,
+                trigger_tokens: None,
+                compactions: 0,
+            }),
+            needs_recovery: false,
+            active_turn: None,
+        });
+
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(560.0, 760.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+
+        assert!(harness.query_by_label("Mouse Chat").is_some());
+        assert!(harness.query_by_label("Confirm & Run").is_some());
+        assert!(harness.query_by_label("Read-only").is_some());
+        assert!(harness.query_by_label("STOP Rover").is_some());
+
+        harness.get_by_label("Confirm & Run").click();
+        harness.run();
+        harness.get_by_label("Read-only").click();
+        harness.run();
+        harness.get_by_label("STOP Rover").click();
+        harness.run();
+
+        drop(harness);
+        assert!(backend.dispatched.contains(&ChatCommand::ConfirmProposal {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            card_id: "p1".into(),
+        }));
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::SetMotionMode(MotionMode::Armed))
+        );
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::EmergencyStopRover)
+        );
+    }
+
+    #[test]
+    fn panel_composer_send_button_and_recovery_banner_dispatch_commands() {
+        let mut panel = ChatPanel::new(ChatConfigView::default());
+        panel.open_with_prompt("Inspect current clearance".into());
+        let mut backend = MockBackend::default();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(520.0, 620.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+        harness.get_by_label("Send").click();
+        harness.run();
+        drop(harness);
+
+        assert_eq!(
+            backend.dispatched,
+            vec![ChatCommand::SendPrompt {
+                session_id: None,
+                prompt: "Inspect current clearance".into(),
+            }]
+        );
+    }
+}

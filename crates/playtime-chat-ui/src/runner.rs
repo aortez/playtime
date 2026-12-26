@@ -1,0 +1,2308 @@
+//! Subprocess `playtime-chat --json` session runner, Strata/llama-server hold
+//! manager, and Mouse read-only motion proposal execution.
+//!
+//! Uses zero `unsafe` code (process-group isolation via std `CommandExt::process_group`
+//! and cancellation via `rustix::process::kill_process_group`).
+
+use crate::{
+    model::{
+        ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
+        ProposalStatus, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+    },
+    panel::{ChatBackend, ChatCommand, ChatEvent},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_STDERR_BYTES: usize = 32 * 1024;
+const MAX_DETAIL_CHARS: usize = 1600;
+const HOLD_RELEASE: &[u8] = b"release\n";
+
+/// Target `playtime-chat --preset` supported by [`PlaytimeRunner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChatPreset {
+    Mouse,
+    Workshop,
+    CodingHost,
+    Devbot,
+}
+
+impl ChatPreset {
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Workshop => "workshop",
+            Self::CodingHost => "coding-host",
+            Self::Devbot => "devbot",
+        }
+    }
+
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Self::Mouse => "Mouse Chat",
+            Self::Workshop => "Workshop Chat",
+            Self::CodingHost => "Coding Chat",
+            Self::Devbot => "Operator Chat",
+        }
+    }
+
+    pub fn assistant_name(self) -> &'static str {
+        match self {
+            Self::Mouse => "Mouse",
+            Self::Workshop => "Playtime Workshop",
+            Self::CodingHost => "Playtime Coding",
+            Self::Devbot => "Devbot Advisor",
+        }
+    }
+}
+
+/// How the runner obtains a verified inference endpoint.
+#[derive(Clone, Debug)]
+pub enum EndpointSource {
+    /// Connect to an already-held verified endpoint and lock file.
+    Direct {
+        endpoint: String,
+        model_lock: PathBuf,
+        profile_label: String,
+    },
+    /// Acquire and hold a profile through Playtime's `run-strata.py --hold`.
+    ProfileHold { profile: String, launcher: PathBuf },
+    /// Offline interactive demo mode (no model server required).
+    Demo,
+}
+
+/// Mouse-specific runner options (`--preset mouse`).
+#[derive(Clone, Debug)]
+pub struct MouseRunnerConfig {
+    pub url: Option<String>,
+    pub sim: bool,
+    pub sim_unplugged: bool,
+    pub sim_fixed_camera: bool,
+    pub initial_motion_mode: MotionMode,
+}
+
+impl Default for MouseRunnerConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            sim: false,
+            sim_unplugged: false,
+            sim_fixed_camera: false,
+            initial_motion_mode: MotionMode::ReadOnly,
+        }
+    }
+}
+
+/// Complete configuration for [`PlaytimeRunner`].
+#[derive(Clone, Debug)]
+pub struct RunnerConfig {
+    pub preset: ChatPreset,
+    pub endpoint_source: EndpointSource,
+    pub playtime_chat_bin: PathBuf,
+    pub workspace: PathBuf,
+    pub state_dir: PathBuf,
+    pub mouse: MouseRunnerConfig,
+    pub extra_args: Vec<String>,
+    pub show_close_button: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionMeta {
+    version: u8,
+    id: String,
+    title: String,
+    created_at: String,
+    updated_at: String,
+    playtime_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recover_from_playtime_dir: Option<String>,
+    #[serde(default)]
+    recovery_generation: u32,
+    #[serde(default)]
+    needs_recovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    motion_mode: Option<MotionMode>,
+    #[serde(default)]
+    turns: Vec<String>,
+}
+
+struct ActiveHold {
+    child: Option<Child>,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl ActiveHold {
+    fn release(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(HOLD_RELEASE);
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ActiveHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedEndpoint {
+    endpoint: String,
+    model_lock: PathBuf,
+    profile_label: String,
+}
+
+struct ActiveTurnHandle {
+    cancel: Arc<AtomicBool>,
+}
+
+enum WorkerMsg {
+    HoldReady {
+        resolved: ResolvedEndpoint,
+        hold: ActiveHold,
+    },
+    HoldStatus(String),
+    HoldFailed(String),
+    TurnEvent(ChatEvent),
+    TurnDone {
+        session_id: String,
+        turn: ChatTurn,
+        context: Option<ChatContextSummary>,
+        forked_ready: bool,
+    },
+    ProposalStatus {
+        session_id: String,
+        turn_id: String,
+        card: ProposalCard,
+    },
+    EmergencyStopResult(Result<String, String>),
+}
+
+/// Local `playtime-chat --json` backend implementing [`ChatBackend`].
+pub struct PlaytimeRunner {
+    config: RunnerConfig,
+    motion_mode: MotionMode,
+    resolved: Option<ResolvedEndpoint>,
+    hold: Option<ActiveHold>,
+    hold_banner: Option<String>,
+    sessions: Vec<SessionMeta>,
+    selected_session: Option<String>,
+    active_turn: Option<ActiveTurnHandle>,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+    pending_events: Vec<ChatEvent>,
+}
+
+impl PlaytimeRunner {
+    pub fn start(config: RunnerConfig, ctx: Option<egui::Context>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let motion_mode = config.mouse.initial_motion_mode;
+        let mut runner = Self {
+            config,
+            motion_mode,
+            resolved: None,
+            hold: None,
+            hold_banner: None,
+            sessions: Vec::new(),
+            selected_session: None,
+            active_turn: None,
+            tx,
+            rx,
+            pending_events: Vec::new(),
+        };
+        runner.init(ctx);
+        runner
+    }
+
+    fn init(&mut self, ctx: Option<egui::Context>) {
+        if let Err(err) = ensure_private_dir(&self.config.state_dir) {
+            self.pending_events
+                .push(ChatEvent::Error(Some(format!("state dir error: {err}"))));
+        }
+
+        match self.config.endpoint_source.clone() {
+            EndpointSource::Direct {
+                endpoint,
+                model_lock,
+                profile_label,
+            } => {
+                self.resolved = Some(ResolvedEndpoint {
+                    endpoint,
+                    model_lock,
+                    profile_label,
+                });
+            }
+            EndpointSource::ProfileHold { profile, launcher } => {
+                let banner = format!("Holding {profile}…");
+                self.hold_banner = Some(banner.clone());
+                self.pending_events
+                    .push(ChatEvent::StatusBanner(Some(banner)));
+                spawn_profile_hold(profile, launcher, self.tx.clone(), ctx);
+            }
+            EndpointSource::Demo => {
+                self.resolved = Some(ResolvedEndpoint {
+                    endpoint: "demo://offline".into(),
+                    model_lock: PathBuf::new(),
+                    profile_label: "demo-preview".into(),
+                });
+            }
+        }
+
+        self.load_sessions_from_disk();
+        if matches!(self.config.endpoint_source, EndpointSource::Demo) && self.sessions.is_empty() {
+            self.seed_demo_session();
+        }
+        self.push_config_event();
+        self.push_sessions_event();
+        if let Some(sid) = self.selected_session.clone() {
+            self.push_history_event(&sid);
+        }
+    }
+
+    fn build_config_view(&self) -> ChatConfigView {
+        let ready = self.resolved.is_some();
+        let profile_label = self
+            .resolved
+            .as_ref()
+            .map(|r| r.profile_label.clone())
+            .or_else(|| match &self.config.endpoint_source {
+                EndpointSource::ProfileHold { profile, .. } => Some(profile.clone()),
+                EndpointSource::Direct { profile_label, .. } => Some(profile_label.clone()),
+                EndpointSource::Demo => Some("demo-preview".into()),
+            });
+        let (authority_note, motion_mode, emergency_stop_available) = match self.config.preset {
+            ChatPreset::Mouse => {
+                let note = match self.motion_mode {
+                    MotionMode::ReadOnly => {
+                        "Read-only by default. Proposed moves appear as Confirm & Run cards."
+                    }
+                    MotionMode::Armed => {
+                        "Motion armed (--allow-motion). Bounded moves run under moused Reflex safety."
+                    }
+                };
+                (
+                    note.to_owned(),
+                    Some(self.motion_mode),
+                    self.config.mouse.url.is_some(),
+                )
+            }
+            ChatPreset::Devbot => (
+                "Read + preview only. Every action needs your Confirm & Run.".into(),
+                None,
+                false,
+            ),
+            ChatPreset::Workshop => (
+                "Playtime Docker workshop sandbox with auto-compaction.".into(),
+                None,
+                false,
+            ),
+            ChatPreset::CodingHost => (
+                "Trusted host coding tools with auto-compaction.".into(),
+                None,
+                false,
+            ),
+        };
+        let composer_hint = match self.config.preset {
+            ChatPreset::Mouse => {
+                "Ask Mouse to look around, check vitals, inspect the map, or propose a drive…"
+                    .into()
+            }
+            ChatPreset::Devbot => {
+                "Ask Devbot to inspect state, analyze a block, or prepare action cards…".into()
+            }
+            _ => "Ask Playtime to inspect files, run checks, or work on a task…".into(),
+        };
+        let empty_state_hint = match self.config.preset {
+            ChatPreset::Mouse => {
+                "Ask Mouse to inspect its surroundings, report battery/clearances, or suggest a safe move."
+                    .into()
+            }
+            _ => "Start a conversation below. Tool calls, thinking, and context usage stream live."
+                .into(),
+        };
+        ChatConfigView {
+            title: self.config.preset.display_title().into(),
+            assistant_name: self.config.preset.assistant_name().into(),
+            profile_label,
+            authority_note,
+            composer_hint,
+            empty_state_hint,
+            show_close_button: self.config.show_close_button,
+            controls_enabled: ready,
+            motion_mode,
+            emergency_stop_available,
+        }
+    }
+
+    fn push_config_event(&mut self) {
+        self.pending_events
+            .push(ChatEvent::ConfigUpdated(self.build_config_view()));
+    }
+
+    fn push_sessions_event(&mut self) {
+        let summaries = self
+            .sessions
+            .iter()
+            .map(|s| ChatSessionSummary {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                turns_count: s.turns.len() as u64,
+                updated_at: Some(s.updated_at.clone()),
+                badge: s.motion_mode.map(|m| match m {
+                    MotionMode::ReadOnly => "Read-only".into(),
+                    MotionMode::Armed => "Motion armed".into(),
+                }),
+                needs_recovery: s.needs_recovery,
+                motion_mode: s.motion_mode,
+            })
+            .collect();
+        self.pending_events.push(ChatEvent::SessionsListed {
+            sessions: summaries,
+            selected: self.selected_session.clone(),
+        });
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.config
+            .state_dir
+            .join(self.config.preset.cli_name())
+            .join("sessions")
+    }
+
+    fn session_dir(&self, sid: &str) -> PathBuf {
+        self.sessions_root().join(sid)
+    }
+
+    fn meta_path(&self, sid: &str) -> PathBuf {
+        self.session_dir(sid).join("meta.json")
+    }
+
+    fn turn_path(&self, sid: &str, tid: &str) -> PathBuf {
+        self.session_dir(sid)
+            .join("turns")
+            .join(format!("{tid}.json"))
+    }
+
+    fn load_sessions_from_disk(&mut self) {
+        self.sessions.clear();
+        let root = self.sessions_root();
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let meta_file = entry.path().join("meta.json");
+            if let Ok(bytes) = fs::read(&meta_file)
+                && let Ok(meta) = serde_json::from_slice::<SessionMeta>(&bytes)
+            {
+                self.sessions.push(meta);
+            }
+        }
+        self.sessions
+            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        if self.selected_session.is_none()
+            && let Some(first) = self.sessions.first()
+        {
+            self.selected_session = Some(first.id.clone());
+            if let Some(m) = first.motion_mode {
+                self.motion_mode = m;
+            }
+        }
+    }
+
+    fn create_session(&mut self, motion_mode: Option<MotionMode>) -> io::Result<SessionMeta> {
+        let sid = new_unique_id("sess");
+        let dir = self.session_dir(&sid);
+        ensure_private_dir(&dir)?;
+        ensure_private_dir(&dir.join("turns"))?;
+        ensure_private_dir(&dir.join("playtime-state"))?;
+        let now = now_rfc3339();
+        let meta = SessionMeta {
+            version: 1,
+            id: sid.clone(),
+            title: "New chat".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            playtime_dir: "playtime".into(),
+            recover_from_playtime_dir: None,
+            recovery_generation: 0,
+            needs_recovery: false,
+            motion_mode,
+            turns: Vec::new(),
+        };
+        write_atomic_private(&self.meta_path(&sid), &serde_json::to_vec_pretty(&meta)?)?;
+        self.sessions.insert(0, meta.clone());
+        self.selected_session = Some(sid);
+        Ok(meta)
+    }
+
+    fn load_turns(&self, meta: &SessionMeta) -> Vec<ChatTurn> {
+        let mut turns = Vec::with_capacity(meta.turns.len());
+        for tid in &meta.turns {
+            if let Ok(bytes) = fs::read(self.turn_path(&meta.id, tid))
+                && let Ok(mut turn) = serde_json::from_slice::<ChatTurn>(&bytes)
+            {
+                // Reload persisted inline images stored alongside the turn.
+                let img_dir = self.session_dir(&meta.id).join("images");
+                for img in &mut turn.images {
+                    let ext = if img.mime.contains("png") {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    let path = img_dir.join(format!("{}.{ext}", img.id));
+                    if let Ok(raw) = fs::read(path) {
+                        img.bytes = raw;
+                    }
+                }
+                turns.push(turn);
+            }
+        }
+        turns
+    }
+
+    fn push_history_event(&mut self, sid: &str) {
+        let Some(meta) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
+            return;
+        };
+        if let Some(m) = meta.motion_mode {
+            self.motion_mode = m;
+            self.push_config_event();
+        }
+        let turns = self.load_turns(&meta);
+        let context = read_playtime_context_summary(
+            &self.session_dir(sid),
+            &meta.playtime_dir,
+            meta.recover_from_playtime_dir.as_deref(),
+            &turns,
+        );
+        self.pending_events.push(ChatEvent::HistoryLoaded {
+            session_id: meta.id,
+            turns,
+            context,
+            needs_recovery: meta.needs_recovery,
+            active_turn: None,
+        });
+    }
+
+    fn seed_demo_session(&mut self) {
+        let Ok(mut meta) = self.create_session(
+            (self.config.preset == ChatPreset::Mouse).then_some(MotionMode::ReadOnly),
+        ) else {
+            return;
+        };
+        meta.title = "Demo: center-obstacle survey".into();
+        let tid = new_unique_id("turn");
+        let turn = ChatTurn {
+            id: tid.clone(),
+            prompt: "Check vitals, look ahead, and propose a cautious 20s cruise around the center obstacle.".into(),
+            status: TurnStatus::Completed,
+            started_at: now_rfc3339(),
+            finished_at: Some(now_rfc3339()),
+            thinking_text: "Checking battery/tether via get_vitals, capturing forward frame via look, then proposing a bounded cruise.".into(),
+            assistant_text: "## Rover Status\n- Battery **11.85 V** (`discharging`, unplugged)\n- Forward clearance `0.78 m` — center obstacle visible ahead\n\n### Recommended next step\nI prepared — but did not execute — a **Drive around (cruise)** action card:\n- Mode: `cruise` for `20 s` at `0.14 m/s`\n- Reflex soft-wall and hard-stop protections stay active on `moused`\n\nClick **Confirm & Run** to execute, or flip **Read-only** in the header to arm bounded motion.".into(),
+            tools: vec![
+                ToolTrace {
+                    index: 1,
+                    name: "get_vitals".into(),
+                    status: ToolStatus::Done,
+                    summary: Some("11.85 V · unplugged · clr 0.78 m".into()),
+                    detail: Some("{\n  \"battery_v\": 11.85,\n  \"tether_state\": \"disconnected\",\n  \"forward_clearance_m\": 0.78\n}".into()),
+                },
+                ToolTrace {
+                    index: 2,
+                    name: "look".into(),
+                    status: ToolStatus::Done,
+                    summary: Some("640x480 JPEG · Fixed front camera".into()),
+                    detail: None,
+                },
+                ToolTrace {
+                    index: 3,
+                    name: "drive_around".into(),
+                    status: ToolStatus::Error,
+                    summary: Some("motion_disabled — queued for operator confirmation".into()),
+                    detail: Some("{\n  \"mode\": \"cruise\",\n  \"duration_s\": 20.0,\n  \"speed_mps\": 0.14\n}".into()),
+                },
+            ],
+            images: Vec::new(),
+            proposals: vec![ProposalCard {
+                id: "demo-prop-1".into(),
+                action: "drive_around".into(),
+                label: "Drive around (cruise)".into(),
+                rationale: "Autonomous loop around center obstacle while keeping Reflex active.".into(),
+                fields: vec![
+                    ("Mode".into(), "cruise".into()),
+                    ("Duration".into(), "20 s".into()),
+                    ("Speed".into(), "0.14 m/s".into()),
+                ],
+                effects: vec![
+                    "Sends POST /roam to live moused".into(),
+                    "Press STOP Rover at any time to halt immediately".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"mode": "cruise", "duration_s": 20.0, "speed_mps": 0.14}),
+            }],
+            stop_reason: Some("agent_finished".into()),
+            error: None,
+            needs_recovery: false,
+            usage: Some(TurnUsage {
+                context_input_tokens: Some(14_200),
+                context_tokens: Some(262_144),
+                generated_tokens: Some(1_180),
+                model_calls: Some(3),
+                elapsed_ms: Some(9_400),
+                compacted: false,
+            }),
+        };
+        meta.turns.push(tid.clone());
+        let _ = write_atomic_private(
+            &self.turn_path(&meta.id, &tid),
+            &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+        );
+        let _ = write_atomic_private(
+            &self.meta_path(&meta.id),
+            &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        );
+        if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == meta.id) {
+            *slot = meta;
+        }
+    }
+
+    fn start_turn(&mut self, ctx: &egui::Context, session_id: Option<String>, prompt: String) {
+        if self.active_turn.is_some() {
+            return;
+        }
+        let Some(resolved) = self.resolved.clone() else {
+            self.pending_events.push(ChatEvent::Error(Some(
+                "Inference endpoint is not ready yet.".into(),
+            )));
+            return;
+        };
+
+        let meta = match session_id
+            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
+        {
+            Some(m) => m,
+            None => {
+                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                match self.create_session(mode) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "create session failed: {err}"
+                        ))));
+                        return;
+                    }
+                }
+            }
+        };
+
+        let sid = meta.id.clone();
+        let tid = new_unique_id("turn");
+        let mut updated_meta = meta.clone();
+        if updated_meta.turns.is_empty() {
+            updated_meta.title = derive_session_title(&prompt);
+        }
+        updated_meta.turns.push(tid.clone());
+        updated_meta.updated_at = now_rfc3339();
+        let _ = write_atomic_private(
+            &self.meta_path(&sid),
+            &serde_json::to_vec_pretty(&updated_meta).unwrap_or_default(),
+        );
+        if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            *slot = updated_meta.clone();
+        }
+        self.selected_session = Some(sid.clone());
+        self.push_sessions_event();
+
+        let initial_turn = ChatTurn {
+            id: tid.clone(),
+            prompt: prompt.clone(),
+            status: TurnStatus::Running,
+            started_at: now_rfc3339(),
+            ..Default::default()
+        };
+        let _ = write_atomic_private(
+            &self.turn_path(&sid, &tid),
+            &serde_json::to_vec_pretty(&initial_turn).unwrap_or_default(),
+        );
+        self.pending_events.push(ChatEvent::TurnUpdated {
+            session_id: sid.clone(),
+            turn: initial_turn.clone(),
+            live_status: Some("Starting turn…".into()),
+            context: None,
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_turn = Some(ActiveTurnHandle {
+            cancel: Arc::clone(&cancel),
+        });
+
+        if matches!(self.config.endpoint_source, EndpointSource::Demo) {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            let turn_path = self.turn_path(&sid, &tid);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(250));
+                let mut done = initial_turn;
+                done.status = TurnStatus::Completed;
+                done.finished_at = Some(now_rfc3339());
+                done.assistant_text = format!(
+                    "*(Demo offline mode)* Received prompt:\n\n> {}\n\nLaunch with `--profile <name>` or `--endpoint <url> --model-lock <lock>` to connect to a live Playtime model.",
+                    done.prompt
+                );
+                done.stop_reason = Some("agent_finished".into());
+                done.usage = Some(TurnUsage {
+                    context_input_tokens: Some(15_100),
+                    context_tokens: Some(262_144),
+                    generated_tokens: Some(42),
+                    model_calls: Some(1),
+                    elapsed_ms: Some(250),
+                    compacted: false,
+                });
+                let _ = write_atomic_private(
+                    &turn_path,
+                    &serde_json::to_vec_pretty(&done).unwrap_or_default(),
+                );
+                let _ = tx.send(WorkerMsg::TurnDone {
+                    session_id: sid,
+                    turn: done,
+                    context: Some(ChatContextSummary {
+                        context_tokens: Some(262_144),
+                        used_tokens: Some(15_100),
+                        percent: Some(5),
+                        trigger_percent: 75,
+                        trigger_tokens: None,
+                        compactions: 0,
+                    }),
+                    forked_ready: false,
+                });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        let cfg = self.config.clone();
+        let session_dir = self.session_dir(&sid);
+        let turn_path = self.turn_path(&sid, &tid);
+        let motion_mode = updated_meta.motion_mode.unwrap_or(self.motion_mode);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            run_playtime_chat_turn(
+                cfg,
+                resolved,
+                sid,
+                updated_meta,
+                motion_mode,
+                session_dir,
+                turn_path,
+                initial_turn,
+                cancel,
+                tx,
+                ctx,
+            );
+        });
+    }
+
+    fn recover_session(&mut self, sid: &str) {
+        let sdir = self.session_dir(sid);
+        let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid) else {
+            return;
+        };
+        let prev_dir = meta.playtime_dir.clone();
+        let prev_has_head = sdir.join(&prev_dir).join("head.json").is_file();
+        meta.recovery_generation += 1;
+        meta.playtime_dir = format!("playtime-r{}", meta.recovery_generation);
+        meta.recover_from_playtime_dir = prev_has_head.then_some(prev_dir);
+        meta.needs_recovery = false;
+        meta.updated_at = now_rfc3339();
+        let snapshot = meta.clone();
+        let _ = write_atomic_private(
+            &self.meta_path(sid),
+            &serde_json::to_vec_pretty(&snapshot).unwrap_or_default(),
+        );
+        self.push_sessions_event();
+        self.push_history_event(sid);
+    }
+
+    fn handle_proposal_confirm(
+        &mut self,
+        ctx: &egui::Context,
+        session_id: String,
+        turn_id: String,
+        card_id: String,
+    ) {
+        let turn_path = self.turn_path(&session_id, &turn_id);
+        let Ok(bytes) = fs::read(&turn_path) else {
+            return;
+        };
+        let Ok(mut turn) = serde_json::from_slice::<ChatTurn>(&bytes) else {
+            return;
+        };
+        let Some(card) = turn.proposals.iter_mut().find(|c| c.id == card_id) else {
+            return;
+        };
+        if card.status != ProposalStatus::Pending {
+            return;
+        }
+        card.status = ProposalStatus::Running;
+        card.progress_phase = Some("Executing confirmed command…".into());
+        let running_card = card.clone();
+        let _ = write_atomic_private(
+            &turn_path,
+            &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+        );
+        self.pending_events.push(ChatEvent::ProposalUpdated {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            card: running_card.clone(),
+        });
+
+        let mouse_url = self.config.mouse.url.clone();
+        let demo = matches!(self.config.endpoint_source, EndpointSource::Demo);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut finished = running_card;
+            if demo {
+                thread::sleep(Duration::from_millis(350));
+                finished.status = ProposalStatus::Completed;
+                finished.progress_phase = Some("Demo confirmed (no hardware connected)".into());
+            } else if let Some(base_url) = mouse_url {
+                match execute_mouse_proposal(&base_url, &finished) {
+                    Ok(summary) => {
+                        finished.status = ProposalStatus::Completed;
+                        finished.progress_phase = Some(summary);
+                        finished.error = None;
+                    }
+                    Err(err) => {
+                        finished.status = ProposalStatus::Failed;
+                        finished.progress_phase = None;
+                        finished.error = Some(err);
+                    }
+                }
+            } else {
+                finished.status = ProposalStatus::Blocked;
+                finished.progress_phase = None;
+                finished.error = Some("Confirm & Run requires a live --mouse-url target.".into());
+            }
+            if let Ok(raw) = fs::read(&turn_path)
+                && let Ok(mut disk_turn) = serde_json::from_slice::<ChatTurn>(&raw)
+                && let Some(slot) = disk_turn.proposals.iter_mut().find(|c| c.id == finished.id)
+            {
+                *slot = finished.clone();
+                let _ = write_atomic_private(
+                    &turn_path,
+                    &serde_json::to_vec_pretty(&disk_turn).unwrap_or_default(),
+                );
+            }
+            let _ = tx.send(WorkerMsg::ProposalStatus {
+                session_id,
+                turn_id,
+                card: finished,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_proposal_discard(&mut self, session_id: &str, turn_id: &str, card_id: &str) {
+        let turn_path = self.turn_path(session_id, turn_id);
+        let Ok(bytes) = fs::read(&turn_path) else {
+            return;
+        };
+        let Ok(mut turn) = serde_json::from_slice::<ChatTurn>(&bytes) else {
+            return;
+        };
+        let Some(card) = turn.proposals.iter_mut().find(|c| c.id == card_id) else {
+            return;
+        };
+        card.status = ProposalStatus::Discarded;
+        card.progress_phase = None;
+        let updated = card.clone();
+        let _ = write_atomic_private(
+            &turn_path,
+            &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+        );
+        self.pending_events.push(ChatEvent::ProposalUpdated {
+            session_id: session_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            card: updated,
+        });
+    }
+
+    fn trigger_emergency_stop(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events
+            .push(ChatEvent::StatusBanner(Some("Sending POST /stop…".into())));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = http_post_json(&base_url, "/stop", None, Duration::from_secs(2))
+                .map(|(code, _)| format!("Rover stopped (HTTP {code})"));
+            let _ = tx.send(WorkerMsg::EmergencyStopResult(res));
+            ctx.request_repaint();
+        });
+    }
+}
+
+impl Drop for PlaytimeRunner {
+    fn drop(&mut self) {
+        if let Some(turn) = &self.active_turn {
+            turn.cancel.store(true, Ordering::Release);
+        }
+        if let Some(mut hold) = self.hold.take() {
+            hold.release();
+        }
+    }
+}
+
+impl ChatBackend for PlaytimeRunner {
+    fn poll(&mut self, _ctx: &egui::Context) -> Vec<ChatEvent> {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::HoldReady { resolved, hold } => {
+                    self.resolved = Some(resolved);
+                    self.hold = Some(hold);
+                    self.hold_banner = None;
+                    self.pending_events.push(ChatEvent::StatusBanner(None));
+                    self.pending_events.push(ChatEvent::Error(None));
+                    self.push_config_event();
+                }
+                WorkerMsg::HoldStatus(status) => {
+                    self.hold_banner = Some(status.clone());
+                    self.pending_events
+                        .push(ChatEvent::StatusBanner(Some(status)));
+                }
+                WorkerMsg::HoldFailed(err) => {
+                    self.hold_banner = None;
+                    self.pending_events.push(ChatEvent::StatusBanner(None));
+                    self.pending_events.push(ChatEvent::Error(Some(err)));
+                    self.push_config_event();
+                }
+                WorkerMsg::TurnEvent(ev) => {
+                    self.pending_events.push(ev);
+                }
+                WorkerMsg::TurnDone {
+                    session_id,
+                    turn,
+                    context,
+                    forked_ready,
+                } => {
+                    self.active_turn = None;
+                    if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                        if turn.needs_recovery {
+                            meta.needs_recovery = true;
+                        }
+                        if forked_ready {
+                            meta.recover_from_playtime_dir = None;
+                        }
+                        meta.updated_at = now_rfc3339();
+                        let snapshot = meta.clone();
+                        let _ = write_atomic_private(
+                            &self.meta_path(&session_id),
+                            &serde_json::to_vec_pretty(&snapshot).unwrap_or_default(),
+                        );
+                    }
+                    self.push_sessions_event();
+                    self.pending_events.push(ChatEvent::TurnFinished {
+                        session_id,
+                        turn,
+                        context,
+                    });
+                }
+                WorkerMsg::ProposalStatus {
+                    session_id,
+                    turn_id,
+                    card,
+                } => {
+                    self.pending_events.push(ChatEvent::ProposalUpdated {
+                        session_id,
+                        turn_id,
+                        card,
+                    });
+                }
+                WorkerMsg::EmergencyStopResult(res) => match res {
+                    Ok(msg) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("POST /stop failed: {err}"))));
+                    }
+                },
+            }
+        }
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn dispatch(&mut self, ctx: &egui::Context, command: ChatCommand) {
+        match command {
+            ChatCommand::NewSession => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                match self.create_session(mode) {
+                    Ok(meta) => {
+                        let sid = meta.id;
+                        self.push_sessions_event();
+                        self.push_history_event(&sid);
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("new session failed: {err}"))));
+                    }
+                }
+            }
+            ChatCommand::SelectSession(sid) => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                self.selected_session = Some(sid.clone());
+                self.push_sessions_event();
+                self.push_history_event(&sid);
+            }
+            ChatCommand::SendPrompt { session_id, prompt } => {
+                self.start_turn(ctx, session_id, prompt);
+            }
+            ChatCommand::StopTurn { .. } => {
+                if let Some(turn) = &self.active_turn {
+                    turn.cancel.store(true, Ordering::Release);
+                }
+            }
+            ChatCommand::RecoverSession { session_id } => {
+                if self.active_turn.is_none() {
+                    self.recover_session(&session_id);
+                }
+            }
+            ChatCommand::SetMotionMode(next_mode) => {
+                if self.active_turn.is_some() || self.config.preset != ChatPreset::Mouse {
+                    return;
+                }
+                self.motion_mode = next_mode;
+                self.push_config_event();
+                // `playtime-harness` binds `allow_motion` into each session's config hash,
+                // so toggling authority opens a clean session under the new mode.
+                if let Ok(meta) = self.create_session(Some(next_mode)) {
+                    let sid = meta.id;
+                    self.push_sessions_event();
+                    self.push_history_event(&sid);
+                }
+            }
+            ChatCommand::ConfirmProposal {
+                session_id,
+                turn_id,
+                card_id,
+            } => {
+                self.handle_proposal_confirm(ctx, session_id, turn_id, card_id);
+            }
+            ChatCommand::RefreshProposal { .. } => {}
+            ChatCommand::DiscardProposal {
+                session_id,
+                turn_id,
+                card_id,
+            } => {
+                self.handle_proposal_discard(&session_id, &turn_id, &card_id);
+            }
+            ChatCommand::EmergencyStopRover => {
+                self.trigger_emergency_stop(ctx);
+            }
+            ChatCommand::ClosePanel => {}
+        }
+    }
+}
+
+/// Pure reducer converting `playtime-chat --json` event lines into incremental
+/// [`ChatTurn`] and [`ChatContextSummary`] updates.
+pub struct TurnStreamReducer {
+    pub turn: ChatTurn,
+    pub usage: TurnUsage,
+    pub live_status: Option<String>,
+    pub compactions: u64,
+    pub context_tokens: Option<u64>,
+    pub trigger_percent: u64,
+    pub preset: ChatPreset,
+    pub motion_mode: MotionMode,
+    pending_tool_name: Option<String>,
+    pending_tool_args: Option<Value>,
+}
+
+/// Side effect noticed while reducing one `--json` line (e.g., capture a live
+/// Mouse snapshot image after a successful `look` tool call).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamHook {
+    FetchMouseLookImage {
+        sha256: Option<String>,
+        label: String,
+    },
+}
+
+impl TurnStreamReducer {
+    pub fn new(
+        turn: ChatTurn,
+        preset: ChatPreset,
+        motion_mode: MotionMode,
+        context_tokens: Option<u64>,
+        trigger_percent: u64,
+    ) -> Self {
+        let usage = TurnUsage {
+            context_tokens,
+            ..Default::default()
+        };
+        Self {
+            turn,
+            usage,
+            live_status: Some("Starting turn…".into()),
+            compactions: 0,
+            context_tokens,
+            trigger_percent: if trigger_percent == 0 {
+                75
+            } else {
+                trigger_percent
+            },
+            preset,
+            motion_mode,
+            pending_tool_name: None,
+            pending_tool_args: None,
+        }
+    }
+
+    pub fn context_summary(&self) -> Option<ChatContextSummary> {
+        let total = self.usage.context_tokens.or(self.context_tokens);
+        let used = self.usage.context_input_tokens;
+        if total.is_none() && used.is_none() && self.compactions == 0 {
+            return None;
+        }
+        let percent = match (used, total) {
+            (Some(u), Some(t)) if t > 0 => Some((u.saturating_mul(100) / t).min(100)),
+            _ => None,
+        };
+        Some(ChatContextSummary {
+            context_tokens: total,
+            used_tokens: used,
+            percent,
+            trigger_percent: self.trigger_percent,
+            trigger_tokens: None,
+            compactions: self.compactions,
+        })
+    }
+
+    /// Apply one newline-delimited JSON line emitted by `playtime-chat --json`.
+    pub fn apply_json_line(&mut self, raw_line: &str) -> Option<StreamHook> {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let envelope: Value = serde_json::from_str(trimmed).ok()?;
+        let event = envelope.get("event")?;
+        match event["type"].as_str()? {
+            "chunk" => {
+                if let Some(thinking) = event["chunk"]["thinking"].as_str()
+                    && !thinking.is_empty()
+                {
+                    append_bounded(&mut self.turn.thinking_text, thinking, MAX_TEXT_BYTES);
+                    self.live_status = Some("thinking".into());
+                }
+                if let Some(content) = event["chunk"]["content"].as_str()
+                    && !content.is_empty()
+                {
+                    append_bounded(&mut self.turn.assistant_text, content, MAX_TEXT_BYTES);
+                    self.live_status = Some("responding".into());
+                }
+                None
+            }
+            "effect" => {
+                let kind = &event["effect"]["kind"];
+                let tool_obj = extract_effect_variant(kind, "tool", "Tool");
+                let model_obj = extract_effect_variant(kind, "model", "Model");
+                if (tool_obj.is_some() || model_obj.is_some())
+                    && !self.turn.assistant_text.is_empty()
+                    && !self.turn.assistant_text.ends_with("\n\n")
+                {
+                    let sep = if self.turn.assistant_text.ends_with('\n') {
+                        "\n"
+                    } else {
+                        "\n\n"
+                    };
+                    append_bounded(&mut self.turn.assistant_text, sep, MAX_TEXT_BYTES);
+                }
+                if let Some(model) = model_obj {
+                    self.usage.model_calls = Some(self.usage.model_calls.unwrap_or(0) + 1);
+                    if let Some(bound) = model["context_input_bound"].as_u64() {
+                        self.usage.context_input_tokens = Some(bound);
+                    }
+                    let purpose = model["purpose"].as_str().unwrap_or("work");
+                    if purpose.eq_ignore_ascii_case("compaction") {
+                        self.usage.compacted = true;
+                        self.compactions = self.compactions.saturating_add(1);
+                        self.live_status = Some("compacting context".into());
+                    } else {
+                        self.live_status = Some("thinking".into());
+                    }
+                    self.turn.usage = Some(self.usage.clone());
+                }
+                if let Some(tool) = tool_obj {
+                    let name = tool["name"].as_str().unwrap_or("tool").to_owned();
+                    let args = tool.get("arguments").cloned().unwrap_or(Value::Null);
+                    let idx = self.turn.tools.len() + 1;
+                    let detail = (!args.is_null())
+                        .then(|| serde_json::to_string_pretty(&args).ok())
+                        .flatten()
+                        .map(|s| truncate_chars(&s, MAX_DETAIL_CHARS));
+                    self.turn.tools.push(ToolTrace {
+                        index: idx,
+                        name: name.clone(),
+                        status: ToolStatus::Running,
+                        summary: None,
+                        detail,
+                    });
+                    self.live_status = Some(format!("tool:{name}"));
+                    self.pending_tool_name = Some(name);
+                    self.pending_tool_args = Some(args);
+                }
+                None
+            }
+            "tool_result" => {
+                let val = &event["value"];
+                let ok = tool_result_ok(val);
+                let summary = summarize_tool_result(val);
+                let tool_name = self.pending_tool_name.take();
+                let tool_args = self.pending_tool_args.take();
+                if let Some(last) = self.turn.tools.last_mut() {
+                    last.status = if ok {
+                        ToolStatus::Done
+                    } else {
+                        ToolStatus::Error
+                    };
+                    last.summary = Some(summary);
+                    if let Ok(pretty) = serde_json::to_string_pretty(val) {
+                        let clipped = truncate_chars(&pretty, MAX_DETAIL_CHARS);
+                        last.detail = Some(match last.detail.take() {
+                            Some(args_str) => format!("args:\n{args_str}\n\nresult:\n{clipped}"),
+                            None => clipped,
+                        });
+                    }
+                }
+                if self.preset == ChatPreset::Mouse {
+                    if self.motion_mode == MotionMode::ReadOnly
+                        && val["reason"].as_str() == Some("motion_disabled")
+                        && let Some(name) = tool_name.as_deref()
+                        && let Some(card) = build_mouse_motion_proposal(
+                            &self.turn.id,
+                            self.turn.proposals.len() + 1,
+                            name,
+                            tool_args.as_ref().unwrap_or(&Value::Null),
+                        )
+                    {
+                        self.turn.proposals.push(card);
+                    }
+                    if ok && tool_name.as_deref() == Some("look") {
+                        let label = val["camera_mount"]
+                            .as_str()
+                            .map(|m| format!("Mouse look ({m})"))
+                            .unwrap_or_else(|| "Mouse look".into());
+                        let sha256 = val["sha256"].as_str().map(str::to_owned);
+                        return Some(StreamHook::FetchMouseLookImage { sha256, label });
+                    }
+                }
+                None
+            }
+            "stopped" => {
+                let result = &event["result"];
+                let reason = result["reason"].as_str().unwrap_or("unknown").to_owned();
+                if let Some(gen_toks) = result["usage"]["known_generated_tokens"].as_u64() {
+                    self.usage.generated_tokens = Some(gen_toks);
+                }
+                if let Some(elapsed) = result["elapsed_ms"].as_u64() {
+                    self.usage.elapsed_ms = Some(elapsed);
+                }
+                if !self.usage.is_empty() {
+                    self.turn.usage = Some(self.usage.clone());
+                }
+                let finished_ok = reason.eq_ignore_ascii_case("agent_finished")
+                    || reason.eq_ignore_ascii_case("AgentFinished");
+                self.turn.stop_reason = Some(reason);
+                if !finished_ok {
+                    self.turn.needs_recovery = true;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn extract_effect_variant<'a>(kind: &'a Value, lower: &str, upper: &str) -> Option<&'a Value> {
+    if kind["kind"].as_str() == Some(lower) {
+        kind.get("data")
+    } else if kind["type"].as_str() == Some(lower) {
+        Some(kind)
+    } else {
+        kind.get(upper).or_else(|| kind.get(lower))
+    }
+}
+
+fn tool_result_ok(val: &Value) -> bool {
+    if val["ok"] == false || val["vetoed"] == true {
+        return false;
+    }
+    if val.get("error").is_some_and(|e| !e.is_null()) {
+        return false;
+    }
+    if let Some(code) = val["exit_code"].as_i64() {
+        return code == 0;
+    }
+    true
+}
+
+fn summarize_tool_result(val: &Value) -> String {
+    if let Some(reason) = val["reason"].as_str()
+        && val["ok"] == false
+    {
+        if reason == "motion_disabled" {
+            return "motion_disabled — queued for Confirm & Run".into();
+        }
+        return reason.to_owned();
+    }
+    if let Some(err) = val["error"].as_str() {
+        return truncate_chars(err, 120);
+    }
+    let mut parts = Vec::new();
+    if let Some(v) = val["battery_v"].as_f64() {
+        parts.push(format!("{v:.2} V"));
+    }
+    if let Some(t) = val["tether_state"].as_str() {
+        parts.push(t.to_owned());
+    }
+    if let Some(c) = val["forward_clearance_m"].as_f64() {
+        parts.push(format!("clr {c:.2} m"));
+    }
+    if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(code) = val["exit_code"].as_i64() {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(bytes) = val["bytes_written"].as_u64() {
+        parts.push(format!("wrote {bytes} B"));
+    }
+    if !parts.is_empty() {
+        return parts.join(" · ");
+    }
+    if val["ok"] == true {
+        "ok".into()
+    } else {
+        "done".into()
+    }
+}
+
+/// Build an operator confirmation card for a Mouse motion tool refused in
+/// read-only mode (`reason == "motion_disabled"`).
+pub fn build_mouse_motion_proposal(
+    turn_id: &str,
+    index: usize,
+    tool_name: &str,
+    args: &Value,
+) -> Option<ProposalCard> {
+    let id = format!("{turn_id}-motion-{index}");
+    match tool_name {
+        "step" => {
+            let kind = args["kind"].as_str().unwrap_or("forward");
+            let (label, detail, spec) = if kind == "pivot" {
+                let deg = args["angle_deg"].as_f64().unwrap_or(0.0);
+                (
+                    format!("Step: pivot {deg:+.0}°"),
+                    format!("{deg:+.1}°"),
+                    format!("pivot:{deg:.1}"),
+                )
+            } else {
+                let dist = args["distance_m"].as_f64().unwrap_or(0.10);
+                (
+                    format!("Step: forward {dist:.2} m"),
+                    format!("{dist:.3} m"),
+                    format!("forward:{dist:.3}"),
+                )
+            };
+            Some(ProposalCard {
+                id,
+                action: "step".into(),
+                label,
+                rationale: "Requested while Mouse chat is in Read-only mode.".into(),
+                fields: vec![
+                    ("Move".into(), kind.to_owned()),
+                    ("Target".into(), detail),
+                ],
+                effects: vec![
+                    format!("Sends POST /step {{\"move\":\"{spec}\"}} to live moused"),
+                    "Blocked automatically by moused if tethered, charging, or obstructed".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"endpoint": "/step", "body": {"move": spec}}),
+            })
+        }
+        "drive_around" => {
+            let mode = args["mode"].as_str().unwrap_or("cruise");
+            let duration_s = args["duration_s"].as_f64().unwrap_or(20.0);
+            let speed_mps = args["speed_mps"].as_f64().unwrap_or(0.16);
+            let mut body = json!({
+                "mode": mode,
+                "duration_s": duration_s,
+                "speed_mps": speed_mps,
+            });
+            let mut fields = vec![
+                ("Mode".into(), mode.to_owned()),
+                ("Duration".into(), format!("{duration_s:.0} s")),
+                ("Speed".into(), format!("{speed_mps:.2} m/s")),
+            ];
+            if let Some(max_d) = args["max_distance_m"].as_f64() {
+                body["max_distance_m"] = json!(max_d);
+                fields.push(("Max distance".into(), format!("{max_d:.1} m")));
+            }
+            Some(ProposalCard {
+                id,
+                action: "drive_around".into(),
+                label: format!("Drive around ({mode}, {duration_s:.0}s)"),
+                rationale: "Requested while Mouse chat is in Read-only mode.".into(),
+                fields,
+                effects: vec![
+                    "Sends POST /roam to live moused".into(),
+                    "Reflex soft-wall and hard-stop protections stay active; STOP Rover halts immediately".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"endpoint": "/roam", "body": body}),
+            })
+        }
+        "move_path" | "navigate_to_viewpoint" | "goto" | "orbit_landmark" => Some(ProposalCard {
+            id,
+            action: tool_name.to_owned(),
+            label: format!("Proposed {tool_name}"),
+            rationale: "Requested while Mouse chat is in Read-only mode. Switch header to Motion armed to allow multi-step autonomous navigation.".into(),
+            fields: vec![(
+                "Arguments".into(),
+                truncate_chars(&args.to_string(), 240),
+            )],
+            effects: vec!["Requires live motion arming for full trajectory planning".into()],
+            status: ProposalStatus::Blocked,
+            progress_phase: None,
+            error: Some("Switch Read-only -> Motion armed in header to let Mouse plan and run full paths.".into()),
+            can_refresh: false,
+            payload: args.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String, String> {
+    let endpoint = card.payload["endpoint"]
+        .as_str()
+        .ok_or_else(|| "proposal has no executable endpoint".to_owned())?;
+    let body = card.payload.get("body");
+    let (status, resp_body) = http_post_json(base_url, endpoint, body, Duration::from_secs(60))?;
+    if (200..300).contains(&status) {
+        if let Ok(val) = serde_json::from_str::<Value>(&resp_body) {
+            if let Some(reason) = val["stop_reason"].as_str() {
+                return Ok(format!("Done ({reason})"));
+            }
+            if val["started"] == true || val["ok"] == true {
+                return Ok(format!("Accepted (HTTP {status})"));
+            }
+        }
+        Ok(format!("Completed (HTTP {status})"))
+    } else {
+        let msg = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| truncate_chars(&resp_body, 200));
+        Err(format!("HTTP {status}: {msg}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_playtime_chat_turn(
+    cfg: RunnerConfig,
+    resolved: ResolvedEndpoint,
+    session_id: String,
+    meta: SessionMeta,
+    motion_mode: MotionMode,
+    session_dir: PathBuf,
+    turn_path: PathBuf,
+    initial_turn: ChatTurn,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMsg>,
+    ctx: egui::Context,
+) {
+    let started_at = Instant::now();
+    let playtime_session_dir = session_dir.join(&meta.playtime_dir);
+    let playtime_state_dir = session_dir.join("playtime-state");
+    let _ = ensure_private_dir(&playtime_state_dir);
+
+    let mut cmd = Command::new(&cfg.playtime_chat_bin);
+    cmd.arg("--preset")
+        .arg(cfg.preset.cli_name())
+        .arg("--endpoint")
+        .arg(&resolved.endpoint)
+        .arg("--model-lock")
+        .arg(&resolved.model_lock)
+        .arg("--workspace")
+        .arg(&cfg.workspace)
+        .arg("--state-dir")
+        .arg(&playtime_state_dir)
+        .arg("--session")
+        .arg(&playtime_session_dir)
+        .arg("--prompt")
+        .arg(&initial_turn.prompt)
+        .arg("--json");
+
+    if let Some(ref src_name) = meta.recover_from_playtime_dir
+        && !playtime_session_dir.join("config.json").is_file()
+    {
+        cmd.arg("--recover-interrupted")
+            .arg(session_dir.join(src_name))
+            .arg("--acknowledge-uncertain-tools");
+    }
+
+    if cfg.preset == ChatPreset::Mouse {
+        if let Some(ref url) = cfg.mouse.url {
+            cmd.arg("--mouse-url").arg(url);
+        } else if cfg.mouse.sim {
+            cmd.arg("--mouse-sim");
+            if cfg.mouse.sim_unplugged {
+                cmd.arg("--mouse-sim-unplugged");
+            }
+            if cfg.mouse.sim_fixed_camera {
+                cmd.arg("--mouse-sim-fixed-camera");
+            }
+        }
+        if motion_mode == MotionMode::Armed {
+            cmd.arg("--allow-motion");
+        }
+    }
+
+    for extra in &cfg.extra_args {
+        cmd.arg(extra);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let mut failed = initial_turn;
+            failed.status = TurnStatus::Failed;
+            failed.finished_at = Some(now_rfc3339());
+            failed.error = Some(format!(
+                "Failed to spawn {}: {err}",
+                cfg.playtime_chat_bin.display()
+            ));
+            let _ = write_atomic_private(
+                &turn_path,
+                &serde_json::to_vec_pretty(&failed).unwrap_or_default(),
+            );
+            let _ = tx.send(WorkerMsg::TurnDone {
+                session_id,
+                turn: failed,
+                context: None,
+                forked_ready: false,
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err_stream) = stderr {
+            let _ = err_stream
+                .take(MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let watch_done = Arc::clone(&done_flag);
+    let watch_cancel = Arc::clone(&cancel);
+    let watcher = thread::spawn(move || {
+        let mut sent_term: Option<Instant> = None;
+        while !watch_done.load(Ordering::Acquire) {
+            if watch_cancel.load(Ordering::Acquire)
+                && let Some(pid) = pgid
+            {
+                match sent_term {
+                    None => {
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                        sent_term = Some(Instant::now());
+                    }
+                    Some(at) if at.elapsed() >= Duration::from_secs(5) => {
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let (init_ctx, init_trig) = read_playtime_config_context(&playtime_session_dir)
+        .map(|(c, t)| (Some(c), t))
+        .unwrap_or((None, 75));
+    let mut reducer =
+        TurnStreamReducer::new(initial_turn, cfg.preset, motion_mode, init_ctx, init_trig);
+    let mut last_flush = Instant::now();
+
+    if let Some(out) = stdout {
+        let mut reader = BufReader::new(out);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader
+                .by_ref()
+                .take(MAX_LINE_BYTES as u64)
+                .read_line(&mut line)
+            {
+                Ok(0) => break,
+                Ok(_) => {
+                    if reducer.context_tokens.is_none()
+                        && let Some((c, t)) = read_playtime_config_context(&playtime_session_dir)
+                    {
+                        reducer.context_tokens = Some(c);
+                        reducer.usage.context_tokens = Some(c);
+                        reducer.trigger_percent = t;
+                    }
+                    let hook = reducer.apply_json_line(&line);
+                    if let Some(StreamHook::FetchMouseLookImage { sha256, label }) = hook
+                        && let Some(ref base_url) = cfg.mouse.url
+                        && let Ok((200, bytes)) =
+                            http_get_bytes(base_url, "/snapshot.jpg", Duration::from_secs(2))
+                    {
+                        let img_id = sha256.unwrap_or_else(|| {
+                            format!("{}-img-{}", reducer.turn.id, reducer.turn.images.len() + 1)
+                        });
+                        let img_dir = session_dir.join("images");
+                        if ensure_private_dir(&img_dir).is_ok() {
+                            let _ = write_atomic_private(
+                                &img_dir.join(format!("{img_id}.jpg")),
+                                &bytes,
+                            );
+                        }
+                        reducer.turn.images.push(TurnImage {
+                            id: img_id,
+                            label,
+                            mime: "image/jpeg".into(),
+                            bytes,
+                        });
+                    }
+                    let _ = tx.send(WorkerMsg::TurnEvent(ChatEvent::TurnUpdated {
+                        session_id: session_id.clone(),
+                        turn: reducer.turn.clone(),
+                        live_status: reducer.live_status.clone(),
+                        context: reducer.context_summary(),
+                    }));
+                    ctx.request_repaint();
+                    if last_flush.elapsed() >= Duration::from_millis(250) {
+                        let _ = write_atomic_private(
+                            &turn_path,
+                            &serde_json::to_vec_pretty(&reducer.turn).unwrap_or_default(),
+                        );
+                        last_flush = Instant::now();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let status = child.wait();
+    done_flag.store(true, Ordering::Release);
+    let _ = watcher.join();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if reducer.usage.elapsed_ms.is_none() {
+        reducer.usage.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
+    }
+    if !reducer.usage.is_empty() {
+        reducer.turn.usage = Some(reducer.usage.clone());
+    }
+
+    let was_cancelled = cancel.load(Ordering::Acquire);
+    let forked_ready = playtime_session_dir.join("config.json").is_file();
+    if was_cancelled {
+        reducer.turn.status = TurnStatus::Stopped;
+        reducer.turn.needs_recovery = true;
+    } else {
+        match status {
+            Ok(st) if st.success() => {
+                reducer.turn.status = if reducer.turn.needs_recovery {
+                    TurnStatus::Stopped
+                } else {
+                    TurnStatus::Completed
+                };
+            }
+            Ok(st) => {
+                reducer.turn.status = TurnStatus::Failed;
+                let err_tail = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+                reducer.turn.error = Some(if err_tail.is_empty() {
+                    format!("playtime-chat exited with status {st}")
+                } else {
+                    truncate_chars(&err_tail, 600)
+                });
+                if playtime_session_dir.join("head.json").is_file() {
+                    reducer.turn.needs_recovery = true;
+                }
+            }
+            Err(err) => {
+                reducer.turn.status = TurnStatus::Failed;
+                reducer.turn.error = Some(format!("wait error: {err}"));
+            }
+        }
+    }
+    reducer.turn.finished_at = Some(now_rfc3339());
+    let _ = write_atomic_private(
+        &turn_path,
+        &serde_json::to_vec_pretty(&reducer.turn).unwrap_or_default(),
+    );
+
+    let context = reducer.context_summary();
+    let _ = tx.send(WorkerMsg::TurnDone {
+        session_id,
+        turn: reducer.turn,
+        context,
+        forked_ready,
+    });
+    ctx.request_repaint();
+}
+
+fn spawn_profile_hold(
+    profile: String,
+    launcher: PathBuf,
+    tx: Sender<WorkerMsg>,
+    ctx: Option<egui::Context>,
+) {
+    thread::spawn(move || {
+        let notify = || {
+            if let Some(ref c) = ctx {
+                c.request_repaint();
+            }
+        };
+        let mut cmd = Command::new("python3");
+        cmd.arg("-u")
+            .arg(&launcher)
+            .arg(&profile)
+            .arg("--hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(WorkerMsg::HoldFailed(format!(
+                    "Failed to launch {}: {err}",
+                    launcher.display()
+                )));
+                notify();
+                return;
+            }
+        };
+        let stdin = child.stdin.take();
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = tx.send(WorkerMsg::HoldFailed("Hold stdout unavailable".into()));
+                notify();
+                return;
+            }
+        };
+        let stderr = child.stderr.take();
+        let stderr_thread = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr {
+                let _ = s.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = child.wait();
+                    let err_txt =
+                        String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default())
+                            .trim()
+                            .to_owned();
+                    let msg = if err_txt.is_empty() {
+                        format!("Hold for {profile} exited before reporting an endpoint")
+                    } else {
+                        truncate_chars(&err_txt, 500)
+                    };
+                    let _ = tx.send(WorkerMsg::HoldFailed(msg));
+                    notify();
+                    return;
+                }
+                Ok(_) => {
+                    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    match ev["event"].as_str() {
+                        Some("held") => {
+                            let Some(endpoint) = ev["endpoint"].as_str() else {
+                                continue;
+                            };
+                            let Some(lock) = ev["model_lock"].as_str() else {
+                                continue;
+                            };
+                            let model_lock = resolve_held_model_lock(&launcher, lock);
+                            let _ = tx.send(WorkerMsg::HoldReady {
+                                resolved: ResolvedEndpoint {
+                                    endpoint: endpoint.to_owned(),
+                                    model_lock,
+                                    profile_label: profile.clone(),
+                                },
+                                hold: ActiveHold {
+                                    child: Some(child),
+                                    stdin,
+                                },
+                            });
+                            notify();
+                            return;
+                        }
+                        Some("failed") | Some("error") => {
+                            let reason = ev["message"]
+                                .as_str()
+                                .or_else(|| ev["reason"].as_str())
+                                .unwrap_or("hold failed")
+                                .to_owned();
+                            let _ = child.wait();
+                            let _ = tx.send(WorkerMsg::HoldFailed(reason));
+                            notify();
+                            return;
+                        }
+                        Some(other) => {
+                            let _ = tx.send(WorkerMsg::HoldStatus(format!("{profile}: {other}…")));
+                            notify();
+                        }
+                        None => {}
+                    }
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = tx.send(WorkerMsg::HoldFailed(format!("Hold read error: {err}")));
+                    notify();
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn resolve_held_model_lock(launcher: &Path, lock_name: &str) -> PathBuf {
+    let raw = PathBuf::from(lock_name);
+    if raw.is_absolute() && raw.is_file() {
+        return raw;
+    }
+    if let Some(dir) = launcher.parent() {
+        let beside = dir.join(lock_name);
+        if beside.is_file() {
+            return beside;
+        }
+        // Fallback when running directly from a repo checkout (`scripts/chat/run-strata.py`).
+        if let Some(repo_root) = dir.parent().and_then(Path::parent) {
+            let in_models = repo_root.join("models").join(lock_name);
+            if in_models.is_file() {
+                return in_models;
+            }
+        }
+    }
+    raw
+}
+
+fn read_playtime_config_context(playtime_dir: &Path) -> Option<(u64, u64)> {
+    let raw = fs::read(playtime_dir.join("config.json")).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let context = val["execution"]["limits"]["context_tokens"].as_u64()?;
+    let trigger = val["compaction"]["trigger_percent"].as_u64().unwrap_or(75);
+    Some((context, trigger))
+}
+
+fn read_playtime_context_summary(
+    session_dir: &Path,
+    playtime_dir: &str,
+    recover_from: Option<&str>,
+    turns: &[ChatTurn],
+) -> Option<ChatContextSummary> {
+    let (context_tokens, trigger_percent) =
+        read_playtime_config_context(&session_dir.join(playtime_dir))
+            .or_else(|| {
+                recover_from.and_then(|d| read_playtime_config_context(&session_dir.join(d)))
+            })
+            .map(|(c, t)| (Some(c), t))
+            .unwrap_or((None, 75));
+    let used = turns
+        .iter()
+        .rev()
+        .find_map(|t| t.usage.as_ref().and_then(|u| u.context_input_tokens));
+    let compactions = turns
+        .iter()
+        .filter(|t| t.usage.as_ref().is_some_and(|u| u.compacted))
+        .count() as u64;
+    if context_tokens.is_none() && used.is_none() && compactions == 0 {
+        return None;
+    }
+    let percent = match (used, context_tokens) {
+        (Some(u), Some(t)) if t > 0 => Some((u.saturating_mul(100) / t).min(100)),
+        _ => None,
+    };
+    Some(ChatContextSummary {
+        context_tokens,
+        used_tokens: used,
+        percent,
+        trigger_percent,
+        trigger_tokens: None,
+        compactions,
+    })
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(path)
+}
+
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+fn append_bounded(dst: &mut String, src: &str, max_bytes: usize) {
+    let avail = max_bytes.saturating_sub(dst.len());
+    if avail == 0 {
+        return;
+    }
+    let mut end = src.len().min(avail);
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&src[..end]);
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn derive_session_title(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Chat");
+    truncate_chars(first_line.trim(), 64)
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+fn new_unique_id(prefix: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{nanos:x}-{seq:x}")
+}
+
+/// Minimal stdlib HTTP/1.1 client for local `moused` endpoints (`/snapshot.jpg`,
+/// `/step`, `/roam`, `/stop`) — avoids pulling an async runtime into `playtime-chat-ui`.
+fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported URL scheme (expected http://): {base_url}"))?;
+    let host_port = rest.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        return Err(format!("missing host in URL: {base_url}"));
+    }
+    let addr = if host_port.contains(':') {
+        host_port.to_owned()
+    } else {
+        format!("{host_port}:80")
+    };
+    Ok((host_port.to_owned(), addr))
+}
+
+fn http_request_raw(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let (host_hdr, addr_str) = parse_http_host_port(base_url)?;
+    let sock = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {addr_str}"))?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+        .map_err(|e| format!("connect {addr_str}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let payload = body.unwrap_or(&[]);
+    let header = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n")
+    };
+    let mut req = Vec::with_capacity(header.len() + payload.len());
+    req.extend_from_slice(header.as_bytes());
+    req.extend_from_slice(payload);
+    stream
+        .write_all(&req)
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write {path}: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| "missing HTTP status code".to_owned())?;
+    Ok((status, raw[sep + 4..].to_vec()))
+}
+
+fn http_get_bytes(base_url: &str, path: &str, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    http_request_raw(base_url, "GET", path, None, timeout)
+}
+
+fn http_post_json(
+    base_url: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let encoded = body.map(|v| serde_json::to_vec(v).unwrap_or_default());
+    let (status, raw) = http_request_raw(base_url, "POST", path, encoded.as_deref(), timeout)?;
+    Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn reducer_parses_stream_chunks_tools_compaction_and_mouse_motion_proposal() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t1".into(),
+                prompt: "Look and cruise".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            Some(262_144),
+            75,
+        );
+
+        let lines = [
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"model","data":{"purpose":"work","context_input_bound":20600}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"thinking":"Check camera first."}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"look","arguments":{}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"camera_mount":"fixed","width":640,"height":480,"sha256":"abc123"}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"drive_around","arguments":{"mode":"cruise","duration_s":15.0,"speed_mps":0.14}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"reason":"motion_disabled","vetoed":true}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"model","data":{"purpose":"compaction","context_input_bound":198000}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Proposed a 15s cruise card."}}}"#,
+            r#"{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_finished","usage":{"known_generated_tokens":345}}}}"#,
+        ];
+
+        let mut hooks = Vec::new();
+        for line in lines {
+            if let Some(h) = reducer.apply_json_line(line) {
+                hooks.push(h);
+            }
+        }
+
+        assert_eq!(
+            hooks,
+            vec![StreamHook::FetchMouseLookImage {
+                sha256: Some("abc123".into()),
+                label: "Mouse look (fixed)".into(),
+            }]
+        );
+        assert_eq!(reducer.turn.thinking_text, "Check camera first.");
+        assert_eq!(reducer.turn.assistant_text, "Proposed a 15s cruise card.");
+        assert_eq!(reducer.turn.tools.len(), 2);
+        assert_eq!(reducer.turn.tools[0].status, ToolStatus::Done);
+        assert_eq!(reducer.turn.tools[1].status, ToolStatus::Error);
+        assert_eq!(reducer.turn.proposals.len(), 1);
+        assert_eq!(reducer.turn.proposals[0].action, "drive_around");
+        assert_eq!(reducer.turn.proposals[0].status, ProposalStatus::Pending);
+        assert_eq!(reducer.turn.proposals[0].payload["endpoint"], "/roam");
+        assert!(!reducer.turn.needs_recovery);
+        let ctx = reducer.context_summary().expect("context summary");
+        assert_eq!(ctx.used_tokens, Some(198_000));
+        assert_eq!(ctx.compactions, 1);
+        assert_eq!(
+            reducer.turn.usage.as_ref().and_then(|u| u.generated_tokens),
+            Some(345)
+        );
+    }
+
+    #[test]
+    fn confirm_mouse_proposal_posts_roam_to_loopback_moused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(sep) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..sep]);
+                    let clen = head
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':').and_then(|(k, v)| {
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= sep + 4 + clen {
+                        break;
+                    }
+                }
+            }
+            let txt = String::from_utf8_lossy(&req).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"started\":true}";
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            txt
+        });
+
+        let card = build_mouse_motion_proposal(
+            "t9",
+            1,
+            "drive_around",
+            &json!({"mode": "cruise", "duration_s": 12.0, "speed_mps": 0.14}),
+        )
+        .unwrap();
+        let summary = execute_mouse_proposal(&format!("http://{addr}"), &card).unwrap();
+        let raw_req = srv.join().unwrap();
+        assert!(raw_req.starts_with("POST /roam HTTP/1.1"), "{raw_req}");
+        assert!(raw_req.contains("\"duration_s\":12.0"), "{raw_req}");
+        assert!(summary.contains("Accepted"), "{summary}");
+    }
+
+    #[test]
+    fn runner_executes_fake_playtime_chat_subprocess_and_persists_session() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-chat-ui-test"));
+        ensure_private_dir(&tmp).unwrap();
+        let fake_bin = tmp.join("fake-playtime-chat.sh");
+        let script = r#"#!/usr/bin/env bash
+printf '{"schema_version":1,"event":{"type":"started","turn":"turn-1"}}\n'
+printf '{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"model","data":{"purpose":"work","context_input_bound":1200}}}}}\n'
+printf '{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Hello from fake playtime-chat!"}}}\n'
+printf '{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_finished","usage":{"known_generated_tokens":19}}}}\n'
+"#;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o700)
+            .open(&fake_bin)
+            .unwrap();
+        f.write_all(script.as_bytes()).unwrap();
+        drop(f);
+
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:1/v1".into(),
+                model_lock: tmp.join("lock.json"),
+                profile_label: "test-model".into(),
+            },
+            playtime_chat_bin: fake_bin,
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SendPrompt {
+                session_id: None,
+                prompt: "Say hello".into(),
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished: Option<ChatTurn> = None;
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    finished = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let turn = finished.expect("turn should finish");
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.assistant_text, "Hello from fake playtime-chat!");
+        assert_eq!(
+            turn.usage.as_ref().and_then(|u| u.generated_tokens),
+            Some(19)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn profile_hold_uses_profile_before_hold_resolves_lock_and_releases_cleanly() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-hold-test"));
+        ensure_private_dir(&tmp).unwrap();
+        let lock_file = tmp.join("demo-v1.lock.json");
+        fs::write(&lock_file, b"{}").unwrap();
+        let release_marker = tmp.join("released.txt");
+        let fake_launcher = tmp.join("run-strata.py");
+        let py = format!(
+            r#"import json, sys
+assert sys.argv[1:] == ["demo-profile", "--hold"], f"bad argv: {{sys.argv[1:]}}"
+print(json.dumps({{"schema_version":1,"protocol":"hold_v1","event":"held","profile":"demo-profile","endpoint":"http://127.0.0.1:18092/v1","model_lock":"demo-v1.lock.json"}}), flush=True)
+cmd = sys.stdin.readline()
+with open({marker:?}, "w") as f:
+    f.write(cmd)
+"#,
+            marker = release_marker.to_string_lossy()
+        );
+        fs::write(&fake_launcher, py).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        spawn_profile_hold("demo-profile".into(), fake_launcher, tx, None);
+        let msg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("should receive HoldReady");
+        match msg {
+            WorkerMsg::HoldReady { resolved, mut hold } => {
+                assert_eq!(resolved.endpoint, "http://127.0.0.1:18092/v1");
+                assert_eq!(resolved.model_lock, lock_file);
+                hold.release();
+            }
+            WorkerMsg::HoldFailed(err) => panic!("unexpected hold failure: {err}"),
+            _ => panic!("unexpected worker message"),
+        }
+        assert_eq!(fs::read_to_string(&release_marker).unwrap(), "release\n");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
