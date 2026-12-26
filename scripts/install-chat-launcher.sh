@@ -69,6 +69,7 @@ install -m 600 scripts/chat/presets.json models/framework-strata-gyro-m-fast-v2.
     models/mario-strata-unsloth-iq4-v1.lock.json \
     models/mario-llama-glimmer15-q4xl-v1.lock.json \
     models/mario-llama-glimmer15-q4xl-vl-v1.lock.json \
+    models/mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json \
     models/bird-strata-gyro-m-fast-v2.lock.json models/bird-basalt-iq4-v1.lock.json \
     models/bird-basalt-iq4-v2.lock.json models/bird-basalt-nvfp4-v1.lock.json \
     models/bird-basalt-nvfp4-v2.lock.json models/bird-basalt-q5-256k-v1.lock.json \

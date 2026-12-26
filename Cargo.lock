@@ -3410,6 +3410,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "playtime-chat-ui"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "image",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "playtime-cli"
 version = "0.1.0"
 dependencies = [

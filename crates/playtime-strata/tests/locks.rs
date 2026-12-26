@@ -206,4 +206,15 @@ fn llama_locks_keep_their_fingerprints_and_validate() {
         glimmer_vl.fingerprint().unwrap(),
         glimmer.fingerprint().unwrap()
     );
+
+    let glimmer_vl_3090 = lock(include_str!(
+        "../../../models/mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json"
+    ));
+    assert!(glimmer_vl_3090.validate().is_ok());
+    assert!(glimmer_vl_3090.identity.vision);
+    assert_eq!(glimmer_vl_3090.earlier_fingerprint().unwrap(), None);
+    assert_ne!(
+        glimmer_vl_3090.fingerprint().unwrap(),
+        glimmer_vl.fingerprint().unwrap()
+    );
 }

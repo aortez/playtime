@@ -5,6 +5,7 @@ members = [
     "crates/playtime-engine",
     "crates/playtime-harness",
     "crates/playtime-chat",
+    "crates/playtime-chat-ui",
     "crates/playtime-storage",
     "crates/playtime-server",
     "crates/playtime-client",
@@ -42,6 +43,7 @@ playtime-worker-control = { path = "crates/playtime-worker-control" }
 playtime-runner = { path = "crates/playtime-runner" }
 playtime-worker = { path = "crates/playtime-worker" }
 playtime-docker = { path = "crates/playtime-docker" }
+playtime-chat-ui = { path = "crates/playtime-chat-ui" }
 # Plain HTTP by default; members add the "tls" feature for HTTPS endpoints.
 playtime-ollama = { path = "crates/playtime-ollama", default-features = false }
 playtime-strata = { path = "crates/playtime-strata" }

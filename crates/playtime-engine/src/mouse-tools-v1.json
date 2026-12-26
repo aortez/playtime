@@ -3,10 +3,15 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Read camera_mount, encoder_wheels if reported, battery_v, level, bus_load_w, charging_estimate, tether_state, CPU temp, clearance and motion_armed.",
+      "description": "Read rover identity, host, battery, audio, clearance, motion, and optional ToF.",
       "parameters": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "include_terrain": {
+            "type": "boolean",
+            "description": "Include /terrain 8x8 ToF."
+          }
+        },
         "additionalProperties": false
       }
     }

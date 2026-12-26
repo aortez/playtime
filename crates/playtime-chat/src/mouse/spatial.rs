@@ -409,9 +409,10 @@ impl MouseWorkspace {
             .await?)
         })
         .await?;
+        let png = png?;
         let img = ImageAttachment::from_bytes(
             "image/png",
-            &png?,
+            &png,
             Some(draw::WIDTH),
             Some(draw::HEIGHT),
             Some(format!(
@@ -419,9 +420,11 @@ impl MouseWorkspace {
             )),
         )
         .map_err(|e| e.0)?;
+        self.save_tool_image(&img.sha256, "png", &png);
         self.offered = Some(map);
         let result = json!({
             "ok": true,
+            "image_sha256": img.sha256,
             "body": body,
             "space": space,
             "experience": self.recent,
