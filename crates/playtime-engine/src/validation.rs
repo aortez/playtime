@@ -1822,7 +1822,7 @@ mod tests {
     #[test]
     fn devbot_tools_validate_read_and_proposal_arguments() {
         let tools = ToolProfile::DevbotV1.tools(false);
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert!(validate_call(&tools, "devbot_overview", &json!({})).is_none());
         assert!(validate_call(&tools, "devbot_goals", &json!({"include_all": true})).is_none());
         assert!(
@@ -1830,6 +1830,14 @@ mod tests {
                 &tools,
                 "devbot_read_file",
                 &json!({"path": "docs/smb-mission.md", "start_line": 1, "end_line": 80})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_search_files",
+                &json!({"query": "cadence", "path_prefix": "docs", "max_matches": 20})
             )
             .is_none()
         );

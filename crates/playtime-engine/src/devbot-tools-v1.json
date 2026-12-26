@@ -197,6 +197,37 @@
   {
     "type": "function",
     "function": {
+      "name": "devbot_search_files",
+      "description": "Search file paths or case-insensitive text matches across the repository at the canonical base commit (read-only, lock-free; never touches the editable workspace). Use this before guessing file paths with devbot_read_file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optional case-insensitive substring to search inside UTF-8 text files (omit to list matching file paths instead)."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Optional relative directory/path prefix to restrict search (e.g. docs or crates/smb-ai)."
+          },
+          "path_contains": {
+            "type": "string",
+            "description": "Optional case-insensitive substring that file paths must contain."
+          },
+          "max_matches": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Maximum matches or paths to return (defaults to 40 for content queries, 80 for path listings)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "devbot_propose_action",
       "description": "Prepare a frozen Devbot Action Preview Card for the operator to review and confirm. This NEVER executes, signs, or mutates anything; the human operator must click Confirm & Run.",
       "parameters": {

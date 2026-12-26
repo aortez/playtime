@@ -200,7 +200,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["session", "recover_compaction", "recover_interrupted", "prompt", "endpoint"])]
     inspect_interrupted: Option<PathBuf>,
     /// Fork completed history and an interruption report; never replay tools.
-    #[arg(long, conflicts_with_all = ["session", "recover_compaction", "prompt"])]
+    #[arg(long, conflicts_with = "recover_compaction")]
     recover_interrupted: Option<PathBuf>,
     /// Accept that tools without results may have partially changed project files.
     #[arg(long, requires = "recover_interrupted")]
@@ -937,6 +937,12 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 let recovered = Session::recover_compaction(&source, &p, c)?;
                 Ok::<_, io::Error>((recovered.session, Some(recovered.pending_input)))
             } else if let Some(source) = interrupted {
+                if std::fs::canonicalize(&source).ok().as_deref() == Some(p.as_path()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "recovery destination session must differ from the interrupted source",
+                    ));
+                }
                 Session::recover_interrupted(&source, &p, c, acknowledged)
                     .map(|session| (session, None))
             } else if p.join("config.json").exists() {

@@ -401,6 +401,40 @@ impl DevbotWorkspace {
                     }))
                 }
             }
+            "devbot_search_files" => {
+                let mut payload = Map::new();
+                if let Some(q) = args["query"].as_str() {
+                    payload.insert("query".into(), json!(q));
+                }
+                if let Some(p) = args["path_prefix"].as_str() {
+                    payload.insert("path_prefix".into(), json!(p));
+                }
+                if let Some(c) = args["path_contains"].as_str() {
+                    payload.insert("path_contains".into(), json!(c));
+                }
+                if let Some(m) = args["max_matches"].as_u64() {
+                    payload.insert("max_matches".into(), json!(m));
+                }
+                let body_val = Value::Object(payload);
+                let (status, body) = self
+                    .live_request(
+                        "POST",
+                        &format!("/v1/projects/{project}/search-files"),
+                        Some(&body_val),
+                        deadline,
+                        cancel,
+                    )
+                    .await?;
+                if matches!(status, 200 | 202) {
+                    Ok(body)
+                } else {
+                    Ok(json!({
+                        "ok": false,
+                        "status": status,
+                        "error": body["error"].as_str().unwrap_or("search-files failed"),
+                    }))
+                }
+            }
             "devbot_propose_action" => {
                 let action = args["action"].as_str().ok_or("action string required")?;
                 let rationale = args["rationale"]
@@ -586,6 +620,27 @@ impl DevbotWorkspace {
                     "end_line": args["end_line"].as_u64().unwrap_or(20),
                     "content": format!("# Simulated excerpt of {path}\n")
                 }))
+            }
+            "devbot_search_files" => {
+                if let Some(query) = args["query"].as_str() {
+                    Ok(json!({
+                        "base_commit": "0000000000000000000000000000000000000001",
+                        "query": query,
+                        "files_scanned": 1,
+                        "truncated": false,
+                        "matches": [{
+                            "path": "docs/mission.md",
+                            "line": 1,
+                            "text": format!("# Simulated match for {query}")
+                        }]
+                    }))
+                } else {
+                    Ok(json!({
+                        "base_commit": "0000000000000000000000000000000000000001",
+                        "truncated": false,
+                        "paths": ["docs/mission.md"]
+                    }))
+                }
             }
             "devbot_propose_action" => {
                 let action = args["action"].as_str().ok_or("action required")?;
