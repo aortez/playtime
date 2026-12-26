@@ -164,6 +164,34 @@ impl ChatTheme {
             .inner_margin(Margin::same(10))
     }
 
+    /// Compact single-line rounded pill badge without a leading dot.
+    pub fn pill(&self, ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
+        let rich = RichText::new(text).small().strong().color(fg);
+        let galley = egui::WidgetText::from(rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        let size = galley.size() + egui::vec2(14.0, 5.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let radius = CornerRadius::same((rect.height() * 0.5).min(12.0) as u8);
+            p.rect_filled(rect, radius, bg);
+            p.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, fg.linear_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
+            let text_pos = egui::pos2(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5);
+            p.galley(text_pos, galley, fg);
+        }
+        response
+    }
+
     /// Compact single-line rounded pill badge with optional pulsing status dot.
     pub fn pill_with_dot(
         &self,

@@ -85,6 +85,10 @@ struct Args {
     #[arg(long)]
     allow_motion: bool,
 
+    /// Optional explicit path for Mouse's durable cross-session memory.json.
+    #[arg(long)]
+    memory_file: Option<PathBuf>,
+
     /// Workspace path passed to `playtime-chat --workspace`.
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
@@ -187,6 +191,7 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
             } else {
                 MotionMode::ReadOnly
             },
+            memory_file: args.memory_file,
         },
         extra_args: args.extra_args,
         show_close_button: false,

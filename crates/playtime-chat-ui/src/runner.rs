@@ -5,6 +5,10 @@
 //! and cancellation via `rustix::process::kill_process_group`).
 
 use crate::{
+    memory::{
+        DurableMemoryStore, build_snapshot, compose_prompt_with_memory,
+        fixtures_dir_for_memory_file, load_fixture_entries, save_custom_fixture,
+    },
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
         MouseSpatialAnnotation, ProposalCard, ProposalStatus, SurveyStopAnnotation, ToolStatus,
@@ -101,6 +105,7 @@ pub struct MouseRunnerConfig {
     pub sim_unplugged: bool,
     pub sim_fixed_camera: bool,
     pub initial_motion_mode: MotionMode,
+    pub memory_file: Option<PathBuf>,
 }
 
 impl Default for MouseRunnerConfig {
@@ -111,6 +116,7 @@ impl Default for MouseRunnerConfig {
             sim_unplugged: false,
             sim_fixed_camera: false,
             initial_motion_mode: MotionMode::ReadOnly,
+            memory_file: None,
         }
     }
 }
@@ -144,6 +150,8 @@ struct SessionMeta {
     needs_recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     motion_mode: Option<MotionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_injected_memory_sig: Option<String>,
     #[serde(default)]
     turns: Vec<String>,
 }
@@ -203,6 +211,7 @@ enum WorkerMsg {
         turn: ChatTurn,
         context: Option<ChatContextSummary>,
         forked_ready: bool,
+        injected_memory_sig: Option<String>,
     },
     ProposalStatus {
         session_id: String,
@@ -287,6 +296,7 @@ impl PlaytimeRunner {
             self.seed_demo_session();
         }
         self.push_config_event();
+        self.push_memory_event();
         self.push_sessions_event();
         if let Some(sid) = self.selected_session.clone() {
             self.push_history_event(&sid);
@@ -387,6 +397,7 @@ impl PlaytimeRunner {
             motion_mode,
             emergency_stop_available,
             notes_available: self.config.preset == ChatPreset::Mouse,
+            memory_available: self.config.preset == ChatPreset::Mouse,
         }
     }
 
@@ -418,13 +429,39 @@ impl PlaytimeRunner {
         });
     }
 
-    fn sessions_root(&self) -> PathBuf {
-        let bucket = if self.config.preset == ChatPreset::Mouse && self.config.mouse.sim {
+    fn bucket_name(&self) -> &'static str {
+        if self.config.preset == ChatPreset::Mouse && self.config.mouse.sim {
             "mouse-sim"
         } else {
             self.config.preset.cli_name()
-        };
-        self.config.state_dir.join(bucket).join("sessions")
+        }
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.config
+            .state_dir
+            .join(self.bucket_name())
+            .join("sessions")
+    }
+
+    fn durable_memory_path(&self) -> Option<PathBuf> {
+        if self.config.preset != ChatPreset::Mouse {
+            return None;
+        }
+        Some(self.config.mouse.memory_file.clone().unwrap_or_else(|| {
+            self.config
+                .state_dir
+                .join(self.bucket_name())
+                .join("memory")
+                .join("memory.json")
+        }))
+    }
+
+    fn push_memory_event(&mut self) {
+        if let Some(path) = self.durable_memory_path() {
+            self.pending_events
+                .push(ChatEvent::MemoryUpdated(build_snapshot(&path)));
+        }
     }
 
     fn session_dir(&self, sid: &str) -> PathBuf {
@@ -485,6 +522,7 @@ impl PlaytimeRunner {
             recovery_generation: 0,
             needs_recovery: false,
             motion_mode,
+            last_injected_memory_sig: None,
             turns: Vec::new(),
         };
         write_atomic_private(&self.meta_path(&sid), &serde_json::to_vec_pretty(&meta)?)?;
@@ -733,6 +771,19 @@ impl PlaytimeRunner {
             cancel: Arc::clone(&cancel),
         });
 
+        let (wire_prompt, new_memory_sig, memory_path) =
+            if let Some(mem_path) = self.durable_memory_path() {
+                let store = DurableMemoryStore::load(&mem_path);
+                let (wire, sig) = compose_prompt_with_memory(
+                    &prompt,
+                    &store,
+                    updated_meta.last_injected_memory_sig.as_deref(),
+                );
+                (wire, Some(sig), Some(mem_path))
+            } else {
+                (prompt.clone(), None, None)
+            };
+
         if matches!(self.config.endpoint_source, EndpointSource::Demo) {
             let tx = self.tx.clone();
             let ctx = ctx.clone();
@@ -771,6 +822,7 @@ impl PlaytimeRunner {
                         compactions: 0,
                     }),
                     forked_ready: false,
+                    injected_memory_sig: new_memory_sig,
                 });
                 ctx.request_repaint();
             });
@@ -793,6 +845,9 @@ impl PlaytimeRunner {
                 session_dir,
                 turn_path,
                 initial_turn,
+                wire_prompt,
+                memory_path,
+                new_memory_sig,
                 cancel,
                 tx,
                 ctx,
@@ -839,6 +894,81 @@ impl PlaytimeRunner {
             return;
         };
         if card.status != ProposalStatus::Pending {
+            return;
+        }
+        if matches!(card.action.as_str(), "memory_remember" | "memory_forget") {
+            let Some(mem_path) = self.durable_memory_path() else {
+                card.status = ProposalStatus::Failed;
+                card.error = Some("Durable memory is not configured for this preset.".into());
+                let updated = card.clone();
+                let _ = write_atomic_private(
+                    &turn_path,
+                    &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+                );
+                self.pending_events.push(ChatEvent::ProposalUpdated {
+                    session_id,
+                    turn_id,
+                    card: updated,
+                });
+                return;
+            };
+            let mut store = DurableMemoryStore::load(&mem_path);
+            let res: Result<String, String> = if card.action == "memory_remember" {
+                let key = card.payload["key"].as_str().unwrap_or("");
+                let topic = card.payload["topic"].as_str().unwrap_or("lesson");
+                let summary = card.payload["summary"].as_str().unwrap_or("");
+                let pinned = card.payload["pinned"].as_bool().unwrap_or(false);
+                store
+                    .upsert(key, topic, summary, pinned, &now_rfc3339())
+                    .and_then(|updated| {
+                        store
+                            .save(&mem_path)
+                            .map_err(|e| format!("Failed to save durable memory: {e}"))
+                            .map(|()| {
+                                if updated {
+                                    format!("Updated '{key}' in durable memory")
+                                } else {
+                                    format!("Saved '{key}' to durable memory")
+                                }
+                            })
+                    })
+            } else {
+                let key = card.payload["key"].as_str().unwrap_or("");
+                let removed = store.forget(key);
+                store
+                    .save(&mem_path)
+                    .map_err(|e| format!("Failed to update durable memory: {e}"))
+                    .map(|()| {
+                        if removed {
+                            format!("Removed '{key}' from durable memory")
+                        } else {
+                            format!("'{key}' was already absent from durable memory")
+                        }
+                    })
+            };
+            match res {
+                Ok(phase) => {
+                    card.status = ProposalStatus::Completed;
+                    card.progress_phase = Some(phase);
+                    card.error = None;
+                }
+                Err(err) => {
+                    card.status = ProposalStatus::Failed;
+                    card.progress_phase = None;
+                    card.error = Some(err);
+                }
+            }
+            let updated = card.clone();
+            let _ = write_atomic_private(
+                &turn_path,
+                &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+            );
+            self.pending_events.push(ChatEvent::ProposalUpdated {
+                session_id,
+                turn_id,
+                card: updated,
+            });
+            self.push_memory_event();
             return;
         }
         card.status = ProposalStatus::Running;
@@ -985,6 +1115,7 @@ impl ChatBackend for PlaytimeRunner {
                     mut turn,
                     context,
                     forked_ready,
+                    injected_memory_sig,
                 } => {
                     self.active_turn = None;
                     if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -998,6 +1129,11 @@ impl ChatBackend for PlaytimeRunner {
                         }
                         if turn.needs_recovery {
                             meta.needs_recovery = true;
+                        }
+                        if turn.status == TurnStatus::Completed
+                            && let Some(sig) = injected_memory_sig
+                        {
+                            meta.last_injected_memory_sig = Some(sig);
                         }
                         meta.updated_at = now_rfc3339();
                         let snapshot = meta.clone();
@@ -1163,6 +1299,147 @@ impl ChatBackend for PlaytimeRunner {
                             self.pending_events.push(ChatEvent::Error(Some(format!(
                                 "Failed to clear notes: {err}"
                             ))));
+                        }
+                    }
+                }
+            }
+            ChatCommand::SetMemoryEnabled(enabled) => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let mut store = DurableMemoryStore::load(&path);
+                    store.enabled = enabled;
+                    if let Err(err) = store.save(&path) {
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Failed to toggle durable memory: {err}"
+                        ))));
+                    } else {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.push_memory_event();
+                    }
+                }
+            }
+            ChatCommand::UpsertMemory {
+                key,
+                topic,
+                summary,
+                pinned,
+            } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let mut store = DurableMemoryStore::load(&path);
+                    match store.upsert(&key, &topic, &summary, pinned, &now_rfc3339()) {
+                        Ok(_) => {
+                            if let Err(err) = store.save(&path) {
+                                self.pending_events.push(ChatEvent::Error(Some(format!(
+                                    "Failed to save durable memory: {err}"
+                                ))));
+                            } else {
+                                self.pending_events.push(ChatEvent::Error(None));
+                                self.push_memory_event();
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(err)));
+                        }
+                    }
+                }
+            }
+            ChatCommand::ForgetMemory { key } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let mut store = DurableMemoryStore::load(&path);
+                    store.forget(&key);
+                    if let Err(err) = store.save(&path) {
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Failed to update durable memory: {err}"
+                        ))));
+                    } else {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.push_memory_event();
+                    }
+                }
+            }
+            ChatCommand::ToggleMemoryPin { key } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let mut store = DurableMemoryStore::load(&path);
+                    if store.toggle_pin(&key, &now_rfc3339()) {
+                        if let Err(err) = store.save(&path) {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "Failed to update durable memory: {err}"
+                            ))));
+                        } else {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_memory_event();
+                        }
+                    }
+                }
+            }
+            ChatCommand::WipeMemory => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let mut store = DurableMemoryStore::load(&path);
+                    store.wipe();
+                    if let Err(err) = store.save(&path) {
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Failed to wipe durable memory: {err}"
+                        ))));
+                    } else {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.push_memory_event();
+                    }
+                }
+            }
+            ChatCommand::LoadMemoryFixture { fixture_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let fixtures_dir = fixtures_dir_for_memory_file(&path);
+                    match load_fixture_entries(&fixtures_dir, &fixture_id) {
+                        Ok((_label, entries)) => {
+                            let mut store = DurableMemoryStore::load(&path);
+                            store.entries = entries;
+                            store.sort_entries();
+                            if let Err(err) = store.save(&path) {
+                                self.pending_events.push(ChatEvent::Error(Some(format!(
+                                    "Failed to load memory fixture: {err}"
+                                ))));
+                            } else {
+                                self.pending_events.push(ChatEvent::Error(None));
+                                self.push_memory_event();
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(err)));
+                        }
+                    }
+                }
+            }
+            ChatCommand::SaveMemoryFixture { name } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(path) = self.durable_memory_path() {
+                    let store = DurableMemoryStore::load(&path);
+                    let fixtures_dir = fixtures_dir_for_memory_file(&path);
+                    match save_custom_fixture(&fixtures_dir, &name, &store.entries) {
+                        Ok(_) => {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_memory_event();
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(err)));
                         }
                     }
                 }
@@ -1357,6 +1634,16 @@ impl TurnStreamReducer {
                     }
                 }
                 if self.preset == ChatPreset::Mouse {
+                    if tool_name.as_deref() == Some("memory")
+                        && val["pending_confirmation"] == true
+                        && let Some(card) = build_mouse_memory_proposal(
+                            &self.turn.id,
+                            self.turn.proposals.len() + 1,
+                            val,
+                        )
+                    {
+                        self.turn.proposals.push(card);
+                    }
                     if self.motion_mode == MotionMode::ReadOnly
                         && val["reason"].as_str() == Some("motion_disabled")
                         && let Some(name) = tool_name.as_deref()
@@ -1619,6 +1906,25 @@ fn summarize_tool_result(val: &Value) -> String {
     if let Some(err) = val["error"].as_str() {
         return truncate_chars(err, 120);
     }
+    if val["pending_confirmation"] == true {
+        let key = val["key"].as_str().unwrap_or("memory");
+        return match val["action"].as_str() {
+            Some("remember") => format!("queued Confirm & Save: {key}"),
+            Some("forget") => format!("queued Confirm & Forget: {key}"),
+            _ => format!("queued confirmation: {key}"),
+        };
+    }
+    if val.get("entries").and_then(Value::as_array).is_some()
+        && let Some(count) = val["count"].as_u64()
+    {
+        if val["enabled"] == false {
+            return "durable memory OFF".into();
+        }
+        return format!(
+            "{count} durable memory entr{}",
+            if count == 1 { "y" } else { "ies" }
+        );
+    }
     let mut parts = Vec::new();
     if let Some(v) = val["battery_v"].as_f64() {
         parts.push(format!("{v:.2} V"));
@@ -1677,6 +1983,93 @@ fn summarize_tool_result(val: &Value) -> String {
         "ok".into()
     } else {
         "done".into()
+    }
+}
+
+/// Build an operator confirmation card for a confirm-gated `memory` tool call
+/// (`remember` -> `Confirm & Save`, `forget` -> `Confirm & Forget`).
+pub fn build_mouse_memory_proposal(
+    turn_id: &str,
+    index: usize,
+    val: &Value,
+) -> Option<ProposalCard> {
+    let key = val["key"].as_str()?;
+    let id = format!("{turn_id}-memory-{index}");
+    match val["action"].as_str()? {
+        "remember" => {
+            let topic = val["topic"].as_str().unwrap_or("lesson");
+            let summary = val["summary"].as_str()?;
+            let pinned = val["pinned"].as_bool().unwrap_or(false);
+            let is_update = val["is_update"].as_bool().unwrap_or(false);
+            let mut fields = vec![
+                ("Key".into(), key.to_owned()),
+                (
+                    "Topic".into(),
+                    if pinned {
+                        format!("{topic} (pinned)")
+                    } else {
+                        topic.to_owned()
+                    },
+                ),
+            ];
+            if is_update
+                && let Some(prev) = val["previous_summary"].as_str()
+                && !prev.is_empty()
+            {
+                fields.push(("Previous".into(), prev.to_owned()));
+            }
+            fields.push(("Summary".into(), summary.to_owned()));
+            Some(ProposalCard {
+                id,
+                action: "memory_remember".into(),
+                label: if is_update {
+                    format!("Update memory: {key}")
+                } else {
+                    format!("Remember: {key}")
+                },
+                rationale: "Mouse proposed saving a durable cross-session memory entry.".into(),
+                fields,
+                effects: vec![
+                    "Saves to durable memory.json and auto-injects into future turns".into(),
+                    "Pin, edit, wipe, or switch fixtures any time in the Memory drawer".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({
+                    "key": key,
+                    "topic": topic,
+                    "summary": summary,
+                    "pinned": pinned,
+                }),
+            })
+        }
+        "forget" => {
+            let mut fields = vec![("Key".into(), key.to_owned())];
+            if let Some(topic) = val["topic"].as_str() {
+                fields.push(("Topic".into(), topic.to_owned()));
+            }
+            if let Some(prev) = val["previous_summary"].as_str()
+                && !prev.is_empty()
+            {
+                fields.push(("Current".into(), prev.to_owned()));
+            }
+            Some(ProposalCard {
+                id,
+                action: "memory_forget".into(),
+                label: format!("Forget memory: {key}"),
+                rationale: "Mouse proposed removing an entry from durable memory.".into(),
+                fields,
+                effects: vec!["Deletes this key from durable memory.json".into()],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"key": key}),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1831,6 +2224,7 @@ fn append_mouse_args(
     cfg: &RunnerConfig,
     motion_mode: MotionMode,
     notes_path: &Path,
+    memory_path: Option<&Path>,
 ) {
     if cfg.preset != ChatPreset::Mouse {
         return;
@@ -1847,6 +2241,9 @@ fn append_mouse_args(
         }
     }
     cmd.arg("--notes-file").arg(notes_path);
+    if let Some(mem_path) = memory_path {
+        cmd.arg("--memory-file").arg(mem_path);
+    }
     if motion_mode == MotionMode::Armed {
         cmd.arg("--allow-motion");
     }
@@ -1880,6 +2277,7 @@ fn recover_playtime_session(
     src_dir: &Path,
     dest_dir: &Path,
     notes_path: &Path,
+    memory_path: Option<&Path>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let staging_dir = session_dir.join("recover-staging");
@@ -1901,7 +2299,7 @@ fn recover_playtime_session(
         .arg("--recover-interrupted")
         .arg(src_dir)
         .arg("--acknowledge-uncertain-tools");
-    append_mouse_args(&mut cmd, cfg, motion_mode, notes_path);
+    append_mouse_args(&mut cmd, cfg, motion_mode, notes_path, memory_path);
     for extra in &cfg.extra_args {
         cmd.arg(extra);
     }
@@ -1999,6 +2397,9 @@ fn run_playtime_chat_turn(
     session_dir: PathBuf,
     turn_path: PathBuf,
     initial_turn: ChatTurn,
+    wire_prompt: String,
+    memory_path: Option<PathBuf>,
+    injected_memory_sig: Option<String>,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
     ctx: egui::Context,
@@ -2034,6 +2435,7 @@ fn run_playtime_chat_turn(
             src_dir,
             &playtime_session_dir,
             &notes_path,
+            memory_path.as_deref(),
             &cancel,
         ) {
             let mut failed = initial_turn;
@@ -2053,6 +2455,7 @@ fn run_playtime_chat_turn(
                 turn: failed,
                 context: None,
                 forked_ready: false,
+                injected_memory_sig: None,
             });
             ctx.request_repaint();
             return;
@@ -2073,10 +2476,16 @@ fn run_playtime_chat_turn(
         .arg("--session")
         .arg(&playtime_session_dir)
         .arg("--prompt")
-        .arg(&initial_turn.prompt)
+        .arg(&wire_prompt)
         .arg("--json");
 
-    append_mouse_args(&mut cmd, &cfg, motion_mode, &notes_path);
+    append_mouse_args(
+        &mut cmd,
+        &cfg,
+        motion_mode,
+        &notes_path,
+        memory_path.as_deref(),
+    );
 
     for extra in &cfg.extra_args {
         cmd.arg(extra);
@@ -2106,6 +2515,7 @@ fn run_playtime_chat_turn(
                 turn: failed,
                 context: None,
                 forked_ready: false,
+                injected_memory_sig: None,
             });
             ctx.request_repaint();
             return;
@@ -2293,6 +2703,7 @@ fn run_playtime_chat_turn(
         turn: reducer.turn,
         context,
         forked_ready,
+        injected_memory_sig,
     });
     ctx.request_repaint();
 }
@@ -3542,5 +3953,164 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 world_waypoints: vec![[0.2, 0.3], [0.5, 0.8]],
             })
         );
+    }
+
+    #[test]
+    fn durable_memory_proposals_confirm_save_forget_fixtures_and_auto_inject() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-durable-memory-test"));
+        ensure_private_dir(&tmp).unwrap();
+        let prompts_log = tmp.join("prompts.log");
+        let fake_bin = tmp.join("fake-playtime-chat.sh");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+prompt_val=""
+mem_val=""
+args=("$@")
+for ((i=0; i<${{#args[@]}}; i++)); do
+  case "${{args[$i]}}" in
+    --prompt) prompt_val="${{args[$((i+1))]}}" ;;
+    --memory-file) mem_val="${{args[$((i+1))]}}" ;;
+  esac
+done
+printf 'MEM=%s\nPROMPT=%s\n---\n' "$mem_val" "$prompt_val" >> {log:?}
+printf '{{"schema_version":1,"event":{{"type":"started","turn":"t1"}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"effect","effect":{{"id":1,"kind":{{"kind":"tool","data":{{"name":"memory","arguments":{{"action":"remember","key":"green_totoro","topic":"object","summary":"Green Totoro plush near carpet seam.","pinned":false}}}}}}}}}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"tool_result","value":{{"ok":true,"pending_confirmation":true,"action":"remember","key":"green_totoro","topic":"object","summary":"Green Totoro plush near carpet seam.","pinned":false,"is_update":false}}}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"chunk","chunk":{{"content":"Queued green_totoro for Confirm & Save."}}}}}}\n'
+printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"agent_finished","usage":{{"known_generated_tokens":10}}}}}}}}\n'
+"#,
+            log = prompts_log.to_string_lossy()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let lock_file = tmp.join("lock.json");
+        fs::write(&lock_file, b"{}").unwrap();
+
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                model_lock: lock_file,
+                profile_label: "demo".into(),
+            },
+            playtime_chat_bin: fake_bin,
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        // Load built-in sim room starter fixture.
+        runner.dispatch(
+            &ctx,
+            ChatCommand::LoadMemoryFixture {
+                fixture_id: "builtin:sim_room".into(),
+            },
+        );
+        let evs = runner.poll(&ctx);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::MemoryUpdated(snap) if snap.entries.iter().any(|m| m.key == "red_low_box")
+        )));
+
+        // Turn 1: should auto-inject the fixture and emit a Confirm & Save proposal card.
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SendPrompt {
+                session_id: None,
+                prompt: "Survey room".into(),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut turn1: Option<ChatTurn> = None;
+        while Instant::now() < deadline && turn1.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    turn1 = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let turn1 = turn1.expect("turn 1 should complete");
+        let sid = runner.selected_session.clone().unwrap();
+        assert_eq!(turn1.prompt, "Survey room", "UI prompt stays clean");
+        assert_eq!(turn1.proposals.len(), 1);
+        assert_eq!(turn1.proposals[0].action, "memory_remember");
+        let card_id = turn1.proposals[0].id.clone();
+
+        // Confirm & Save persists to memory.json and emits MemoryUpdated.
+        runner.dispatch(
+            &ctx,
+            ChatCommand::ConfirmProposal {
+                session_id: sid.clone(),
+                turn_id: turn1.id.clone(),
+                card_id,
+            },
+        );
+        let evs = runner.poll(&ctx);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::ProposalUpdated { card, .. } if card.status == ProposalStatus::Completed
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::MemoryUpdated(snap) if snap.entries.iter().any(|m| m.key == "green_totoro")
+        )));
+
+        // Save custom fixture, wipe all, and verify Turn 2 sends a clear notice.
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SaveMemoryFixture {
+                name: "Test Snapshot".into(),
+            },
+        );
+        let _ = runner.poll(&ctx);
+        runner.dispatch(&ctx, ChatCommand::WipeMemory);
+        let evs = runner.poll(&ctx);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::MemoryUpdated(snap) if snap.entries.is_empty() && snap.fixtures.iter().any(|f| f.id == "custom:test_snapshot")
+        )));
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::SendPrompt {
+                session_id: Some(sid),
+                prompt: "Second turn after wipe".into(),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut turn2: Option<ChatTurn> = None;
+        while Instant::now() < deadline && turn2.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    turn2 = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(turn2.is_some());
+
+        let log = fs::read_to_string(&prompts_log).unwrap();
+        let blocks: Vec<&str> = log.split("---\n").filter(|s| !s.is_empty()).collect();
+        assert_eq!(blocks.len(), 2, "log={log}");
+        assert!(blocks[0].contains("mouse-sim/memory/memory.json"));
+        assert!(blocks[0].contains("[Durable long-term memory"));
+        assert!(blocks[0].contains("red_low_box"));
+        assert!(blocks[1].contains("cleared or disabled"));
+        assert!(blocks[1].contains("Second turn after wipe"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

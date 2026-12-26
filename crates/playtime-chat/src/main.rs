@@ -113,6 +113,9 @@ struct Args {
     /// Persistent Markdown notes path for --preset mouse (default: <session>/mouse-notes.md).
     #[arg(long)]
     notes_file: Option<PathBuf>,
+    /// Durable cross-session JSON memory file for --preset mouse (read-only by tools; changes are confirm-gated).
+    #[arg(long)]
+    memory_file: Option<PathBuf>,
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     /// Private state outside the workspace (default: ~/.local/state/playtime-chat).
@@ -494,7 +497,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
             })
         };
         let workspace =
-            playtime_chat::mouse::MouseWorkspace::open(target, args.allow_motion, notes_path)?;
+            playtime_chat::mouse::MouseWorkspace::open(target, args.allow_motion, notes_path)?
+                .with_memory_file(args.memory_file.clone());
         root = PathBuf::from(workspace.target_label());
         mouse = Some(Arc::new(Mutex::new(workspace)));
     } else {

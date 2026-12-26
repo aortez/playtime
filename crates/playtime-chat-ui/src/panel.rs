@@ -3,6 +3,7 @@
 
 use crate::{
     markdown::render_markdown,
+    memory::{MEMORY_TOPICS, MemorySnapshot},
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
         ProposalStatus, ToolStatus, TurnImage, TurnStatus, TurnUsage, context_pill_spec,
@@ -55,6 +56,26 @@ pub enum ChatCommand {
     ClearNotes {
         session_id: String,
     },
+    SetMemoryEnabled(bool),
+    UpsertMemory {
+        key: String,
+        topic: String,
+        summary: String,
+        pinned: bool,
+    },
+    ForgetMemory {
+        key: String,
+    },
+    ToggleMemoryPin {
+        key: String,
+    },
+    WipeMemory,
+    LoadMemoryFixture {
+        fixture_id: String,
+    },
+    SaveMemoryFixture {
+        name: String,
+    },
     ClosePanel,
 }
 
@@ -94,6 +115,7 @@ pub enum ChatEvent {
         session_id: String,
         content: String,
     },
+    MemoryUpdated(MemorySnapshot),
     Error(Option<String>),
 }
 
@@ -129,6 +151,14 @@ pub struct ChatPanel {
     notes_open: bool,
     notes_dirty: bool,
     media_open: bool,
+    memory: MemorySnapshot,
+    memory_open: bool,
+    memory_add_open: bool,
+    memory_add_key: String,
+    memory_add_topic: String,
+    memory_add_summary: String,
+    memory_add_pinned: bool,
+    memory_fixture_name: String,
 }
 
 impl Default for ChatPanel {
@@ -163,6 +193,17 @@ impl ChatPanel {
             notes_open: false,
             notes_dirty: false,
             media_open: false,
+            memory: MemorySnapshot {
+                enabled: true,
+                ..Default::default()
+            },
+            memory_open: false,
+            memory_add_open: false,
+            memory_add_key: String::new(),
+            memory_add_topic: "place".into(),
+            memory_add_summary: String::new(),
+            memory_add_pinned: false,
+            memory_fixture_name: String::new(),
         }
     }
 
@@ -319,6 +360,9 @@ impl ChatPanel {
                     }
                 }
             }
+            ChatEvent::MemoryUpdated(snapshot) => {
+                self.memory = snapshot;
+            }
             ChatEvent::Error(err) => {
                 self.error = err;
             }
@@ -422,6 +466,31 @@ impl ChatPanel {
             if let Some(ctx) = &self.context {
                 draw_context_pill(ui, &theme, ctx);
             }
+            if self.config.memory_available {
+                let (label, fg, bg) = if !self.memory.enabled {
+                    ("Memory OFF".to_owned(), theme.ink_muted, theme.tint_neutral)
+                } else if !self.memory.entries.is_empty() {
+                    (
+                        format!("Memory ({})", self.memory.entries.len()),
+                        theme.violet,
+                        theme.tint_violet,
+                    )
+                } else {
+                    ("Memory (0)".to_owned(), theme.ink_secondary, theme.tint_neutral)
+                };
+                let mem_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(mem_btn)
+                    .on_hover_text(
+                        "Inspect, add, wipe, toggle, or load starter fixtures for Mouse's durable cross-session memory",
+                    )
+                    .clicked()
+                {
+                    self.memory_open = !self.memory_open;
+                }
+            }
             if self.config.notes_available && self.selected_session.is_some() {
                 let bytes = self.notes_content.len();
                 let (label, fg, bg) = if bytes > 0 {
@@ -480,6 +549,10 @@ impl ChatPanel {
             }
         });
 
+        if self.memory_open && self.config.memory_available {
+            ui.add_space(4.0);
+            self.draw_memory_drawer(ui, &mut commands);
+        }
         if self.notes_open
             && self.config.notes_available
             && let Some(sid) = self.selected_session.clone()
@@ -663,6 +736,302 @@ impl ChatPanel {
             let tex = ctx.load_texture(&img.id, color_img, TextureOptions::LINEAR);
             self.textures.insert(img.id.clone(), tex);
         }
+    }
+
+    fn draw_memory_drawer(&mut self, ui: &mut egui::Ui, commands: &mut Vec<ChatCommand>) {
+        let theme = self.theme;
+        let editable = self.active_turn.is_none();
+        theme
+            .card_frame(Stroke::new(1.0, theme.violet.linear_multiply(0.45)))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Durable Memory")
+                            .small()
+                            .strong()
+                            .color(theme.violet),
+                    );
+                    let status_note = if self.memory.enabled {
+                        format!(
+                            "{} entr{} · auto-injected",
+                            self.memory.entries.len(),
+                            if self.memory.entries.len() == 1 {
+                                "y"
+                            } else {
+                                "ies"
+                            }
+                        )
+                    } else {
+                        "OFF · not injected".into()
+                    };
+                    ui.label(RichText::new(status_note).small().color(theme.ink_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.memory_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                editable && !self.memory.entries.is_empty(),
+                                egui::Button::new(
+                                    RichText::new("Wipe all").small().color(theme.coral),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Clear all durable memory entries for a fresh start")
+                            .clicked()
+                        {
+                            commands.push(ChatCommand::WipeMemory);
+                        }
+                        if ui
+                            .add_enabled(
+                                editable,
+                                egui::Button::new(
+                                    RichText::new(if self.memory_add_open {
+                                        "Hide add"
+                                    } else {
+                                        "+ Add"
+                                    })
+                                    .small()
+                                    .color(theme.emerald),
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            self.memory_add_open = !self.memory_add_open;
+                        }
+                        let mut enabled = self.memory.enabled;
+                        if ui
+                            .add_enabled(editable, egui::Checkbox::new(&mut enabled, "Auto-inject"))
+                            .on_hover_text(
+                                "Auto-inject confirmed durable memory into Mouse turns when non-empty",
+                            )
+                            .changed()
+                        {
+                            commands.push(ChatCommand::SetMemoryEnabled(enabled));
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(editable, |ui| {
+                        egui::ComboBox::from_id_salt("playtime-chat-memory-fixture")
+                            .selected_text("Load fixture…")
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for fx in self.memory.fixtures.clone() {
+                                    let kind = if fx.builtin { "built-in" } else { "saved" };
+                                    let label = format!("{} ({} · {kind})", fx.label, fx.count);
+                                    if ui.selectable_label(false, label).clicked() {
+                                        commands.push(ChatCommand::LoadMemoryFixture {
+                                            fixture_id: fx.id,
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.memory_fixture_name)
+                            .hint_text("Save current as fixture…")
+                            .desired_width(150.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            editable && !self.memory_fixture_name.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new("Save fixture").small().color(theme.sky),
+                            )
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        let name = std::mem::take(&mut self.memory_fixture_name);
+                        commands.push(ChatCommand::SaveMemoryFixture { name });
+                    }
+                });
+
+                if self.memory_add_open {
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(theme.bg_inset)
+                        .stroke(Stroke::new(1.0, theme.border_subtle))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled(
+                                    editable,
+                                    egui::TextEdit::singleline(&mut self.memory_add_key)
+                                        .hint_text("key_slug")
+                                        .desired_width(120.0),
+                                );
+                                egui::ComboBox::from_id_salt("playtime-chat-memory-topic")
+                                    .selected_text(&self.memory_add_topic)
+                                    .width(96.0)
+                                    .show_ui(ui, |ui| {
+                                        for &topic in MEMORY_TOPICS {
+                                            ui.selectable_value(
+                                                &mut self.memory_add_topic,
+                                                topic.to_owned(),
+                                                topic,
+                                            );
+                                        }
+                                    });
+                                ui.add_enabled(
+                                    editable,
+                                    egui::Checkbox::new(&mut self.memory_add_pinned, "Pin"),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    editable,
+                                    egui::TextEdit::singleline(&mut self.memory_add_summary)
+                                        .hint_text("Concise durable fact (<= 280 chars)…")
+                                        .desired_width((ui.available_width() - 86.0).max(120.0)),
+                                );
+                                let can_add = editable
+                                    && !self.memory_add_key.trim().is_empty()
+                                    && !self.memory_add_summary.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        can_add,
+                                        egui::Button::new(
+                                            RichText::new("Save entry")
+                                                .small()
+                                                .color(theme.emerald),
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let key = std::mem::take(&mut self.memory_add_key);
+                                    let summary = std::mem::take(&mut self.memory_add_summary);
+                                    let topic = self.memory_add_topic.clone();
+                                    let pinned = self.memory_add_pinned;
+                                    self.memory_add_pinned = false;
+                                    self.memory_add_open = false;
+                                    commands.push(ChatCommand::UpsertMemory {
+                                        key,
+                                        topic,
+                                        summary,
+                                        pinned,
+                                    });
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(4.0);
+                if self.memory.entries.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Empty durable memory (fresh start). Pick a starter fixture above, click + Add, or let Mouse propose entries (waits for Confirm & Save).",
+                            )
+                            .small()
+                            .color(theme.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    let entries = self.memory.entries.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("playtime-chat-memory-list")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for entry in &entries {
+                                let (topic_fg, topic_bg) = match entry.topic.as_str() {
+                                    "hazard" => (theme.coral, theme.tint_coral),
+                                    "preference" => (theme.amber, theme.tint_amber),
+                                    "place" => (theme.sky, theme.tint_sky),
+                                    "object" => (theme.emerald, theme.tint_emerald),
+                                    _ => (theme.violet, theme.tint_violet),
+                                };
+                                egui::Frame::NONE
+                                    .fill(theme.bg_inset)
+                                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            theme.pill(ui, &entry.topic, topic_fg, topic_bg);
+                                            ui.label(
+                                                RichText::new(&entry.key)
+                                                    .small()
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(theme.ink_primary),
+                                            );
+                                            if entry.pinned {
+                                                theme.pill(
+                                                    ui,
+                                                    "pinned",
+                                                    theme.amber,
+                                                    theme.tint_amber,
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            editable,
+                                                            egui::Button::new(
+                                                                RichText::new("Forget")
+                                                                    .small()
+                                                                    .color(theme.coral),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        commands.push(ChatCommand::ForgetMemory {
+                                                            key: entry.key.clone(),
+                                                        });
+                                                    }
+                                                    let pin_lbl = if entry.pinned {
+                                                        "Unpin"
+                                                    } else {
+                                                        "Pin"
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            editable,
+                                                            egui::Button::new(
+                                                                RichText::new(pin_lbl)
+                                                                    .small()
+                                                                    .color(theme.ink_secondary),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        commands.push(
+                                                            ChatCommand::ToggleMemoryPin {
+                                                                key: entry.key.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.summary)
+                                                    .small()
+                                                    .color(theme.ink_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                ui.add_space(3.0);
+                            }
+                        });
+                }
+            });
     }
 
     fn draw_notes_editor(
@@ -1323,12 +1692,24 @@ fn draw_proposal_card(
             if card.status == ProposalStatus::Pending {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let confirm_btn = egui::Button::new(
-                        RichText::new("Confirm & Run").strong().color(theme.emerald),
-                    )
-                    .fill(theme.tint_emerald)
-                    .stroke(Stroke::new(1.0, theme.emerald.linear_multiply(0.6)));
-                    if ui.add_enabled(controls_enabled, confirm_btn).clicked() {
+                    let (confirm_label, btn_fg, btn_bg, allow_offline) = match card.action.as_str()
+                    {
+                        "memory_remember" => {
+                            ("Confirm & Save", theme.emerald, theme.tint_emerald, true)
+                        }
+                        "memory_forget" => {
+                            ("Confirm & Forget", theme.coral, theme.tint_coral, true)
+                        }
+                        _ => ("Confirm & Run", theme.emerald, theme.tint_emerald, false),
+                    };
+                    let confirm_btn =
+                        egui::Button::new(RichText::new(confirm_label).strong().color(btn_fg))
+                            .fill(btn_bg)
+                            .stroke(Stroke::new(1.0, btn_fg.linear_multiply(0.6)));
+                    if ui
+                        .add_enabled(controls_enabled || allow_offline, confirm_btn)
+                        .clicked()
+                    {
                         command = Some(ChatCommand::ConfirmProposal {
                             session_id: session_id.to_owned(),
                             turn_id: turn_id.to_owned(),
@@ -1573,5 +1954,97 @@ mod tests {
                 prompt: "Check (x_m=+0.40, y_m=+0.80) and pin any obstacle.".into(),
             }]
         );
+    }
+
+    #[test]
+    fn memory_drawer_and_confirm_save_cards_emit_expected_commands() {
+        let mut cfg = ChatConfigView {
+            title: "Mouse Chat".into(),
+            memory_available: true,
+            ..Default::default()
+        };
+        cfg.controls_enabled = true;
+        let mut panel = ChatPanel::new(cfg);
+        panel.apply_event(ChatEvent::MemoryUpdated(MemorySnapshot {
+            enabled: true,
+            path_display: "/tmp/memory.json".into(),
+            entries: vec![crate::memory::DurableMemoryEntry {
+                key: "red_low_box".into(),
+                topic: "hazard".into(),
+                summary: "Low red box sits below LiDAR.".into(),
+                pinned: true,
+                updated_at: "2026-12-26T00:00:00Z".into(),
+            }],
+            fixtures: vec![crate::memory::MemoryFixtureInfo {
+                id: "builtin:blank".into(),
+                label: "Blank (fresh start)".into(),
+                builtin: true,
+                count: 0,
+            }],
+        }));
+        panel.apply_event(ChatEvent::HistoryLoaded {
+            session_id: "s1".into(),
+            turns: vec![ChatTurn {
+                id: "t1".into(),
+                prompt: "Remember the plush".into(),
+                status: TurnStatus::Completed,
+                proposals: vec![
+                    ProposalCard {
+                        id: "m1".into(),
+                        action: "memory_remember".into(),
+                        label: "Remember: green_totoro".into(),
+                        fields: vec![("Key".into(), "green_totoro".into())],
+                        status: ProposalStatus::Pending,
+                        ..Default::default()
+                    },
+                    ProposalCard {
+                        id: "m2".into(),
+                        action: "memory_forget".into(),
+                        label: "Forget memory: red_low_box".into(),
+                        fields: vec![("Key".into(), "red_low_box".into())],
+                        status: ProposalStatus::Pending,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(580.0, 760.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+        assert!(harness.query_by_label("Memory (1)").is_some());
+        assert!(harness.query_by_label("Confirm & Save").is_some());
+        assert!(harness.query_by_label("Confirm & Forget").is_some());
+
+        harness.get_by_label("Memory (1)").click();
+        harness.run();
+        assert!(harness.query_by_label("Durable Memory").is_some());
+        harness.get_by_label("Wipe all").click();
+        harness.run();
+        harness.get_by_label("Confirm & Save").click();
+        harness.run();
+        harness.get_by_label("Confirm & Forget").click();
+        harness.run();
+        drop(harness);
+
+        assert!(backend.dispatched.contains(&ChatCommand::WipeMemory));
+        assert!(backend.dispatched.contains(&ChatCommand::ConfirmProposal {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            card_id: "m1".into(),
+        }));
+        assert!(backend.dispatched.contains(&ChatCommand::ConfirmProposal {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            card_id: "m2".into(),
+        }));
     }
 }

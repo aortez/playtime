@@ -11,6 +11,7 @@ mod contract_tests;
 mod draw;
 mod inspection;
 mod landmarks;
+pub mod memory;
 mod sim;
 mod spatial;
 mod survey;
@@ -127,6 +128,7 @@ pub struct MouseWorkspace {
     sim: Option<SimState>,
     allow_motion: bool,
     notes_path: PathBuf,
+    memory_path: Option<PathBuf>,
     motion_dispatched: bool,
     mission: String,
     recent: std::collections::VecDeque<Value>,
@@ -208,11 +210,17 @@ impl MouseWorkspace {
             sim,
             allow_motion,
             notes_path,
+            memory_path: None,
             motion_dispatched: false,
             mission: String::new(),
             recent,
             offered: None,
         })
+    }
+
+    pub fn with_memory_file(mut self, memory_path: Option<PathBuf>) -> Self {
+        self.memory_path = memory_path;
+        self
     }
 
     pub fn set_mission(&mut self, prompt: &str) {
@@ -937,6 +945,10 @@ impl MouseWorkspace {
             }
             "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
             "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
+            "memory" => Ok(Outcome::Tool(memory::handle_memory_tool(
+                self.memory_path.as_deref(),
+                &request.arguments,
+            ))),
             "step" => self
                 .tool_step(&request.arguments, deadline, cancel)
                 .await
