@@ -1426,53 +1426,148 @@ impl MouseWorkspace {
             }
         }
         let mut bitmap_meta: Option<Value> = None;
+        let mut animation_meta: Option<Value> = None;
         let mut oled_preview_sha: Option<String> = None;
-        if let Some(bitmap_file) = args.get("bitmap_file").and_then(Value::as_str) {
+        let bitmap_file = args.get("bitmap_file").and_then(Value::as_str);
+        let bitmap_files = args.get("bitmap_files").and_then(Value::as_array);
+        if bitmap_file.is_some() && bitmap_files.is_some() {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_display cannot combine bitmap_file and bitmap_files",
+            }));
+        }
+        if bitmap_file.is_some() || bitmap_files.is_some() {
             if oled_body.contains_key("text")
                 || oled_body.contains_key("lines")
                 || oled_body.contains_key("mood")
             {
                 return Ok(json!({
                     "ok": false,
-                    "error": "set_display bitmap_file cannot be combined with text, lines, or mood",
+                    "error": "set_display bitmap_file/bitmap_files cannot be combined with text, lines, or mood",
                 }));
             }
             let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+            let requested_fps = args.get("fps").and_then(Value::as_f64);
+            let loop_anim = args.get("loop").and_then(Value::as_bool);
             let Some(scratch) = self.scratchpad.as_ref() else {
                 return Ok(json!({
                     "ok": false,
-                    "error": "bitmap_file requires an active session scratchpad",
+                    "error": "bitmap_file/bitmap_files requires an active session scratchpad",
                 }));
             };
-            let raw = match scratch
-                .read_work_file_bytes(bitmap_file, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
-            {
-                Ok(bytes) => bytes,
-                Err(err) => {
+
+            let (frames, delays_ms, meta) = if let Some(rel) = bitmap_file {
+                let raw = match scratch
+                    .read_work_file_bytes(rel, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("failed to read /scratch/{rel}: {err}"),
+                        }));
+                    }
+                };
+                match encode_oled_frames_from_raw(&raw, rel, invert) {
+                    Ok(decoded) => decoded,
+                    Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                }
+            } else {
+                let list = bitmap_files.unwrap();
+                if list.len() < 2 || list.len() > OLED_MAX_ANIM_FRAMES {
                     return Ok(json!({
                         "ok": false,
-                        "error": format!("failed to read /scratch/{bitmap_file}: {err}"),
+                        "error": format!("bitmap_files must contain 2..={OLED_MAX_ANIM_FRAMES} paths"),
                     }));
                 }
-            };
-            let (fb, meta) = match encode_oled_framebuffer(&raw, bitmap_file, invert) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    return Ok(json!({
-                        "ok": false,
-                        "error": err.to_string(),
-                    }));
+                let mut frames = Vec::with_capacity(list.len());
+                let mut file_names = Vec::with_capacity(list.len());
+                for item in list {
+                    let Some(rel) = item.as_str() else {
+                        return Ok(
+                            json!({"ok": false, "error": "bitmap_files entries must be strings"}),
+                        );
+                    };
+                    let raw = match scratch
+                        .read_work_file_bytes(rel, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": format!("failed to read /scratch/{rel}: {err}"),
+                            }));
+                        }
+                    };
+                    match encode_oled_framebuffer(&raw, rel, invert) {
+                        Ok((fb, _)) => {
+                            frames.push(fb);
+                            file_names.push(rel.to_owned());
+                        }
+                        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                    }
                 }
+                let delays = vec![OLED_DEFAULT_FRAME_MS; frames.len()];
+                let meta = json!({
+                    "files": file_names,
+                    "format": "frame_list",
+                    "width": OLED_W,
+                    "height": OLED_H,
+                    "frame_count": frames.len(),
+                    "inverted": invert,
+                });
+                (frames, delays, meta)
             };
+
             use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(fb);
-            oled_body.insert("bitmap_b64".into(), json!(b64));
-            if let Ok(preview_png) = render_oled_preview_png(&fb) {
-                let sha = sha256_hex(&preview_png);
-                self.save_tool_image(&sha, "png", &preview_png);
-                oled_preview_sha = Some(sha);
+            if frames.len() == 1 {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(frames[0]);
+                oled_body.insert("bitmap_b64".into(), json!(b64));
+                if let Ok(preview_png) = render_oled_preview_png(&frames[0]) {
+                    let sha = sha256_hex(&preview_png);
+                    self.save_tool_image(&sha, "png", &preview_png);
+                    oled_preview_sha = Some(sha);
+                }
+                bitmap_meta = Some(meta);
+            } else {
+                let encoded_rle: Vec<String> = frames
+                    .iter()
+                    .map(|fb| {
+                        base64::engine::general_purpose::STANDARD.encode(encode_packbits_rle(fb))
+                    })
+                    .collect();
+                let rle_wire_bytes: usize = encoded_rle.iter().map(String::len).sum();
+                oled_body.insert("frames_rle_b64".into(), json!(encoded_rle));
+                let eff_delays: Vec<u64> = if let Some(fps) = requested_fps {
+                    oled_body.insert("fps".into(), json!(fps));
+                    let ms = (1000.0 / fps).round().clamp(100.0, 2000.0) as u64;
+                    vec![ms; frames.len()]
+                } else {
+                    let all_equal = delays_ms.iter().all(|&d| d == delays_ms[0]);
+                    if all_equal {
+                        oled_body.insert("frame_ms".into(), json!(delays_ms[0]));
+                    } else {
+                        oled_body.insert("frame_delays_ms".into(), json!(delays_ms));
+                    }
+                    delays_ms
+                };
+                let eff_loop = loop_anim.unwrap_or(true);
+                oled_body.insert("loop".into(), json!(eff_loop));
+                if let Ok(preview_png) = render_oled_storyboard_png(&frames) {
+                    let sha = sha256_hex(&preview_png);
+                    self.save_tool_image(&sha, "png", &preview_png);
+                    oled_preview_sha = Some(sha);
+                }
+                let avg_ms = eff_delays.iter().sum::<u64>() / eff_delays.len().max(1) as u64;
+                animation_meta = Some(json!({
+                    "frame_count": frames.len(),
+                    "loop": eff_loop,
+                    "avg_frame_ms": avg_ms,
+                    "fps": ((1000.0 / avg_ms.max(1) as f64) * 10.0).round() / 10.0,
+                    "rle_b64_bytes": rle_wire_bytes,
+                }));
+                bitmap_meta = Some(meta);
             }
-            bitmap_meta = Some(meta);
         }
         let has_oled = !oled_body.is_empty();
         if has_oled {
@@ -1491,7 +1586,7 @@ impl MouseWorkspace {
         if !has_oled && !has_led {
             return Ok(json!({
                 "ok": false,
-                "error": "set_display requires at least one of text, lines, mood, bitmap_file, led_chassis, or led_head",
+                "error": "set_display requires at least one of text, lines, mood, bitmap_file, bitmap_files, led_chassis, or led_head",
             }));
         }
 
@@ -1526,6 +1621,9 @@ impl MouseWorkspace {
                 if let Some(meta) = bitmap_meta {
                     out["bitmap"] = meta;
                 }
+                if let Some(anim) = animation_meta {
+                    out["animation"] = anim;
+                }
                 if let Some(sha) = oled_preview_sha {
                     out["oled_preview_sha256"] = json!(sha);
                 }
@@ -1549,13 +1647,18 @@ impl MouseWorkspace {
                 let mut out = json!({"ok": true, "source": "simulated"});
                 if has_oled {
                     let mut sim_oled = oled_body;
-                    if sim_oled.remove("bitmap_b64").is_some() {
+                    if sim_oled.remove("bitmap_b64").is_some()
+                        || sim_oled.remove("frames_rle_b64").is_some()
+                    {
                         sim_oled.insert("custom_bitmap".into(), json!(true));
                     }
                     out["oled"] = Value::Object(sim_oled);
                 }
                 if let Some(meta) = bitmap_meta {
                     out["bitmap"] = meta;
+                }
+                if let Some(anim) = animation_meta {
+                    out["animation"] = anim;
                 }
                 if let Some(sha) = oled_preview_sha {
                     out["oled_preview_sha256"] = json!(sha);
@@ -1699,6 +1802,10 @@ fn round1(v: f64) -> f64 {
 const OLED_W: u32 = 128;
 const OLED_H: u32 = 32;
 const OLED_BYTES: usize = 512;
+const OLED_MAX_ANIM_FRAMES: usize = 32;
+const OLED_MIN_FRAME_MS: u64 = 100;
+const OLED_MAX_FRAME_MS: u64 = 2_000;
+const OLED_DEFAULT_FRAME_MS: u64 = 200;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -1706,6 +1813,137 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// PackBits RLE encoder matching `moused`'s `T=31` / `frames_rle_b64` decoder.
+fn encode_packbits_rle(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2);
+    let mut i = 0;
+    while i < data.len() {
+        let mut run = 1;
+        while i + run < data.len() && run < 128 && data[i + run] == data[i] {
+            run += 1;
+        }
+        if run >= 3 {
+            out.push((257 - run) as u8);
+            out.push(data[i]);
+            i += run;
+        } else {
+            let start = i;
+            let mut lit = 0;
+            while i < data.len() && lit < 128 {
+                let mut ahead = 1;
+                while i + ahead < data.len() && ahead < 3 && data[i + ahead] == data[i] {
+                    ahead += 1;
+                }
+                if ahead >= 3 {
+                    break;
+                }
+                i += 1;
+                lit += 1;
+            }
+            out.push((lit - 1) as u8);
+            out.extend_from_slice(&data[start..start + lit]);
+        }
+    }
+    out
+}
+
+fn image_to_oled_framebuffer(
+    img: image::DynamicImage,
+    invert: bool,
+) -> ([u8; OLED_BYTES], u32, u32, u32, bool) {
+    let orig_w = img.width();
+    let orig_h = img.height();
+    let resized = orig_w != OLED_W || orig_h != OLED_H;
+    let fitted = if resized {
+        let filter = if orig_w.is_multiple_of(OLED_W) && orig_h.is_multiple_of(OLED_H) {
+            image::imageops::FilterType::Nearest
+        } else {
+            image::imageops::FilterType::Triangle
+        };
+        img.resize_exact(OLED_W, OLED_H, filter)
+    } else {
+        img
+    };
+    let gray = fitted.to_luma8();
+    let mut fb = [0u8; OLED_BYTES];
+    let mut lit_pixels = 0u32;
+    for y in 0..OLED_H {
+        for x in 0..OLED_W {
+            let on = (gray.get_pixel(x, y)[0] >= 128) ^ invert;
+            if on {
+                fb[((y >> 3) * OLED_W + x) as usize] |= 1u8 << (y & 7);
+                lit_pixels += 1;
+            }
+        }
+    }
+    (fb, orig_w, orig_h, lit_pixels, resized)
+}
+
+/// Decode a `/scratch` file into 1..=32 OLED framebuffers + per-frame delays.
+/// Automatically expands multi-frame animated GIFs while preserving static PNG/JPEG/raw .bin.
+fn encode_oled_frames_from_raw(
+    raw: &[u8],
+    rel: &str,
+    invert: bool,
+) -> Result<(Vec<[u8; OLED_BYTES]>, Vec<u64>, Value)> {
+    if matches!(image::guess_format(raw), Ok(image::ImageFormat::Gif)) {
+        use image::AnimationDecoder as _;
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(raw))
+            .map_err(|e| format!("invalid GIF {rel}: {e}"))?;
+        let mut frames = Vec::new();
+        let mut delays_ms = Vec::new();
+        let mut source_size = (OLED_W, OLED_H);
+        let mut any_resized = false;
+        for frame_res in decoder.into_frames() {
+            let frame = frame_res.map_err(|e| format!("invalid GIF frame in {rel}: {e}"))?;
+            if frames.len() >= OLED_MAX_ANIM_FRAMES {
+                return Err(format!(
+                    "{rel} exceeds {OLED_MAX_ANIM_FRAMES} frames; keep OLED animations <= {OLED_MAX_ANIM_FRAMES} frames"
+                )
+                .into());
+            }
+            let (numer, denom) = frame.delay().numer_denom_ms();
+            let raw_ms = if denom == 0 {
+                0
+            } else {
+                u64::from(numer) / u64::from(denom)
+            };
+            let delay = if raw_ms == 0 {
+                OLED_DEFAULT_FRAME_MS
+            } else {
+                raw_ms.clamp(OLED_MIN_FRAME_MS, OLED_MAX_FRAME_MS)
+            };
+            let (fb, w, h, _, resized) = image_to_oled_framebuffer(
+                image::DynamicImage::ImageRgba8(frame.into_buffer()),
+                invert,
+            );
+            source_size = (w, h);
+            any_resized |= resized;
+            frames.push(fb);
+            delays_ms.push(delay);
+        }
+        if frames.is_empty() {
+            return Err(format!("{rel} contains no GIF frames").into());
+        }
+        let mut meta = json!({
+            "file": rel,
+            "format": if frames.len() > 1 { "gif_animation" } else { "image" },
+            "source_width": source_size.0,
+            "source_height": source_size.1,
+            "width": OLED_W,
+            "height": OLED_H,
+            "frame_count": frames.len(),
+            "inverted": invert,
+        });
+        if any_resized {
+            meta["resized"] = json!(true);
+        }
+        return Ok((frames, delays_ms, meta));
+    }
+    let (fb, meta) = encode_oled_framebuffer(raw, rel, invert)?;
+    Ok((vec![fb], vec![OLED_DEFAULT_FRAME_MS], meta))
 }
 
 /// Convert a `/scratch` image (PNG/JPEG/BMP/GIF) or raw 512-byte SSD1306
@@ -1716,31 +1954,7 @@ fn encode_oled_framebuffer(
     invert: bool,
 ) -> Result<([u8; OLED_BYTES], Value)> {
     if let Ok(img) = image::load_from_memory(raw) {
-        let orig_w = img.width();
-        let orig_h = img.height();
-        let resized = orig_w != OLED_W || orig_h != OLED_H;
-        let fitted = if resized {
-            let filter = if orig_w.is_multiple_of(OLED_W) && orig_h.is_multiple_of(OLED_H) {
-                image::imageops::FilterType::Nearest
-            } else {
-                image::imageops::FilterType::Triangle
-            };
-            img.resize_exact(OLED_W, OLED_H, filter)
-        } else {
-            img
-        };
-        let gray = fitted.to_luma8();
-        let mut fb = [0u8; OLED_BYTES];
-        let mut lit_pixels = 0u32;
-        for y in 0..OLED_H {
-            for x in 0..OLED_W {
-                let on = (gray.get_pixel(x, y)[0] >= 128) ^ invert;
-                if on {
-                    fb[((y >> 3) * OLED_W + x) as usize] |= 1u8 << (y & 7);
-                    lit_pixels += 1;
-                }
-            }
-        }
+        let (fb, orig_w, orig_h, lit_pixels, resized) = image_to_oled_framebuffer(img, invert);
         let mut meta = json!({
             "file": rel,
             "format": "image",
@@ -1777,10 +1991,51 @@ fn encode_oled_framebuffer(
         ));
     }
     Err(format!(
-        "{rel} must be a PNG/JPEG/BMP image or a raw 512-byte SSD1306 framebuffer ({} B)",
+        "{rel} must be a PNG/JPEG/BMP/GIF image or a raw 512-byte SSD1306 framebuffer ({} B)",
         raw.len()
     )
     .into())
+}
+
+fn blit_oled_fb(img: &mut image::RgbImage, fb: &[u8; OLED_BYTES], ox: u32, oy: u32, scale: u32) {
+    let border = image::Rgb([32, 46, 68]);
+    let w_px = OLED_W * scale;
+    let h_px = OLED_H * scale;
+    for x in (ox.saturating_sub(1))..=(ox + w_px) {
+        if x < img.width() {
+            if oy > 0 {
+                img.put_pixel(x, oy - 1, border);
+            }
+            if oy + h_px < img.height() {
+                img.put_pixel(x, oy + h_px, border);
+            }
+        }
+    }
+    for y in (oy.saturating_sub(1))..=(oy + h_px) {
+        if y < img.height() {
+            if ox > 0 {
+                img.put_pixel(ox - 1, y, border);
+            }
+            if ox + w_px < img.width() {
+                img.put_pixel(ox + w_px, y, border);
+            }
+        }
+    }
+    let lit = image::Rgb([232, 244, 255]);
+    let off = image::Rgb([12, 19, 32]);
+    for y in 0..OLED_H {
+        for x in 0..OLED_W {
+            let on = (fb[((y >> 3) * OLED_W + x) as usize] >> (y & 7)) & 1 != 0;
+            let px = if on { lit } else { off };
+            let bx = ox + x * scale;
+            let by = oy + y * scale;
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    img.put_pixel(bx + dx, by + dy, px);
+                }
+            }
+        }
+    }
 }
 
 /// Render a crisp 4x upscaled preview PNG (520x136 with dark bezel) of a
@@ -1791,29 +2046,39 @@ fn render_oled_preview_png(fb: &[u8; OLED_BYTES]) -> Result<Vec<u8>> {
     let out_w = OLED_W * SCALE + PAD * 2;
     let out_h = OLED_H * SCALE + PAD * 2;
     let mut img = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([7, 11, 18]));
-    let border = image::Rgb([32, 46, 68]);
-    for x in (PAD - 1)..=(out_w - PAD) {
-        img.put_pixel(x, PAD - 1, border);
-        img.put_pixel(x, out_h - PAD, border);
-    }
-    for y in (PAD - 1)..=(out_h - PAD) {
-        img.put_pixel(PAD - 1, y, border);
-        img.put_pixel(out_w - PAD, y, border);
-    }
-    let lit = image::Rgb([232, 244, 255]);
-    let off = image::Rgb([12, 19, 32]);
-    for y in 0..OLED_H {
-        for x in 0..OLED_W {
-            let on = (fb[((y >> 3) * OLED_W + x) as usize] >> (y & 7)) & 1 != 0;
-            let px = if on { lit } else { off };
-            let bx = PAD + x * SCALE;
-            let by = PAD + y * SCALE;
-            for dy in 0..SCALE {
-                for dx in 0..SCALE {
-                    img.put_pixel(bx + dx, by + dy, px);
-                }
-            }
-        }
+    blit_oled_fb(&mut img, fb, PAD, PAD, SCALE);
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
+}
+
+/// Render a compact 2-column OLED storyboard contact sheet (up to 8 sampled frames
+/// at 2x pixel scale) for inline chat display of custom animations.
+fn render_oled_storyboard_png(frames: &[[u8; OLED_BYTES]]) -> Result<Vec<u8>> {
+    const SCALE: u32 = 2;
+    const PAD: u32 = 6;
+    const GAP: u32 = 8;
+    const MAX_TILES: usize = 8;
+    let count = frames.len().min(MAX_TILES);
+    let cols = if count <= 1 { 1 } else { 2 };
+    let rows = count.div_ceil(cols);
+    let tile_w = OLED_W * SCALE;
+    let tile_h = OLED_H * SCALE;
+    let out_w = PAD * 2 + (cols as u32) * tile_w + ((cols - 1) as u32) * GAP;
+    let out_h = PAD * 2 + (rows as u32) * tile_h + ((rows - 1) as u32) * GAP;
+    let mut img = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([7, 11, 18]));
+    for i in 0..count {
+        let src_idx = if frames.len() <= MAX_TILES {
+            i
+        } else {
+            (i * (frames.len() - 1)) / (MAX_TILES - 1)
+        };
+        let c = (i % cols) as u32;
+        let r = (i / cols) as u32;
+        let ox = PAD + c * (tile_w + GAP);
+        let oy = PAD + r * (tile_h + GAP);
+        blit_oled_fb(&mut img, &frames[src_idx], ox, oy, SCALE);
     }
     let mut png = Vec::new();
     image::DynamicImage::ImageRgb8(img)
