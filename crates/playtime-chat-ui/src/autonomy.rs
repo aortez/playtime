@@ -18,6 +18,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Minimum translation from the originating stop required before Navigate counts as a new stop.
+const MIN_NEW_STOP_DISPLACEMENT_M: f64 = 0.15;
+
 /// Registered autonomous behavior templates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -458,7 +461,7 @@ impl MissionState {
                     "[Autonomous Explorer · {stop_id} ({stop_index}/{}) · Phase 1/3: Observe & Map]\n\
                      1. Call `get_map_image` to check vitals, pose, and viewpoints.\n\
                      2. {motion_hint}\n\
-                     3. Pin notable objects or low hazards with `record_landmark(view_id=\"latest\")` so they stay recallable.\n\
+                     3. Pin notable objects with `record_landmark(view_id=\"latest\", low_obstacle=false)` so they stay recallable. ONLY set `low_obstacle=true` for real below-LiDAR obstacles or cliff drops—never for traversable carpet/floor transitions or ToF `step_up_ahead` lips.\n\
                      4. Reply concisely with your pose, what you observed in each direction, hazards/floor edges, and 1–3 promising unvisited directions to explore next. Do not draw diagrams yet (that's the next phase).",
                     self.config.max_stops
                 )
@@ -474,7 +477,7 @@ impl MissionState {
                      Do NOT move wheels in this phase.\n\
                      Use one `scratch_run` Python (Pillow) call with `preview_images: [\"{overhead}\", \"{sketch}\"]` to create TWO distinct drawings plus a tiny JSON note:\n\
                      1. `/scratch/{overhead}` (480×320 PNG): an **imaginary 2D overhead diagram** of this immediate area—Mouse in the center facing up (0° = up, negative bearings = LEFT/-X, positive bearings = RIGHT/+X, 180° = down). Sketch walls, boxes, plushies, furniture, and floor borders cleanly with short padded label pills so text never overlaps boxes or arrows, and draw dashed arrows toward 1–3 unvisited areas worth exploring next.\n\
-                     2. `/scratch/{sketch}` (360×240 PNG): a **small creative cartoon / field sketch** inspired by what you just saw here (e.g. Mouse reacting with a neat speech bubble and the memorable landmark/scene, keeping text cleanly inside boxes).\n\
+                     2. `/scratch/{sketch}` (360×240 PNG): a **small creative cartoon / field sketch** inspired by what you just saw here (e.g. Mouse reacting with a neat speech bubble and the memorable landmark/scene—keep text cleanly inside boxes and use high-contrast dark text on light fills/speech bubbles, light text on dark fills).\n\
                      3. `/scratch/{note_json}`: valid UTF-8 JSON with keys:\n\
                         `{{\"title\":\"3-6 word area title\",\"prose\":\"2-4 sentences of field-journal prose inspired by this spot\",\"landmarks\":[\"...\"],\"overhead_image\":\"{overhead}\",\"sketch_image\":\"{sketch}\",\"candidates\":[{{\"label\":\"short area name\",\"target_hint\":\"viewpoint ID or direction/distance\"}}]}}`.\n\
                      {known_stops}\n\
@@ -498,8 +501,8 @@ impl MissionState {
                      Goal candidate: **{target_label}**{hint_part}.\n\
                      {known_stops}\n\
                      1. Call `get_map_image` first to inspect fresh viewpoints and keep-outs.\n\
-                     2. Choose the safest reachable move toward this new area (prefer `navigate_to_viewpoint` or `goto(..., look_after=true)`, or `move_path(..., look_after=true)`—the OLED will show your abstract route map automatically). Avoid revisiting already-documented stop coordinates.\n\
-                     3. Report clearly whether you `ARRIVED` at the new area (with final pose) or were `BLOCKED` (with reason)."
+                     2. Choose the safest reachable move toward this new area (prefer `navigate_to_viewpoint`, `goto(..., look_after=true)`, or `move_path(..., look_after=true)`—the OLED will show your abstract route map automatically; `step(kind=\"reverse\", distance_m=0.05..0.20)` can back straight out of a tight pinch if rear LiDAR is clear). Avoid revisiting already-documented stop coordinates.\n\
+                     3. Report clearly whether you `ARRIVED` at the new area (must have actually translated, not just pivoted in place, with final pose) or were `BLOCKED` (with reason)."
                 )
             }
             MissionPhase::Backtrack {
@@ -738,7 +741,19 @@ impl MissionState {
                         "battery reserve reached",
                     );
                 }
-                let arrived = obs.motion_succeeded && !obs.looks_blocked;
+                let moved_enough = match (
+                    self.stops
+                        .iter()
+                        .find(|s| s.id == from_stop_id)
+                        .and_then(|s| s.pose),
+                    obs.pose,
+                ) {
+                    (Some(from), Some(to)) => {
+                        (to.x_m - from.x_m).hypot(to.y_m - from.y_m) >= MIN_NEW_STOP_DISPLACEMENT_M
+                    }
+                    _ => true,
+                };
+                let arrived = obs.motion_succeeded && !obs.looks_blocked && moved_enough;
                 if arrived {
                     self.consecutive_nav_failures = 0;
                     if let Some(cid) = candidate_id.as_deref() {
@@ -1048,6 +1063,7 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
             ) && val["dry_run"] != true
                 && val["ok"] == true
                 && tool.status == ToolStatus::Done
+                && !is_pivot_step_detail(tool, detail, &val)
             {
                 obs.motion_succeeded = true;
             }
@@ -1059,16 +1075,41 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
             && tool.status == ToolStatus::Done
         {
             // Fallback when tool detail was truncated beyond JSON validity.
-            if !detail.contains("\"dry_run\": true") && !detail.contains("\"vetoed\": true") {
+            let is_pivot = tool.name == "step"
+                && (detail.contains("\"kind\": \"pivot\"")
+                    || detail.contains("\"kind\":\"pivot\"")
+                    || detail.contains("\"move\": \"pivot:")
+                    || detail.contains("\"move_spec\": \"pivot:"));
+            if !is_pivot && !detail.contains("\"dry_run\": true") && !detail.contains("\"vetoed\": true") {
                 obs.motion_succeeded = true;
             }
         }
     }
     let upper = turn.assistant_text.to_ascii_uppercase();
-    if upper.contains("BLOCKED") && !obs.motion_succeeded {
+    if upper.contains("BLOCKED") && !upper.contains("ARRIVED") {
         obs.looks_blocked = true;
     }
     obs
+}
+
+fn is_pivot_step_detail(tool: &crate::model::ToolTrace, detail: &str, val: &Value) -> bool {
+    if tool.name != "step" {
+        return false;
+    }
+    if val["move"]
+        .as_str()
+        .or_else(|| val["move_spec"].as_str())
+        .is_some_and(|m| m.starts_with("pivot:"))
+    {
+        return true;
+    }
+    if detail.contains("\"kind\": \"pivot\"") || detail.contains("\"kind\":\"pivot\"") {
+        return true;
+    }
+    val["travel_cm"].as_f64() == Some(0.0)
+        && val["gyro_deg"]
+            .as_f64()
+            .is_some_and(|g| g.is_finite() && g.abs() >= 1.0)
 }
 
 fn parse_pose(v: &Value) -> Option<StopPose> {
@@ -1618,6 +1659,98 @@ mod tests {
             journal.entries[0].location_label.as_deref(),
             Some("(0.10m, -0.20m) · 15°")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_place_pivot_and_small_drift_do_not_count_as_arrived_at_new_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-autonomy-pivot-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let journal_dir = dir.join("journal");
+        let mut journal = JournalStore::default();
+        let mut mission = MissionState::start(BehaviorId::Explorer, BehaviorConfig::default());
+        mission.stops = vec![StopNode {
+            id: "stop_01".into(),
+            stop_index: 1,
+            parent_stop_id: None,
+            pose: Some(StopPose {
+                x_m: -0.10,
+                y_m: 0.05,
+                heading_deg: 14.0,
+            }),
+            candidates: vec![
+                JournalCandidate {
+                    id: "c1".into(),
+                    label: "Box side".into(),
+                    target_hint: "+60 deg".into(),
+                    status: CandidateStatus::Pending,
+                },
+                JournalCandidate {
+                    id: "c2".into(),
+                    label: "Shelf".into(),
+                    target_hint: "0 deg".into(),
+                    status: CandidateStatus::Pending,
+                },
+            ],
+            ..Default::default()
+        }];
+        mission.current_stop_id = Some("stop_01".into());
+        mission.phase = MissionPhase::Navigate {
+            from_stop_id: "stop_01".into(),
+            candidate_id: Some("c1".into()),
+            target_label: "Box side".into(),
+            target_hint: "+60 deg".into(),
+        };
+
+        // Turn ran `step(pivot:+60)` (ok=true, drifted 5 cm) then forward step was vetoed -> BLOCKED.
+        let pivot_only = done_turn(
+            vec![
+                ToolTrace {
+                    index: 1,
+                    name: "step".into(),
+                    status: ToolStatus::Done,
+                    detail: Some(
+                        "args:\n{\"angle_deg\": 60.0, \"kind\": \"pivot\"}\n\nresult:\n{\"ok\":true,\"gyro_deg\":58.7,\"pose\":{\"x_m\":-0.123,\"y_m\":0.005,\"heading_deg\":72.4}}"
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+                ToolTrace {
+                    index: 2,
+                    name: "step".into(),
+                    status: ToolStatus::Done,
+                    detail: Some(
+                        "args:\n{\"distance_m\": 0.25, \"kind\": \"forward\"}\n\nresult:\n{\"ok\":false,\"vetoed\":true,\"reason\":\"supervisor_rejected\"}"
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+            ],
+            "BLOCKED — forward translation vetoed.",
+        );
+        let dec = mission.advance_after_turn(
+            &pivot_only,
+            MotionMode::Armed,
+            &journal_dir,
+            None,
+            &mut journal,
+        );
+        assert!(matches!(dec, StepDecision::ContinueWithPrompt(_)));
+        // Must NOT create stop_02 or mark c1 visited; should mark c1 blocked and try c2!
+        assert_eq!(
+            mission.stops[0].candidates[0].status,
+            CandidateStatus::Blocked
+        );
+        assert!(matches!(
+            mission.phase,
+            MissionPhase::Navigate { ref target_label, .. } if target_label == "Shelf"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
