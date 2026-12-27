@@ -75,6 +75,7 @@ enum Preset {
     Workshop,
     CodingHost,
     Mouse,
+    Pmttm,
 }
 
 #[derive(Parser)]
@@ -110,7 +111,13 @@ struct Args {
     /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
     #[arg(long)]
     allow_motion: bool,
-    /// Persistent Markdown notes path for --preset mouse (default: <session>/mouse-notes.md).
+    /// Local pmttmd HTTP URL (e.g. http://127.0.0.1:7431), for --preset pmttm.
+    #[arg(long)]
+    pmttm_url: Option<String>,
+    /// Explicitly arm print start/pause/resume/stop controls for --preset pmttm.
+    #[arg(long)]
+    allow_print: bool,
+    /// Persistent Markdown notes path for --preset mouse or --preset pmttm.
     #[arg(long)]
     notes_file: Option<PathBuf>,
     /// Durable cross-session JSON memory file for --preset mouse (read-only by tools; changes are confirm-gated).
@@ -218,8 +225,10 @@ fn config(
     )?;
     let use_scratchpad = scratchpad_enabled(args);
     let config = ConversationConfig {
-        schema_version: if matches!(args.preset, Preset::CodingHost | Preset::Mouse)
-            || use_scratchpad
+        schema_version: if matches!(
+            args.preset,
+            Preset::CodingHost | Preset::Mouse | Preset::Pmttm
+        ) || use_scratchpad
         {
             2
         } else {
@@ -230,6 +239,7 @@ fn config(
         instructions: match args.preset {
             Preset::CodingHost => args.agent_prompt.host_instructions(),
             Preset::Mouse => args.agent_prompt.mouse_instructions(),
+            Preset::Pmttm => args.agent_prompt.pmttm_instructions(),
             Preset::Workshop => args.agent_prompt.instructions(),
         },
         inventory,
@@ -242,6 +252,7 @@ fn config(
             tool_profile: match args.preset {
                 Preset::CodingHost => ToolProfile::HostV1,
                 Preset::Mouse => ToolProfile::MouseV1,
+                Preset::Pmttm => ToolProfile::PmttmV1,
                 Preset::Workshop => ToolProfile::Workshop,
             },
             tool_policy: if args.preset == Preset::Mouse && args.mouse_sim {
@@ -264,6 +275,7 @@ fn config(
                 command_seconds: (match args.preset {
                     Preset::CodingHost => 300,
                     Preset::Mouse => 120,
+                    Preset::Pmttm => 120,
                     Preset::Workshop => 90,
                 })
                 .try_into()?,
@@ -427,12 +439,18 @@ async fn main_run(mut args: Args) -> Result<i32> {
                     .into(),
             );
         }
-    } else if args.mouse_url.is_some()
-        || args.mouse_sim
-        || args.allow_motion
-        || args.notes_file.is_some()
-    {
+    } else if args.mouse_url.is_some() || args.mouse_sim || args.allow_motion {
         return Err("mouse flags require --preset mouse".into());
+    }
+    if args.preset == Preset::Pmttm {
+        if args.image_lock.is_some() {
+            return Err("pmttm preset does not use a Docker image lock".into());
+        }
+    } else if args.pmttm_url.is_some() || args.allow_print {
+        return Err("pmttm flags require --preset pmttm".into());
+    }
+    if args.notes_file.is_some() && !matches!(args.preset, Preset::Mouse | Preset::Pmttm) {
+        return Err("--notes-file requires --preset mouse or --preset pmttm".into());
     }
     let image_path = args.image_lock.clone().unwrap_or_else(|| {
         PathBuf::from(concat!(
@@ -490,6 +508,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
     let mut directory = None;
     let mut host = None;
     let mut mouse = None;
+    let mut pmttm = None;
     let mut standalone_scratchpad = None;
     let use_scratchpad = scratchpad_enabled(&args);
     let root;
@@ -549,6 +568,19 @@ async fn main_run(mut args: Args) -> Result<i32> {
         }
         root = PathBuf::from(workspace.target_label());
         mouse = Some(Arc::new(Mutex::new(workspace)));
+    } else if args.preset == Preset::Pmttm {
+        let notes_path = args
+            .notes_file
+            .clone()
+            .unwrap_or_else(|| session_path.join("pmttm-notes.md"));
+        let base_url = args
+            .pmttm_url
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:7431".into());
+        let workspace =
+            playtime_chat::pmttm::PmttmWorkspace::open(base_url, args.allow_print, notes_path)?;
+        root = PathBuf::from(workspace.target_label());
+        pmttm = Some(Arc::new(Mutex::new(workspace)));
     } else {
         let opened = tokio::task::spawn_blocking(move || {
             ProjectDirectory::open(&project, &state, &protected)
@@ -602,6 +634,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         (workspace.binding(), workspace.inventory())
     } else if let Some(mouse) = &mouse {
         let workspace = mouse.lock().await;
+        (workspace.binding(), workspace.inventory())
+    } else if let Some(pmttm) = &pmttm {
+        let workspace = pmttm.lock().await;
         (workspace.binding(), workspace.inventory())
     } else {
         (
@@ -658,6 +693,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 match args.preset {
                     Preset::CodingHost => "coding-host",
                     Preset::Mouse => "mouse",
+                    Preset::Pmttm => "pmttm",
                     Preset::Workshop => "workshop",
                 }
             );
@@ -742,6 +778,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         } else if mouse.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
+        } else if pmttm.is_some() {
+            PrivateDirectory::open(&session_path, false)?
+                .write_new("pmttm-execution.json", &serde_json::to_vec(&binding)?)?;
         } else {
             playtime_chat::environment::save(&session_path, &image_bytes)?;
         }
@@ -761,12 +800,14 @@ async fn main_run(mut args: Args) -> Result<i32> {
         match args.preset {
             Preset::CodingHost => "coding-host",
             Preset::Mouse => "mouse",
+            Preset::Pmttm => "pmttm",
             Preset::Workshop => "workshop",
         },
         config.execution.limits.context_tokens,
         match args.preset {
             Preset::CodingHost => "host coding; normal user filesystem/network access",
             Preset::Mouse => "Mouse rover multimodal tools (motion gated)",
+            Preset::Pmttm => "Prusa CORE One+ multimodal tools via pmttmd (print control gated)",
             Preset::Workshop => "Docker, no network",
         }
     );
@@ -810,6 +851,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ChatEffects::Host(playtime_chat::host::HostEffects { inner: ModelEffects(model.clone()), workspace: host.clone() })
             } else if let Some(mouse) = &mouse {
                 ChatEffects::Mouse(playtime_chat::mouse::MouseEffects { inner: ModelEffects(model.clone()), workspace: mouse.clone() })
+            } else if let Some(pmttm) = &pmttm {
+                ChatEffects::Pmttm(playtime_chat::pmttm::PmttmEffects { inner: ModelEffects(model.clone()), workspace: pmttm.clone() })
             } else {
             let (engine, ready) = docker_backend.as_ref().unwrap();
             let directory = directory.as_ref().unwrap();
@@ -1014,6 +1057,7 @@ enum ChatEffects {
     Docker(Box<NativeEffects>),
     Host(playtime_chat::host::HostEffects<ModelEffects>),
     Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
+    Pmttm(playtime_chat::pmttm::PmttmEffects<ModelEffects>),
     Scratchpad(playtime_chat::scratchpad::ScratchpadEffects<Box<ChatEffects>>),
 }
 #[async_trait::async_trait]
@@ -1029,6 +1073,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Host(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Pmttm(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Scratchpad(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
     }
@@ -1037,6 +1082,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.cleanup(deadline).await,
             Self::Host(e) => e.cleanup(deadline).await,
             Self::Mouse(e) => e.cleanup(deadline).await,
+            Self::Pmttm(e) => e.cleanup(deadline).await,
             Self::Scratchpad(e) => e.cleanup(deadline).await,
         }
     }

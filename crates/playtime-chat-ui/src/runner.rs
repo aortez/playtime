@@ -51,6 +51,7 @@ const HOLD_RELEASE: &[u8] = b"release\n";
 #[serde(rename_all = "kebab-case")]
 pub enum ChatPreset {
     Mouse,
+    Pmttm,
     Workshop,
     CodingHost,
     Devbot,
@@ -60,6 +61,7 @@ impl ChatPreset {
     pub fn cli_name(self) -> &'static str {
         match self {
             Self::Mouse => "mouse",
+            Self::Pmttm => "pmttm",
             Self::Workshop => "workshop",
             Self::CodingHost => "coding-host",
             Self::Devbot => "devbot",
@@ -69,6 +71,7 @@ impl ChatPreset {
     pub fn display_title(self) -> &'static str {
         match self {
             Self::Mouse => "Mouse Chat",
+            Self::Pmttm => "PMTTM Printer Chat",
             Self::Workshop => "Workshop Chat",
             Self::CodingHost => "Coding Chat",
             Self::Devbot => "Operator Chat",
@@ -78,6 +81,7 @@ impl ChatPreset {
     pub fn assistant_name(self) -> &'static str {
         match self {
             Self::Mouse => "Mouse",
+            Self::Pmttm => "PMTTM",
             Self::Workshop => "Playtime Workshop",
             Self::CodingHost => "Playtime Coding",
             Self::Devbot => "Devbot Advisor",
@@ -135,6 +139,27 @@ pub struct RunnerConfig {
     pub mouse: MouseRunnerConfig,
     pub extra_args: Vec<String>,
     pub show_close_button: bool,
+}
+
+impl RunnerConfig {
+    /// Extract `--pmttm-url <url>` from `extra_args` (defaults to local `pmttmd`).
+    pub fn pmttm_url(&self) -> String {
+        let mut iter = self.extra_args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--pmttm-url"
+                && let Some(val) = iter.next()
+                && !val.trim().is_empty()
+            {
+                return val.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(rest) = arg.strip_prefix("--pmttm-url=")
+                && !rest.trim().is_empty()
+            {
+                return rest.trim().trim_end_matches('/').to_owned();
+            }
+        }
+        "http://127.0.0.1:7431".to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -351,6 +376,23 @@ impl PlaytimeRunner {
                     self.config.mouse.url.is_some(),
                 )
             }
+            ChatPreset::Pmttm => {
+                let target = self.config.pmttm_url();
+                let note = match self.motion_mode {
+                    MotionMode::ReadOnly => format!(
+                        "Prusa CORE One+ ({target}) · Read-only (click Read-only above to arm print controls)."
+                    ),
+                    MotionMode::Armed => format!(
+                        "Prusa CORE One+ ({target}) · Print control armed via pmttmd safety gates."
+                    ),
+                };
+                (
+                    self.config.preset.display_title().to_owned(),
+                    note,
+                    Some(self.motion_mode),
+                    true,
+                )
+            }
             ChatPreset::Devbot => (
                 self.config.preset.display_title().to_owned(),
                 "Read + preview only. Every action needs your Confirm & Run.".into(),
@@ -375,6 +417,10 @@ impl PlaytimeRunner {
                 "Ask Mouse to look around, check vitals, inspect the map, or propose a drive…"
                     .into()
             }
+            ChatPreset::Pmttm => {
+                "Ask PMTTM to check the camera, inspect temps/progress, review runs, or start a print…"
+                    .into()
+            }
             ChatPreset::Devbot => {
                 "Ask Devbot to inspect state, analyze a block, or prepare action cards…".into()
             }
@@ -383,6 +429,10 @@ impl PlaytimeRunner {
         let empty_state_hint = match self.config.preset {
             ChatPreset::Mouse => {
                 "Ask Mouse to inspect its surroundings, report battery/clearances, or suggest a safe move."
+                    .into()
+            }
+            ChatPreset::Pmttm => {
+                "Ask PMTTM to inspect the CORE One+ build plate, check print progress, review past runs, or kick off a job."
                     .into()
             }
             _ => "Start a conversation below. Tool calls, thinking, and context usage stream live."
@@ -399,7 +449,7 @@ impl PlaytimeRunner {
             controls_enabled: ready,
             motion_mode,
             emergency_stop_available,
-            notes_available: self.config.preset == ChatPreset::Mouse,
+            notes_available: matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm),
             memory_available: self.config.preset == ChatPreset::Mouse,
             scratch_available: self.scratchpad_enabled(),
             journal_available: true,
@@ -576,11 +626,14 @@ impl PlaytimeRunner {
     }
 
     fn session_notes_path(&self, sid: &str) -> Option<PathBuf> {
-        if self.config.preset != ChatPreset::Mouse {
+        if !matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm) {
             return None;
         }
         let meta = self.sessions.iter().find(|s| s.id == sid)?;
         let sdir = self.session_dir(sid);
+        if self.config.preset == ChatPreset::Pmttm {
+            return Some(sdir.join("pmttm-notes.md"));
+        }
         let pt_dir = sdir.join(&meta.playtime_dir);
         let recover_src = meta
             .recover_from_playtime_dir
@@ -709,11 +762,94 @@ impl PlaytimeRunner {
     }
 
     fn seed_demo_session(&mut self) {
-        let Ok(mut meta) = self.create_session(
-            (self.config.preset == ChatPreset::Mouse).then_some(MotionMode::ReadOnly),
-        ) else {
+        let has_mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm);
+        let Ok(mut meta) = self.create_session(has_mode.then_some(MotionMode::ReadOnly)) else {
             return;
         };
+        if self.config.preset == ChatPreset::Pmttm {
+            meta.title = "Demo: bed check & print prep".into();
+            let tid = new_unique_id("turn");
+            let turn = ChatTurn {
+                id: tid.clone(),
+                prompt: "Check the CORE One+ status and camera, then prepare to print the Mouse sensor mount.".into(),
+                status: TurnStatus::Completed,
+                started_at: now_rfc3339(),
+                finished_at: Some(now_rfc3339()),
+                thinking_text: "Checking printer status via get_status and inspecting the smooth PEI sheet via look before preparing a start_print card.".into(),
+                assistant_text: "## CORE One+ Status\n- State: **IDLE** (nozzle `26.5 °C`, bed `24.8 °C`, USB available)\n- Smooth PEI sheet looks clear in the Buddy3D camera view\n\n### Ready to print\nI prepared — but did not start — a **Start print** action card for `SPATUL~1.BGC` (`bed_clear: true`).\n\nClick **Confirm & Run** to start, or toggle **Read-only → Armed** in the header.".into(),
+                tools: vec![
+                    ToolTrace {
+                        index: 1,
+                        name: "get_status".into(),
+                        status: ToolStatus::Done,
+                        summary: Some("IDLE · nozzle 26.5 C · bed 24.8 C".into()),
+                        detail: None,
+                        spatial: None,
+                    },
+                    ToolTrace {
+                        index: 2,
+                        name: "look".into(),
+                        status: ToolStatus::Done,
+                        summary: Some("1280x720 JPEG · Buddy3D camera".into()),
+                        detail: None,
+                        spatial: None,
+                    },
+                    ToolTrace {
+                        index: 3,
+                        name: "start_print".into(),
+                        status: ToolStatus::Error,
+                        summary: Some("print_control_disabled — queued for operator confirmation".into()),
+                        detail: None,
+                        spatial: None,
+                    },
+                ],
+                images: Vec::new(),
+                proposals: vec![ProposalCard {
+                    id: "demo-pmttm-1".into(),
+                    action: "pmttm_start_print".into(),
+                    label: "Start print: SPATUL~1.BGC".into(),
+                    rationale: "Build plate verified clear; ready to launch print via pmttmd.".into(),
+                    fields: vec![
+                        ("File".into(), "SPATUL~1.BGC".into()),
+                        ("Bed clear".into(), "confirmed".into()),
+                    ],
+                    effects: vec![
+                        "Arms pmttmd safety and sends POST /api/v1/print/start".into(),
+                        "pmttmd automatically records telemetry, layer frames, and timelapse.mp4".into(),
+                    ],
+                    status: ProposalStatus::Pending,
+                    progress_phase: None,
+                    error: None,
+                    can_refresh: false,
+                    payload: json!({"action": "start_print", "path": "SPATUL~1.BGC", "bed_clear": true}),
+                }],
+                stop_reason: Some("agent_finished".into()),
+                error: None,
+                needs_recovery: false,
+                usage: Some(TurnUsage {
+                    context_input_tokens: Some(8_400),
+                    context_tokens: Some(131_072),
+                    generated_tokens: Some(420),
+                    model_calls: Some(3),
+                    elapsed_ms: Some(4_200),
+                    compacted: false,
+                }),
+                telemetry: None,
+            };
+            meta.turns.push(tid.clone());
+            let _ = write_atomic_private(
+                &self.turn_path(&meta.id, &tid),
+                &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+            );
+            let _ = write_atomic_private(
+                &self.meta_path(&meta.id),
+                &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+            );
+            if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == meta.id) {
+                *slot = meta;
+            }
+            return;
+        }
         meta.title = "Demo: center-obstacle survey".into();
         let tid = new_unique_id("turn");
         let turn = ChatTurn {
@@ -809,23 +945,23 @@ impl PlaytimeRunner {
             return;
         };
 
-        let meta = match session_id
-            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
-        {
-            Some(m) => m,
-            None => {
-                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
-                match self.create_session(mode) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        self.pending_events.push(ChatEvent::Error(Some(format!(
-                            "create session failed: {err}"
-                        ))));
-                        return;
+        let meta =
+            match session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned()) {
+                Some(m) => m,
+                None => {
+                    let mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                        .then_some(self.motion_mode);
+                    match self.create_session(mode) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "create session failed: {err}"
+                            ))));
+                            return;
+                        }
                     }
                 }
-            }
-        };
+            };
 
         let sid = meta.id.clone();
         let tid = new_unique_id("turn");
@@ -833,7 +969,7 @@ impl PlaytimeRunner {
         if updated_meta.turns.is_empty() {
             updated_meta.title = derive_session_title(&prompt);
         }
-        if self.config.preset == ChatPreset::Mouse {
+        if matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm) {
             updated_meta.motion_mode = Some(self.motion_mode);
         }
         updated_meta.turns.push(tid.clone());
@@ -1085,6 +1221,7 @@ impl PlaytimeRunner {
         });
 
         let mouse_url = self.config.mouse.url.clone();
+        let pmttm_url = (self.config.preset == ChatPreset::Pmttm).then(|| self.config.pmttm_url());
         let demo = matches!(self.config.endpoint_source, EndpointSource::Demo);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -1094,6 +1231,19 @@ impl PlaytimeRunner {
                 thread::sleep(Duration::from_millis(350));
                 finished.status = ProposalStatus::Completed;
                 finished.progress_phase = Some("Demo confirmed (no hardware connected)".into());
+            } else if let Some(base_url) = pmttm_url {
+                match execute_pmttm_proposal(&base_url, &finished) {
+                    Ok(summary) => {
+                        finished.status = ProposalStatus::Completed;
+                        finished.progress_phase = Some(summary);
+                        finished.error = None;
+                    }
+                    Err(err) => {
+                        finished.status = ProposalStatus::Failed;
+                        finished.progress_phase = None;
+                        finished.error = Some(err);
+                    }
+                }
             } else if let Some(base_url) = mouse_url {
                 match execute_mouse_proposal(&base_url, &finished) {
                     Ok(summary) => {
@@ -1157,6 +1307,22 @@ impl PlaytimeRunner {
     }
 
     fn trigger_emergency_stop(&mut self, ctx: &egui::Context) {
+        if self.config.preset == ChatPreset::Pmttm {
+            let base_url = self.config.pmttm_url();
+            self.pending_events.push(ChatEvent::StatusBanner(Some(
+                "Sending POST /api/v1/job/stop…".into(),
+            )));
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let res =
+                    http_post_json(&base_url, "/api/v1/job/stop", None, Duration::from_secs(5))
+                        .map(|(code, _)| format!("Print stopped (HTTP {code})"));
+                let _ = tx.send(WorkerMsg::EmergencyStopResult(res));
+                ctx.request_repaint();
+            });
+            return;
+        }
         let Some(base_url) = self.config.mouse.url.clone() else {
             return;
         };
@@ -1324,7 +1490,8 @@ impl ChatBackend for PlaytimeRunner {
                 if self.active_turn.is_some() {
                     return;
                 }
-                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                let mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                    .then_some(self.motion_mode);
                 match self.create_session(mode) {
                     Ok(meta) => {
                         let sid = meta.id;
@@ -1360,7 +1527,9 @@ impl ChatBackend for PlaytimeRunner {
                 }
             }
             ChatCommand::SetMotionMode(next_mode) => {
-                if self.active_turn.is_some() || self.config.preset != ChatPreset::Mouse {
+                if self.active_turn.is_some()
+                    || !matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                {
                     return;
                 }
                 self.motion_mode = next_mode;
@@ -1950,6 +2119,41 @@ impl TurnStreamReducer {
                         .collect();
                     if !refs.is_empty() {
                         return Some(StreamHook::AttachMouseImages(refs));
+                    }
+                }
+                if self.preset == ChatPreset::Pmttm {
+                    if self.motion_mode == MotionMode::ReadOnly
+                        && val["reason"].as_str() == Some("print_control_disabled")
+                        && let Some(card) =
+                            build_pmttm_proposal(&self.turn.id, self.turn.proposals.len() + 1, val)
+                    {
+                        self.turn.proposals.push(card);
+                    }
+                    if ok && tool_name.as_deref() == Some("look") {
+                        let sha256 = val["sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "jpg",
+                                label: "CORE One+ camera".into(),
+                                fallback_snapshot: false,
+                            }]));
+                        }
+                    }
+                    if ok && tool_name.as_deref() == Some("get_run") {
+                        let sha256 = val["frame_sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            let label = val["frame_attached"]
+                                .as_str()
+                                .map(|f| format!("Run frame · {f}"))
+                                .unwrap_or_else(|| "Run frame".into());
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "jpg",
+                                label,
+                                fallback_snapshot: false,
+                            }]));
+                        }
                     }
                 }
                 if self.preset == ChatPreset::Mouse {
@@ -2760,6 +2964,130 @@ pub fn build_mouse_motion_proposal(
     }
 }
 
+fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<ProposalCard> {
+    let action = val["action"].as_str()?;
+    let rationale = val["rationale"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Requested while PMTTM chat is in Read-only mode.")
+        .to_owned();
+    let id = format!("{turn_id}-pmttm-{index}");
+    match action {
+        "start_print" => {
+            let path = val["path"].as_str()?;
+            Some(ProposalCard {
+                id,
+                action: "pmttm_start_print".into(),
+                label: format!("Start print: {path}"),
+                rationale,
+                fields: vec![
+                    ("File".into(), path.to_owned()),
+                    ("Bed clear".into(), "confirmed".into()),
+                ],
+                effects: vec![
+                    "Arms pmttmd safety and starts print on CORE One+".into(),
+                    "Automatically records telemetry, layer frames, and timelapse.mp4".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"action": "start_print", "path": path, "bed_clear": true}),
+            })
+        }
+        "pause_print" | "resume_print" | "stop_print" => {
+            let endpoint = val["endpoint"].as_str()?;
+            let label = match action {
+                "pause_print" => "Pause active print",
+                "resume_print" => "Resume paused print",
+                _ => "Stop / cancel active print",
+            };
+            Some(ProposalCard {
+                id,
+                action: format!("pmttm_{action}"),
+                label: label.into(),
+                rationale,
+                fields: vec![("Endpoint".into(), endpoint.to_owned())],
+                effects: vec![format!("Sends POST {endpoint} to pmttmd")],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"action": action, "endpoint": endpoint}),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn execute_pmttm_proposal(base_url: &str, card: &ProposalCard) -> Result<String, String> {
+    let action = card.payload["action"]
+        .as_str()
+        .ok_or_else(|| "pmttm proposal missing action".to_owned())?;
+    let (status, resp_body) = match action {
+        "start_print" => {
+            let path = card.payload["path"]
+                .as_str()
+                .ok_or_else(|| "start_print missing path".to_owned())?;
+            let safety_body = json!({"armed": true, "bed_clear": true});
+            let (sc, sb) = http_post_json(
+                base_url,
+                "/api/v1/safety",
+                Some(&safety_body),
+                Duration::from_secs(10),
+            )?;
+            if !(200..300).contains(&sc) {
+                return Err(format!(
+                    "arm failed (HTTP {sc}): {}",
+                    truncate_chars(&sb, 200)
+                ));
+            }
+            let start_body = json!({"path": path, "bed_clear": true});
+            http_post_json(
+                base_url,
+                "/api/v1/print/start",
+                Some(&start_body),
+                Duration::from_secs(15),
+            )?
+        }
+        "pause_print" => {
+            http_post_json(base_url, "/api/v1/job/pause", None, Duration::from_secs(10))?
+        }
+        "resume_print" => {
+            let safety_body = json!({"armed": true});
+            let _ = http_post_json(
+                base_url,
+                "/api/v1/safety",
+                Some(&safety_body),
+                Duration::from_secs(10),
+            )?;
+            http_post_json(
+                base_url,
+                "/api/v1/job/resume",
+                None,
+                Duration::from_secs(10),
+            )?
+        }
+        "stop_print" => {
+            http_post_json(base_url, "/api/v1/job/stop", None, Duration::from_secs(10))?
+        }
+        other => return Err(format!("unsupported pmttm action '{other}'")),
+    };
+    if (200..300).contains(&status) {
+        let msg = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("Completed (HTTP {status})"));
+        Ok(msg)
+    } else {
+        let msg = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| truncate_chars(&resp_body, 200));
+        Err(format!("HTTP {status}: {msg}"))
+    }
+}
+
 fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String, String> {
     let endpoint = card.payload["endpoint"]
         .as_str()
@@ -2811,6 +3139,13 @@ fn append_mouse_args(
     notes_path: &Path,
     memory_path: Option<&Path>,
 ) {
+    if cfg.preset == ChatPreset::Pmttm {
+        cmd.arg("--notes-file").arg(notes_path);
+        if motion_mode == MotionMode::Armed {
+            cmd.arg("--allow-print");
+        }
+        return;
+    }
     if cfg.preset != ChatPreset::Mouse {
         return;
     }

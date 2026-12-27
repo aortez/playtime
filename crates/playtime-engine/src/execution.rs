@@ -22,6 +22,8 @@ pub enum ToolProfile {
     InPlaceLeadV1,
     /// Embodied Mouse tools for sensing, mapping, notes and supervised motion.
     MouseV1,
+    /// Prusa CORE One+ operator tools backed by local pmttmd daemon.
+    PmttmV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -45,6 +47,8 @@ impl ToolProfile {
             }
             Self::MouseV1 => serde_json::from_str(include_str!("mouse-tools-v1.json"))
                 .expect("embedded mouse tool contract"),
+            Self::PmttmV1 => serde_json::from_str(include_str!("pmttm-tools-v1.json"))
+                .expect("embedded pmttm tool contract"),
         }
     }
 }
@@ -84,7 +88,7 @@ impl ExecutionConfig {
         self.tool_policy.validate(&self.limits)?;
         if !matches!(
             self.tool_profile,
-            ToolProfile::HostV1 | ToolProfile::MouseV1
+            ToolProfile::HostV1 | ToolProfile::MouseV1 | ToolProfile::PmttmV1
         ) && self.workshop.is_none()
         {
             return Err(InvalidValue("workshop execution needs resource limits"));
