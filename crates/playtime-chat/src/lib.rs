@@ -19,3 +19,4 @@ pub mod worker;
 
 pub mod native_project;
 pub mod readonly;
+pub mod scratchpad;

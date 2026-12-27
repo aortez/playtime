@@ -16,8 +16,8 @@ pub mod theme;
 pub use memory::{DurableMemoryEntry, DurableMemoryStore, MemoryFixtureInfo, MemorySnapshot};
 pub use model::{
     ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
-    MouseSpatialAnnotation, ProposalCard, ProposalStatus, SurveyStopAnnotation, ToolStatus,
-    ToolTrace, TurnImage, TurnStatus, TurnUsage,
+    MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
+    SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
 };
 pub use panel::{ChatBackend, ChatCommand, ChatEvent, ChatPanel};
 pub use runner::{

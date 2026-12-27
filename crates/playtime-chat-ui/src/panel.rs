@@ -6,8 +6,8 @@ use crate::{
     memory::{MEMORY_TOPICS, MemorySnapshot},
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
-        ProposalStatus, ToolStatus, TurnImage, TurnStatus, TurnUsage, context_pill_spec,
-        format_tokens,
+        ProposalStatus, ScratchSnapshot, ToolStatus, TurnImage, TurnStatus, TurnUsage,
+        context_pill_spec, format_tokens,
     },
     theme::ChatTheme,
 };
@@ -54,6 +54,16 @@ pub enum ChatCommand {
         content: String,
     },
     ClearNotes {
+        session_id: String,
+    },
+    RefreshScratch {
+        session_id: String,
+    },
+    ReadScratchFile {
+        session_id: String,
+        path: String,
+    },
+    ClearScratch {
         session_id: String,
     },
     SetMemoryEnabled(bool),
@@ -115,6 +125,7 @@ pub enum ChatEvent {
         session_id: String,
         content: String,
     },
+    ScratchUpdated(ScratchSnapshot),
     MemoryUpdated(MemorySnapshot),
     Error(Option<String>),
 }
@@ -150,6 +161,8 @@ pub struct ChatPanel {
     notes_draft: String,
     notes_open: bool,
     notes_dirty: bool,
+    scratch_open: bool,
+    scratch: ScratchSnapshot,
     media_open: bool,
     memory: MemorySnapshot,
     memory_open: bool,
@@ -192,6 +205,8 @@ impl ChatPanel {
             notes_draft: String::new(),
             notes_open: false,
             notes_dirty: false,
+            scratch_open: false,
+            scratch: ScratchSnapshot::default(),
             media_open: false,
             memory: MemorySnapshot {
                 enabled: true,
@@ -280,6 +295,8 @@ impl ChatPanel {
                 if self.selected_session.as_deref() != Some(session_id.as_str()) {
                     self.notes_dirty = false;
                     self.notes_open = false;
+                    self.scratch_open = false;
+                    self.scratch = ScratchSnapshot::default();
                     self.media_open = false;
                 }
                 self.selected_session = Some(session_id);
@@ -358,6 +375,13 @@ impl ChatPanel {
                     if !self.notes_dirty {
                         self.notes_draft = self.notes_content.clone();
                     }
+                }
+            }
+            ChatEvent::ScratchUpdated(snapshot) => {
+                if self.selected_session.is_none()
+                    || self.selected_session.as_deref() == Some(snapshot.session_id.as_str())
+                {
+                    self.scratch = snapshot;
                 }
             }
             ChatEvent::MemoryUpdated(snapshot) => {
@@ -513,6 +537,32 @@ impl ChatPanel {
                     }
                 }
             }
+            if self.config.scratch_available
+                && let Some(sid) = self.selected_session.clone()
+            {
+                let count = self.scratch.files.len();
+                let (label, fg, bg) = if count > 0 {
+                    (format!("Scratch ({count})"), theme.sky, theme.tint_sky)
+                } else {
+                    ("Scratch".to_owned(), theme.ink_secondary, theme.tint_neutral)
+                };
+                let scratch_btn =
+                    egui::Button::new(RichText::new(label).small().strong().color(fg))
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(scratch_btn)
+                    .on_hover_text(
+                        "Inspect or clear this session's sandboxed Python /scratch workspace and /in snapshots",
+                    )
+                    .clicked()
+                {
+                    self.scratch_open = !self.scratch_open;
+                    if self.scratch_open {
+                        commands.push(ChatCommand::RefreshScratch { session_id: sid });
+                    }
+                }
+            }
             let media_count: usize = self.turns.iter().map(|t| t.images.len()).sum();
             if media_count > 0 {
                 let (fg, bg) = if self.media_open {
@@ -560,6 +610,13 @@ impl ChatPanel {
         {
             ui.add_space(4.0);
             self.draw_notes_editor(ui, controls, &sid, &mut commands);
+        }
+        if self.scratch_open
+            && self.config.scratch_available
+            && let Some(sid) = self.selected_session.clone()
+        {
+            ui.add_space(4.0);
+            self.draw_scratch_drawer(ui, controls, &sid, &mut commands);
         }
         if self.media_open && self.turns.iter().any(|t| !t.images.is_empty()) {
             ui.add_space(4.0);
@@ -1129,6 +1186,133 @@ impl ChatPanel {
                     .inner;
                 if resp.changed() {
                     self.notes_dirty = self.notes_draft != self.notes_content;
+                }
+            });
+    }
+
+    fn draw_scratch_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        sid: &str,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let editable = controls && self.active_turn.is_none();
+        egui::Frame::new()
+            .fill(theme.bg_card)
+            .stroke(Stroke::new(1.0, theme.sky.linear_multiply(0.45)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Session scratchpad (/scratch)")
+                            .small()
+                            .strong()
+                            .color(theme.sky),
+                    );
+                    if self.scratch.total_bytes > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} file(s) · {} B",
+                                self.scratch.files.len(),
+                                self.scratch.total_bytes
+                            ))
+                            .small()
+                            .color(theme.ink_muted),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.scratch_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                editable && !self.scratch.files.is_empty(),
+                                egui::Button::new(
+                                    RichText::new("Clear scratch").small().color(theme.coral),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Delete all files inside this session's /scratch directory")
+                            .clicked()
+                        {
+                            commands.push(ChatCommand::ClearScratch {
+                                session_id: sid.to_owned(),
+                            });
+                        }
+                        if ui.small_button("Refresh").clicked() {
+                            commands.push(ChatCommand::RefreshScratch {
+                                session_id: sid.to_owned(),
+                            });
+                        }
+                    });
+                });
+                if !self.scratch.input_files.is_empty() {
+                    let names: Vec<&str> = self
+                        .scratch
+                        .input_files
+                        .iter()
+                        .map(|f| f.path.as_str())
+                        .collect();
+                    ui.label(
+                        RichText::new(format!("Bridged /in (RO): {}", names.join(", ")))
+                            .small()
+                            .color(theme.ink_muted),
+                    );
+                }
+                ui.add_space(4.0);
+                if self.scratch.files.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No files in /scratch yet. Mouse can run sandboxed Python via scratch_run & scratch_files.",
+                        )
+                        .small()
+                        .color(theme.ink_muted),
+                    );
+                } else {
+                    let scroll_w = ui.available_width().max(160.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("playtime-chat-scratch-list")
+                        .max_width(scroll_w)
+                        .max_height(96.0)
+                        .show(ui, |ui| {
+                            for entry in &self.scratch.files {
+                                let selected = self.scratch.preview_path.as_deref()
+                                    == Some(entry.path.as_str());
+                                let label = format!("{}  ({} B)", entry.path, entry.bytes);
+                                if ui.selectable_label(selected, label).clicked() {
+                                    commands.push(ChatCommand::ReadScratchFile {
+                                        session_id: sid.to_owned(),
+                                        path: entry.path.clone(),
+                                    });
+                                }
+                            }
+                        });
+                }
+                if let (Some(path), Some(content)) = (
+                    self.scratch.preview_path.as_deref(),
+                    self.scratch.preview_content.as_deref(),
+                ) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(path).small().strong().color(theme.ink_secondary));
+                    let preview_w = ui.available_width().max(160.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("playtime-chat-scratch-preview")
+                        .max_width(preview_w)
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(content)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.ink_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
                 }
             });
     }
@@ -2182,5 +2366,51 @@ mod tests {
             "central panel lost width to chat drawer overflow: got {} px",
             central_w.get()
         );
+    }
+
+    #[test]
+    fn scratch_drawer_emits_refresh_read_and_clear_commands() {
+        let mut cfg = ChatConfigView {
+            title: "Mouse Chat".into(),
+            scratch_available: true,
+            ..Default::default()
+        };
+        cfg.controls_enabled = true;
+        let mut panel = ChatPanel::new(cfg);
+        panel.apply_event(ChatEvent::SessionsListed {
+            sessions: vec![ChatSessionSummary {
+                id: "s1".into(),
+                title: "OLED art".into(),
+                turns_count: 1,
+                ..Default::default()
+            }],
+            selected: Some("s1".into()),
+        });
+        panel.apply_event(ChatEvent::ScratchUpdated(ScratchSnapshot {
+            session_id: "s1".into(),
+            files: vec![crate::model::ScratchFileView {
+                path: "draw.py".into(),
+                bytes: 42,
+            }],
+            input_files: vec![crate::model::ScratchFileView {
+                path: "vitals.json".into(),
+                bytes: 120,
+            }],
+            total_bytes: 42,
+            preview_path: Some("draw.py".into()),
+            preview_content: Some("print('hello')".into()),
+        }));
+
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(460.0, 720.0))
+            .build_ui(move |ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+        harness.get_by_label("Scratch (1)").click();
+        harness.run();
+        harness.get_by_label("Clear scratch").click();
+        harness.run();
     }
 }

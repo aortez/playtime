@@ -283,6 +283,7 @@ pub struct CompactionConfig {
 /// references belong to the lifecycle adapter, not to conversation planning.
 pub(crate) struct PolicyConfig {
     pub tool_profile: crate::execution::ToolProfile,
+    pub scratchpad: bool,
     pub legacy_host_settings: bool,
     pub parameters: CommonParameters,
     pub protocol: String,
@@ -295,6 +296,7 @@ impl From<&CompactionConfig> for PolicyConfig {
     fn from(config: &CompactionConfig) -> Self {
         Self {
             tool_profile: crate::execution::ToolProfile::Workshop,
+            scratchpad: false,
             legacy_host_settings: false,
             parameters: config.parameters.clone(),
             protocol: config.protocol.clone(),
@@ -321,6 +323,9 @@ impl CompactionConfig {
 impl PolicyConfig {
     pub(crate) fn tools(&self) -> Vec<Value> {
         let mut tools = self.tool_profile.tools(self.settings.allow_finish_run);
+        if self.scratchpad {
+            tools.extend(playtime_protocol::scratchpad::scratchpad_tool_schemas());
+        }
         if self.settings.long_work.is_some() {
             tools.push(update_ledger_tool_schema());
         }

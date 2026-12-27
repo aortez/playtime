@@ -73,6 +73,9 @@ impl ConversationConfig {
             .execution
             .tool_profile
             .tools(self.compaction.allow_finish_run);
+        if self.execution.scratchpad {
+            tools.extend(playtime_protocol::scratchpad::scratchpad_tool_schemas());
+        }
         if self.compaction.long_work.is_some() {
             tools.push(playtime_protocol::long_work::update_ledger_tool_schema());
         }
@@ -94,7 +97,8 @@ impl ConversationConfig {
         self.execution.validate()?;
         self.compaction.validate_limits(&self.execution.limits)?;
         if !matches!(self.schema_version, 1 | 2)
-            || (self.schema_version == 1 && self.execution.workshop.is_none())
+            || (self.schema_version == 1
+                && (self.execution.workshop.is_none() || self.execution.scratchpad))
             || (self.schema_version == 2
                 && matches!(
                     self.execution.tool_profile,
@@ -195,6 +199,7 @@ impl ConversationConfig {
             workspace: None,
             compaction: Some(PolicyConfig {
                 tool_profile: self.execution.tool_profile,
+                scratchpad: self.execution.scratchpad,
                 legacy_host_settings: self.schema_version == 1
                     && !self.execution.tool_profile.is_workshop(),
                 parameters: self.execution.controller_parameters(),

@@ -607,6 +607,8 @@ impl MouseWorkspace {
             "experience": self.recent,
             "purpose": {"mission": self.mission}
         });
+        self.publish_scratch_bytes("latest_map.png", &png);
+        self.publish_scratch_json("map_state.json", &result);
         Ok(Outcome::ToolWithImages {
             result,
             images: vec![img],

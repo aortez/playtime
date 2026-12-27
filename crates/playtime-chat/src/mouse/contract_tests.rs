@@ -2431,3 +2431,93 @@ async fn set_display_posts_oled_and_led_and_activity_fires_when_supported() {
     assert_eq!(posted[1]["io5"], 0);
     assert_eq!(posted[2]["source"], "activity");
 }
+
+#[tokio::test]
+async fn scratchpad_bridge_publishes_sensor_inputs_and_uploads_oled_bitmap_file() {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-scratch-bridge-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let notes = dir.join("mouse-notes.md");
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        dir.join("scratchpad"),
+        Some(dir.join("tool-images")),
+    ))
+    .unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "GET /status",
+            json!({
+                "power": {"v_volts": 12.05, "state": "discharging", "tether_state": "disconnected", "level": "ok"},
+                "hardware": {"camera": {"mount": "fixed"}},
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 0.91}},
+                "oled": {"mode": "pixel", "pixel_capable": true}
+            }),
+        ),
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "bitmap_b64": "AAAA"}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+    ws = ws.with_scratchpad(Some(scratch));
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["ok"], true, "{vitals}");
+
+    let run = call(
+        &mut ws,
+        "scratch_run",
+        json!({
+            "code": "import json\nfrom PIL import Image, ImageDraw\nv = json.load(open('/in/vitals.json'))\nassert abs(v['battery_v'] - 12.05) < 1e-6\nim = Image.new('1', (128, 32), 0)\nImageDraw.Draw(im).point((0, 0), fill=1)\nImageDraw.Draw(im).point((127, 31), fill=1)\nim.save('/scratch/art.png')\nprint('saved art')\n",
+            "preview_images": ["art.png"]
+        }),
+    )
+    .await;
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(run["preview_images"][0]["path"], "art.png");
+
+    let disp = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_file": "art.png", "ttl_s": 30.0}),
+    )
+    .await;
+    assert_eq!(disp["ok"], true, "{disp}");
+    assert_eq!(disp["bitmap"]["width"], 128);
+    assert_eq!(disp["bitmap"]["height"], 32);
+    assert_eq!(disp["bitmap"]["lit_pixels"], 2);
+    assert!(
+        disp["oled"].get("bitmap_b64").is_none(),
+        "should not echo raw base64"
+    );
+    let preview_sha = disp["oled_preview_sha256"].as_str().expect("preview sha");
+    assert!(
+        dir.join("tool-images")
+            .join(format!("{preview_sha}.png"))
+            .is_file()
+    );
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["source"], "llm");
+    assert_eq!(posted[0]["ttl_s"], 30.0);
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(posted[0]["bitmap_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded.len(), 512);
+    assert_eq!(decoded[0], 0x01, "(0, 0) should set page 0 bit 0");
+    assert_eq!(
+        decoded[3 * 128 + 127],
+        0x80,
+        "(127, 31) should set page 3 bit 7"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

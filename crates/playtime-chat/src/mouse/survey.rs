@@ -1016,6 +1016,7 @@ impl MouseWorkspace {
             .map_err(|e| e.0)?;
             panorama_sha256 = Some(pano_img.sha256.clone());
             self.save_tool_image(&pano_img.sha256, "jpg", &pano_jpeg);
+            self.publish_scratch_bytes("latest_survey_pano.jpg", &pano_jpeg);
             images.push(pano_img);
 
             if include_depth {
@@ -1035,6 +1036,7 @@ impl MouseWorkspace {
                 .map_err(|e| e.0)?;
                 depth_ring_sha256 = Some(ring_img.sha256.clone());
                 self.save_tool_image(&ring_img.sha256, "png", &ring_png);
+                self.publish_scratch_bytes("latest_survey_depth.png", &ring_png);
                 images.push(ring_img);
             }
         }
@@ -1121,6 +1123,7 @@ impl MouseWorkspace {
             "floor_transitions": floor_transitions,
             "stops": stops_json,
         });
+        self.publish_scratch_json("latest_survey.json", &result);
 
         if images.is_empty() {
             Ok(Outcome::Tool(result))

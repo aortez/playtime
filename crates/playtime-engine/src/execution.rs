@@ -60,6 +60,13 @@ pub struct ExecutionConfig {
     /// allocations and for exact round trips of legacy conversation records.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub workshop: Option<WorkshopLimits>,
+    /// Opt-in per-session sandboxed Python scratchpad (`scratch_run`,
+    /// `scratch_files`). Omitted when false to keep legacy wire bytes stable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scratchpad: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl ExecutionConfig {
     pub fn workshop(parameters: CommonParameters, tool_policy: ToolPolicy) -> Self {
@@ -69,6 +76,7 @@ impl ExecutionConfig {
             sampling_seed: parameters.sampling_seed,
             limits: parameters.limits,
             workshop: Some(parameters.workshop),
+            scratchpad: false,
         }
     }
     pub fn validate(&self) -> Result<(), InvalidValue> {

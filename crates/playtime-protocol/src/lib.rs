@@ -15,6 +15,7 @@ pub mod observations;
 pub mod pair_record;
 mod read;
 pub mod recovery;
+pub mod scratchpad;
 pub mod storage;
 mod strict_json;
 #[cfg(feature = "structured-output")]

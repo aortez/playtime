@@ -11,8 +11,8 @@ use crate::{
     },
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
-        MouseSpatialAnnotation, ProposalCard, ProposalStatus, SurveyStopAnnotation, ToolStatus,
-        ToolTrace, TurnImage, TurnStatus, TurnUsage,
+        MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
+        SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
     },
     panel::{ChatBackend, ChatCommand, ChatEvent},
 };
@@ -398,7 +398,21 @@ impl PlaytimeRunner {
             emergency_stop_available,
             notes_available: self.config.preset == ChatPreset::Mouse,
             memory_available: self.config.preset == ChatPreset::Mouse,
+            scratch_available: self.scratchpad_enabled(),
         }
+    }
+
+    fn scratchpad_enabled(&self) -> bool {
+        if self
+            .config
+            .extra_args
+            .iter()
+            .any(|a| a == "--no-scratchpad")
+        {
+            return false;
+        }
+        self.config.preset == ChatPreset::Mouse
+            || self.config.extra_args.iter().any(|a| a == "--scratchpad")
     }
 
     fn push_config_event(&mut self) {
@@ -584,6 +598,41 @@ impl PlaytimeRunner {
         }
     }
 
+    fn session_scratch_root(&self, sid: &str) -> Option<PathBuf> {
+        if !self.scratchpad_enabled() {
+            return None;
+        }
+        if self.config.preset == ChatPreset::Mouse {
+            let notes = self.session_notes_path(sid)?;
+            Some(notes.parent()?.join("scratchpad"))
+        } else {
+            Some(self.session_dir(sid).join("scratchpad"))
+        }
+    }
+
+    fn push_scratch_event(
+        &mut self,
+        sid: &str,
+        preview_path: Option<String>,
+        preview_content: Option<String>,
+    ) {
+        let Some(root) = self.session_scratch_root(sid) else {
+            return;
+        };
+        let files = collect_scratch_entries(&root.join("work"));
+        let input_files = collect_scratch_entries(&root.join("in"));
+        let total_bytes = files.iter().map(|f| f.bytes).sum();
+        self.pending_events
+            .push(ChatEvent::ScratchUpdated(ScratchSnapshot {
+                session_id: sid.to_owned(),
+                files,
+                input_files,
+                total_bytes,
+                preview_path,
+                preview_content,
+            }));
+    }
+
     fn push_history_event(&mut self, sid: &str) {
         let Some(meta) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
             return;
@@ -607,6 +656,7 @@ impl PlaytimeRunner {
             active_turn: None,
         });
         self.push_notes_event(sid);
+        self.push_scratch_event(sid, None, None);
     }
 
     fn seed_demo_session(&mut self) {
@@ -1149,6 +1199,7 @@ impl ChatBackend for PlaytimeRunner {
                         context,
                     });
                     self.push_notes_event(&session_id);
+                    self.push_scratch_event(&session_id, None, None);
                 }
                 WorkerMsg::ProposalStatus {
                     session_id,
@@ -1298,6 +1349,33 @@ impl ChatBackend for PlaytimeRunner {
                         Err(err) => {
                             self.pending_events.push(ChatEvent::Error(Some(format!(
                                 "Failed to clear notes: {err}"
+                            ))));
+                        }
+                    }
+                }
+            }
+            ChatCommand::RefreshScratch { session_id } => {
+                self.push_scratch_event(&session_id, None, None);
+            }
+            ChatCommand::ReadScratchFile { session_id, path } => {
+                if let Some(root) = self.session_scratch_root(&session_id) {
+                    let preview = read_scratch_preview(&root.join("work"), &path);
+                    self.push_scratch_event(&session_id, Some(path), Some(preview));
+                }
+            }
+            ChatCommand::ClearScratch { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(root) = self.session_scratch_root(&session_id) {
+                    match clear_scratch_work_dir(&root.join("work")) {
+                        Ok(()) => {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_scratch_event(&session_id, None, None);
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "Failed to clear scratchpad: {err}"
                             ))));
                         }
                     }
@@ -1645,7 +1723,42 @@ impl TurnStreamReducer {
                         });
                     }
                 }
+                if tool_name.as_deref() == Some("scratch_run")
+                    && let Some(previews) = val["preview_images"].as_array()
+                {
+                    let refs: Vec<MouseImageRef> = previews
+                        .iter()
+                        .filter_map(|p| {
+                            let sha = p["sha256"].as_str()?.to_owned();
+                            let ext = match p["ext"].as_str() {
+                                Some("jpg" | "jpeg") => "jpg",
+                                _ => "png",
+                            };
+                            let path = p["path"].as_str().unwrap_or("preview");
+                            Some(MouseImageRef {
+                                sha256: Some(sha),
+                                ext,
+                                label: format!("Scratch: {path}"),
+                                fallback_snapshot: false,
+                            })
+                        })
+                        .collect();
+                    if !refs.is_empty() {
+                        return Some(StreamHook::AttachMouseImages(refs));
+                    }
+                }
                 if self.preset == ChatPreset::Mouse {
+                    if ok
+                        && tool_name.as_deref() == Some("set_display")
+                        && let Some(sha) = val["oled_preview_sha256"].as_str()
+                    {
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext: "png",
+                            label: "OLED bitmap (128×32)".into(),
+                            fallback_snapshot: false,
+                        }]));
+                    }
                     if tool_name.as_deref() == Some("memory")
                         && val["pending_confirmation"] == true
                         && let Some(card) = build_mouse_memory_proposal(
@@ -1938,12 +2051,63 @@ fn summarize_tool_result(val: &Value) -> String {
             if count == 1 { "y" } else { "ies" }
         );
     }
+    if val
+        .get("runtime")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.starts_with("scratchpad-"))
+    {
+        if val["timed_out"] == true {
+            return "python · timed out".into();
+        }
+        let code = val["exit_code"].as_i64().unwrap_or(-1);
+        let ms = val["duration_ms"].as_u64().unwrap_or(0);
+        let mut s = format!("python · exit {code} · {ms} ms");
+        if let Some(previews) = val["preview_images"].as_array()
+            && !previews.is_empty()
+        {
+            s.push_str(&format!(" · {} preview(s)", previews.len()));
+        } else if let Some(files) = val["files"].as_array()
+            && !files.is_empty()
+        {
+            s.push_str(&format!(" · {} file(s)", files.len()));
+        }
+        return s;
+    }
+    if let Some(root) = val["root"].as_str()
+        && matches!(root, "scratch" | "in")
+        && let Some(action) = val["action"].as_str()
+    {
+        return match action {
+            "list" => {
+                let count = val["count"].as_u64().unwrap_or(0);
+                let total = val["total_bytes"].as_u64().unwrap_or(0);
+                format!("/{root}: {count} file(s) ({total} B)")
+            }
+            "read" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                let bytes = val["bytes"].as_u64().unwrap_or(0);
+                format!("read /{root}/{path} ({bytes} B)")
+            }
+            "write" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                let bytes = val["bytes_written"].as_u64().unwrap_or(0);
+                format!("wrote /scratch/{path} ({bytes} B)")
+            }
+            "delete" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                format!("deleted /scratch/{path}")
+            }
+            _ => format!("/{root} {action}"),
+        };
+    }
     let mut parts = Vec::new();
     if val.get("oled").is_some() || val.get("leds").is_some() {
         let mut bits = Vec::new();
         if let Some(oled) = val.get("oled") {
             if oled["cleared"] == true {
                 bits.push("OLED cleared".into());
+            } else if oled["custom_bitmap"] == true || val.get("bitmap").is_some() {
+                bits.push("OLED (128×32 bitmap)".into());
             } else if let Some(mood) = oled["mood"].as_str() {
                 bits.push(format!("OLED ({mood})"));
             } else {
@@ -2282,6 +2446,124 @@ fn append_mouse_args(
     }
 }
 
+fn append_scratch_args(cmd: &mut Command, cfg: &RunnerConfig, session_dir: &Path) {
+    if cfg.preset == ChatPreset::Mouse {
+        return;
+    }
+    let has_scratch = cfg.extra_args.iter().any(|a| a == "--scratchpad");
+    let has_dir = cfg
+        .extra_args
+        .iter()
+        .any(|a| a == "--scratch-dir" || a.starts_with("--scratch-dir="));
+    if has_scratch && !has_dir {
+        cmd.arg("--scratch-dir").arg(session_dir.join("scratchpad"));
+    }
+}
+
+fn collect_scratch_entries(dir: &Path) -> Vec<ScratchFileView> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<ScratchFileView>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if meta.file_type().is_dir() {
+                walk(&path, &rel, out);
+            } else if meta.file_type().is_file() {
+                out.push(ScratchFileView {
+                    path: rel,
+                    bytes: meta.len(),
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, "", &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn read_scratch_preview(work_dir: &Path, rel: &str) -> String {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return "Invalid scratch file path.".into();
+    }
+    let mut cur = work_dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => return "File unavailable.".into(),
+        }
+    }
+    const MAX_PREVIEW: usize = 16 * 1024;
+    let Ok(mut file) = fs::File::open(&cur) else {
+        return "Unable to open file.".into();
+    };
+    let mut buf = Vec::new();
+    if std::io::Read::by_ref(&mut file)
+        .take((MAX_PREVIEW + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return "Unable to read file.".into();
+    }
+    let truncated = buf.len() > MAX_PREVIEW;
+    if truncated {
+        buf.truncate(MAX_PREVIEW);
+    }
+    match String::from_utf8(buf) {
+        Ok(mut text) => {
+            if truncated {
+                text.push_str("\n… (truncated at 16 KiB)");
+            }
+            text
+        }
+        Err(err) => format!("Binary file ({} B previewed).", err.into_bytes().len()),
+    }
+}
+
+fn clear_scratch_work_dir(work_dir: &Path) -> io::Result<()> {
+    if !work_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(work_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn find_recovered_session_dir(stderr: &str, staging_dir: &Path) -> Option<PathBuf> {
     for line in stderr.lines() {
         if let Some(rest) = line.trim().strip_prefix("Session:") {
@@ -2333,6 +2615,7 @@ fn recover_playtime_session(
         .arg(src_dir)
         .arg("--acknowledge-uncertain-tools");
     append_mouse_args(&mut cmd, cfg, motion_mode, notes_path, memory_path);
+    append_scratch_args(&mut cmd, cfg, session_dir);
     for extra in &cfg.extra_args {
         cmd.arg(extra);
     }
@@ -2519,6 +2802,7 @@ fn run_playtime_chat_turn(
         &notes_path,
         memory_path.as_deref(),
     );
+    append_scratch_args(&mut cmd, &cfg, &session_dir);
 
     for extra in &cfg.extra_args {
         cmd.arg(extra);
@@ -4191,5 +4475,127 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             "Checking pose after compaction."
         );
         assert_eq!(reducer.usage.context_input_tokens, Some(21_000));
+    }
+
+    #[test]
+    fn scratch_run_and_set_display_bitmap_attach_inline_previews_and_summaries() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-scratch".into(),
+                prompt: "Draw an icon and show it on the OLED".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            Some(131_072),
+            75,
+        );
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"scratch_run","arguments":{"code":"print(1)","preview_images":["art.png"]}}}}}}"#
+            )
+            .is_none());
+        let hook = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"runtime":"scratchpad-bwrap-python-v1","exit_code":0,"duration_ms":48,"stdout":"ok\n","stderr":"","files":[{"path":"art.png","bytes":210}],"preview_images":[{"path":"art.png","width":128,"height":32,"bytes":210,"ext":"png","sha256":"11223344"}]}}}"#,
+        );
+        assert_eq!(
+            hook,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("11223344".into()),
+                ext: "png",
+                label: "Scratch: art.png".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[0].summary.as_deref(),
+            Some("python · exit 0 · 48 ms · 1 preview(s)")
+        );
+
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"set_display","arguments":{"bitmap_file":"art.png"}}}}}}"#
+            )
+            .is_none());
+        let hook2 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"oled":{"custom_bitmap":true},"bitmap":{"width":128,"height":32},"oled_preview_sha256":"55667788"}}}"#,
+        );
+        assert_eq!(
+            hook2,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("55667788".into()),
+                ext: "png",
+                label: "OLED bitmap (128×32)".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[1].summary.as_deref(),
+            Some("OLED (128×32 bitmap)")
+        );
+    }
+
+    #[test]
+    fn scratch_commands_list_preview_and_clear_session_work_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-scratch-cmds-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some("http://127.0.0.1:7421".into()),
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        let sid = runner.selected_session.clone().expect("selected session");
+        let root = runner.session_scratch_root(&sid).expect("scratch root");
+        fs::create_dir_all(root.join("work")).unwrap();
+        fs::create_dir_all(root.join("in")).unwrap();
+        fs::write(root.join("work/draw.py"), "print('hi')\n").unwrap();
+        fs::write(root.join("in/vitals.json"), "{}").unwrap();
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::ReadScratchFile {
+                session_id: sid.clone(),
+                path: "draw.py".into(),
+            },
+        );
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ScratchUpdated(s)
+                if s.files.len() == 1
+                    && s.input_files.len() == 1
+                    && s.preview_path.as_deref() == Some("draw.py")
+                    && s.preview_content.as_deref() == Some("print('hi')\n")
+        )));
+
+        runner.dispatch(&ctx, ChatCommand::ClearScratch { session_id: sid });
+        let events = runner.poll(&ctx);
+        assert!(!root.join("work/draw.py").exists());
+        assert!(
+            root.join("in/vitals.json").exists(),
+            "clear must preserve /in"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ScratchUpdated(s) if s.files.is_empty() && s.input_files.len() == 1
+        )));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

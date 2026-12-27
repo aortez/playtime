@@ -129,6 +129,8 @@ pub struct MouseWorkspace {
     allow_motion: bool,
     notes_path: PathBuf,
     memory_path: Option<PathBuf>,
+    scratchpad: Option<crate::scratchpad::Scratchpad>,
+    scratchpad_enabled: bool,
     oled_supported: bool,
     motion_dispatched: bool,
     mission: String,
@@ -212,6 +214,8 @@ impl MouseWorkspace {
             allow_motion,
             notes_path,
             memory_path: None,
+            scratchpad: None,
+            scratchpad_enabled: false,
             oled_supported: false,
             motion_dispatched: false,
             mission: String::new(),
@@ -223,6 +227,31 @@ impl MouseWorkspace {
     pub fn with_memory_file(mut self, memory_path: Option<PathBuf>) -> Self {
         self.memory_path = memory_path;
         self
+    }
+
+    pub fn with_scratchpad(mut self, scratchpad: Option<crate::scratchpad::Scratchpad>) -> Self {
+        self.scratchpad_enabled = scratchpad.is_some();
+        self.scratchpad = scratchpad;
+        self
+    }
+
+    /// Record scratchpad availability for fingerprint/inventory matching during
+    /// read-only session listing without creating scratch directories on disk.
+    pub fn with_scratchpad_enabled(mut self, enabled: bool) -> Self {
+        self.scratchpad_enabled = enabled;
+        self
+    }
+
+    pub(super) fn publish_scratch_bytes(&self, rel: &str, bytes: &[u8]) {
+        if let Some(scratch) = &self.scratchpad {
+            let _ = scratch.publish_input_bytes(rel, bytes);
+        }
+    }
+
+    pub(super) fn publish_scratch_json(&self, rel: &str, value: &Value) {
+        if let Some(scratch) = &self.scratchpad {
+            let _ = scratch.publish_input_json(rel, value);
+        }
     }
 
     pub fn set_mission(&mut self, prompt: &str) {
@@ -262,8 +291,13 @@ impl MouseWorkspace {
             }
             MouseTarget::Simulated(_) => "Simulated Mouse rover.".into(),
         };
+        let scratch_hint = if self.scratchpad_enabled {
+            " Sandboxed Python 3 scratchpad enabled (/scratch RW, /in RO sensor snapshots)."
+        } else {
+            ""
+        };
         format!(
-            "{mode} Operator toggles motion_armed live; call get_vitals before wheel moves. Notes: {}.",
+            "{mode} Operator toggles motion_armed live; call get_vitals before wheel moves. Notes: {}.{scratch_hint}",
             self.notes_path.display()
         )
     }
@@ -650,6 +684,7 @@ impl MouseWorkspace {
                 if include_terrain {
                     match self.live_get_json("/terrain", deadline, cancel).await {
                         Ok(terrain) => {
+                            self.publish_scratch_json("terrain.json", &terrain);
                             out["front_terrain"] = compact_terrain_telemetry(&terrain);
                         }
                         Err(err) => {
@@ -660,6 +695,7 @@ impl MouseWorkspace {
                         }
                     }
                 }
+                self.publish_scratch_json("vitals.json", &out);
                 Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
@@ -668,7 +704,7 @@ impl MouseWorkspace {
                 } else {
                     "discharging"
                 };
-                Ok(json!({
+                let out = json!({
                     "ok": true,
                     "source": "simulated",
                     "battery_v": sim.battery_v,
@@ -694,7 +730,9 @@ impl MouseWorkspace {
                     "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
-                }))
+                });
+                self.publish_scratch_json("vitals.json", &out);
+                Ok(out)
             }
             _ => Err("inconsistent mouse workspace state".into()),
         }
@@ -872,6 +910,8 @@ impl MouseWorkspace {
                 if let Some(clr) = forward_clearance_m {
                     meta["forward_clearance_m"] = json!(clr);
                 }
+                self.publish_scratch_bytes("latest_camera.jpg", &jpeg);
+                self.publish_scratch_json("latest_camera.json", &meta);
                 Ok((meta, img))
             }
             MouseTarget::Simulated(_) => {
@@ -930,6 +970,8 @@ impl MouseWorkspace {
                 let png_copy = png.clone();
                 sim.frames.push(sim::Exposure { id, frame, png });
                 self.save_tool_image(&img.sha256, "png", &png_copy);
+                self.publish_scratch_bytes("latest_camera.png", &png_copy);
+                self.publish_scratch_json("latest_camera.json", &meta);
                 Ok((meta, img))
             }
         }
@@ -1045,6 +1087,13 @@ impl MouseWorkspace {
                 .tool_set_display(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "scratch_run" | "scratch_files" => match self.scratchpad.as_mut() {
+                Some(scratch) => Ok(scratch.execute_tool(request, deadline, cancel).await),
+                None => Ok(Outcome::Tool(json!({
+                    "ok": false,
+                    "error": "scratchpad is disabled for this session",
+                }))),
+            },
             "step" => self
                 .tool_step(&request.arguments, deadline, cancel)
                 .await
@@ -1209,23 +1258,28 @@ impl MouseWorkspace {
                 if let Some(world) = status.get("world").filter(|v| v.is_object()) {
                     out["world"] = world.clone();
                 }
+                self.publish_scratch_json("map_state.json", &out);
                 Ok(out)
             }
-            (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
-                "ok": true,
-                "source": "simulated",
-                "pose": sim.pose,
-                "lidar": {
-                    "forward_clearance_m": sim.forward_clearance_m,
-                    "forward_coverage_ok": true,
-                    "reflex_veto": sim.forward_clearance_m < 0.25,
-                },
-                "camera_mount": sim.camera_mount,
-                "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
-                "steps_executed": sim.steps_executed,
-                "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
-                "trail_summary": spatial::summarize_trail(&sim.trail, &[], false),
-            })),
+            (MouseTarget::Simulated(_), Some(sim)) => {
+                let out = json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "pose": sim.pose,
+                    "lidar": {
+                        "forward_clearance_m": sim.forward_clearance_m,
+                        "forward_coverage_ok": true,
+                        "reflex_veto": sim.forward_clearance_m < 0.25,
+                    },
+                    "camera_mount": sim.camera_mount,
+                    "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
+                    "steps_executed": sim.steps_executed,
+                    "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
+                    "trail_summary": spatial::summarize_trail(&sim.trail, &[], false),
+                });
+                self.publish_scratch_json("map_state.json", &out);
+                Ok(out)
+            }
             _ => Err("inconsistent mouse workspace state".into()),
         }
     }
@@ -1371,6 +1425,55 @@ impl MouseWorkspace {
                 oled_body.insert(key.into(), v.clone());
             }
         }
+        let mut bitmap_meta: Option<Value> = None;
+        let mut oled_preview_sha: Option<String> = None;
+        if let Some(bitmap_file) = args.get("bitmap_file").and_then(Value::as_str) {
+            if oled_body.contains_key("text")
+                || oled_body.contains_key("lines")
+                || oled_body.contains_key("mood")
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "set_display bitmap_file cannot be combined with text, lines, or mood",
+                }));
+            }
+            let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+            let Some(scratch) = self.scratchpad.as_ref() else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "bitmap_file requires an active session scratchpad",
+                }));
+            };
+            let raw = match scratch
+                .read_work_file_bytes(bitmap_file, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("failed to read /scratch/{bitmap_file}: {err}"),
+                    }));
+                }
+            };
+            let (fb, meta) = match encode_oled_framebuffer(&raw, bitmap_file, invert) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                    }));
+                }
+            };
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(fb);
+            oled_body.insert("bitmap_b64".into(), json!(b64));
+            if let Ok(preview_png) = render_oled_preview_png(&fb) {
+                let sha = sha256_hex(&preview_png);
+                self.save_tool_image(&sha, "png", &preview_png);
+                oled_preview_sha = Some(sha);
+            }
+            bitmap_meta = Some(meta);
+        }
         let has_oled = !oled_body.is_empty();
         if has_oled {
             oled_body.insert("source".into(), json!("llm"));
@@ -1388,7 +1491,7 @@ impl MouseWorkspace {
         if !has_oled && !has_led {
             return Ok(json!({
                 "ok": false,
-                "error": "set_display requires at least one of text, lines, mood, led_chassis, or led_head",
+                "error": "set_display requires at least one of text, lines, mood, bitmap_file, led_chassis, or led_head",
             }));
         }
 
@@ -1405,7 +1508,13 @@ impl MouseWorkspace {
                         )
                         .await
                     {
-                        Ok(resp) => out["oled"] = resp,
+                        Ok(mut resp) => {
+                            if let Some(obj) = resp.as_object_mut() {
+                                // Avoid echoing 700+ chars of raw framebuffer base64 back into LLM context.
+                                obj.remove("bitmap_b64");
+                            }
+                            out["oled"] = resp;
+                        }
                         Err(err) => {
                             return Ok(json!({
                                 "ok": false,
@@ -1413,6 +1522,12 @@ impl MouseWorkspace {
                             }));
                         }
                     }
+                }
+                if let Some(meta) = bitmap_meta {
+                    out["bitmap"] = meta;
+                }
+                if let Some(sha) = oled_preview_sha {
+                    out["oled_preview_sha256"] = json!(sha);
                 }
                 if has_led {
                     match self
@@ -1433,7 +1548,17 @@ impl MouseWorkspace {
             MouseTarget::Simulated(_) => {
                 let mut out = json!({"ok": true, "source": "simulated"});
                 if has_oled {
-                    out["oled"] = Value::Object(oled_body);
+                    let mut sim_oled = oled_body;
+                    if sim_oled.remove("bitmap_b64").is_some() {
+                        sim_oled.insert("custom_bitmap".into(), json!(true));
+                    }
+                    out["oled"] = Value::Object(sim_oled);
+                }
+                if let Some(meta) = bitmap_meta {
+                    out["bitmap"] = meta;
+                }
+                if let Some(sha) = oled_preview_sha {
+                    out["oled_preview_sha256"] = json!(sha);
                 }
                 if has_led {
                     out["leds"] = Value::Object(led_body);
@@ -1569,6 +1694,131 @@ fn normalize_rover_url(raw: &str) -> Result<String> {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+const OLED_W: u32 = 128;
+const OLED_H: u32 = 32;
+const OLED_BYTES: usize = 512;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Convert a `/scratch` image (PNG/JPEG/BMP/GIF) or raw 512-byte SSD1306
+/// page-major framebuffer into the 512-byte framebuffer expected by `moused /oled`.
+fn encode_oled_framebuffer(
+    raw: &[u8],
+    rel: &str,
+    invert: bool,
+) -> Result<([u8; OLED_BYTES], Value)> {
+    if let Ok(img) = image::load_from_memory(raw) {
+        let orig_w = img.width();
+        let orig_h = img.height();
+        let resized = orig_w != OLED_W || orig_h != OLED_H;
+        let fitted = if resized {
+            let filter = if orig_w.is_multiple_of(OLED_W) && orig_h.is_multiple_of(OLED_H) {
+                image::imageops::FilterType::Nearest
+            } else {
+                image::imageops::FilterType::Triangle
+            };
+            img.resize_exact(OLED_W, OLED_H, filter)
+        } else {
+            img
+        };
+        let gray = fitted.to_luma8();
+        let mut fb = [0u8; OLED_BYTES];
+        let mut lit_pixels = 0u32;
+        for y in 0..OLED_H {
+            for x in 0..OLED_W {
+                let on = (gray.get_pixel(x, y)[0] >= 128) ^ invert;
+                if on {
+                    fb[((y >> 3) * OLED_W + x) as usize] |= 1u8 << (y & 7);
+                    lit_pixels += 1;
+                }
+            }
+        }
+        let mut meta = json!({
+            "file": rel,
+            "format": "image",
+            "source_width": orig_w,
+            "source_height": orig_h,
+            "width": OLED_W,
+            "height": OLED_H,
+            "lit_pixels": lit_pixels,
+            "inverted": invert,
+        });
+        if resized {
+            meta["resized"] = json!(true);
+        }
+        return Ok((fb, meta));
+    }
+    if raw.len() == OLED_BYTES {
+        let mut fb = [0u8; OLED_BYTES];
+        let mut lit_pixels = 0u32;
+        for (dst, &src) in fb.iter_mut().zip(raw.iter()) {
+            let b = if invert { !src } else { src };
+            *dst = b;
+            lit_pixels += b.count_ones();
+        }
+        return Ok((
+            fb,
+            json!({
+                "file": rel,
+                "format": "raw_ssd1306",
+                "width": OLED_W,
+                "height": OLED_H,
+                "lit_pixels": lit_pixels,
+                "inverted": invert,
+            }),
+        ));
+    }
+    Err(format!(
+        "{rel} must be a PNG/JPEG/BMP image or a raw 512-byte SSD1306 framebuffer ({} B)",
+        raw.len()
+    )
+    .into())
+}
+
+/// Render a crisp 4x upscaled preview PNG (520x136 with dark bezel) of a
+/// 128x32 SSD1306 framebuffer for inline chat display.
+fn render_oled_preview_png(fb: &[u8; OLED_BYTES]) -> Result<Vec<u8>> {
+    const SCALE: u32 = 4;
+    const PAD: u32 = 4;
+    let out_w = OLED_W * SCALE + PAD * 2;
+    let out_h = OLED_H * SCALE + PAD * 2;
+    let mut img = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([7, 11, 18]));
+    let border = image::Rgb([32, 46, 68]);
+    for x in (PAD - 1)..=(out_w - PAD) {
+        img.put_pixel(x, PAD - 1, border);
+        img.put_pixel(x, out_h - PAD, border);
+    }
+    for y in (PAD - 1)..=(out_h - PAD) {
+        img.put_pixel(PAD - 1, y, border);
+        img.put_pixel(out_w - PAD, y, border);
+    }
+    let lit = image::Rgb([232, 244, 255]);
+    let off = image::Rgb([12, 19, 32]);
+    for y in 0..OLED_H {
+        for x in 0..OLED_W {
+            let on = (fb[((y >> 3) * OLED_W + x) as usize] >> (y & 7)) & 1 != 0;
+            let px = if on { lit } else { off };
+            let bx = PAD + x * SCALE;
+            let by = PAD + y * SCALE;
+            for dy in 0..SCALE {
+                for dx in 0..SCALE {
+                    img.put_pixel(bx + dx, by + dy, px);
+                }
+            }
+        }
+    }
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
 }
 
 fn round2(v: f64) -> f64 {
@@ -2329,6 +2579,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
@@ -2487,6 +2738,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
@@ -2592,6 +2844,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
