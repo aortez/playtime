@@ -44,6 +44,23 @@ pub trait Effects: Send + 'static {
     ) -> Outcome;
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String>;
 }
+
+#[async_trait::async_trait]
+impl<E: Effects> Effects for Box<E> {
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        deadline: Instant,
+        cancel: CancellationToken,
+        chunks: mpsc::Sender<Value>,
+    ) -> Outcome {
+        (**self).execute(effect, deadline, cancel, chunks).await
+    }
+
+    async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        (**self).cleanup(deadline).await
+    }
+}
 /// Per-turn wall-clock attribution across inference, tool execution, zero-token
 /// helper waits, cleanup, and harness overhead.
 ///

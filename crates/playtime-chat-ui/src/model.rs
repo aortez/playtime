@@ -27,6 +27,7 @@ pub struct ChatConfigView {
     pub emergency_stop_available: bool,
     pub notes_available: bool,
     pub memory_available: bool,
+    pub scratch_available: bool,
 }
 
 impl Default for ChatConfigView {
@@ -46,8 +47,27 @@ impl Default for ChatConfigView {
             emergency_stop_available: false,
             notes_available: false,
             memory_available: false,
+            scratch_available: false,
         }
     }
+}
+
+/// One file entry inside a session's scratchpad (`/scratch` or `/in`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchFileView {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Snapshot of a session's sandboxed scratchpad files and optional text preview.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScratchSnapshot {
+    pub session_id: String,
+    pub files: Vec<ScratchFileView>,
+    pub input_files: Vec<ScratchFileView>,
+    pub total_bytes: u64,
+    pub preview_path: Option<String>,
+    pub preview_content: Option<String>,
 }
 
 /// Compact summary row shown in the session selector dropdown.

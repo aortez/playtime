@@ -247,6 +247,7 @@ mod tests {
                 sampling_seed: 7,
                 limits,
                 workshop: Some(workshop),
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 schema_version: 1,

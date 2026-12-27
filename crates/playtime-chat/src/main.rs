@@ -116,6 +116,16 @@ struct Args {
     /// Durable cross-session JSON memory file for --preset mouse (read-only by tools; changes are confirm-gated).
     #[arg(long)]
     memory_file: Option<PathBuf>,
+    /// Enable the per-session sandboxed Python 3 scratchpad (`scratch_run`, `scratch_files`).
+    /// Enabled automatically for `--preset mouse` unless `--no-scratchpad` is passed.
+    #[arg(long, conflicts_with = "no_scratchpad")]
+    scratchpad: bool,
+    /// Disable the per-session sandboxed Python 3 scratchpad (for `--preset mouse`).
+    #[arg(long)]
+    no_scratchpad: bool,
+    /// Explicit per-session scratchpad root directory (default: `<notes_dir>/scratchpad` or `<session>/scratchpad`).
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     /// Private state outside the workspace (default: ~/.local/state/playtime-chat).
@@ -181,6 +191,14 @@ struct Args {
     #[arg(long, default_value_t = 16384)]
     output_bytes: u32,
 }
+fn scratchpad_enabled(args: &Args) -> bool {
+    if args.no_scratchpad {
+        false
+    } else {
+        args.scratchpad || args.preset == Preset::Mouse
+    }
+}
+
 fn config(
     args: &Args,
     lock: &ModelLock,
@@ -198,8 +216,11 @@ fn config(
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
     )?;
+    let use_scratchpad = scratchpad_enabled(args);
     let config = ConversationConfig {
-        schema_version: if matches!(args.preset, Preset::CodingHost | Preset::Mouse) {
+        schema_version: if matches!(args.preset, Preset::CodingHost | Preset::Mouse)
+            || use_scratchpad
+        {
             2
         } else {
             1
@@ -260,6 +281,7 @@ fn config(
                     })
                 })
                 .transpose()?,
+            scratchpad: use_scratchpad,
         },
         compaction: CompactionSettings {
             allow_finish_run: false,
@@ -468,6 +490,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
     let mut directory = None;
     let mut host = None;
     let mut mouse = None;
+    let mut standalone_scratchpad = None;
+    let use_scratchpad = scratchpad_enabled(&args);
     let root;
     if args.preset == Preset::CodingHost {
         let output_bytes = args.output_bytes;
@@ -496,9 +520,33 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ..Default::default()
             })
         };
-        let workspace =
-            playtime_chat::mouse::MouseWorkspace::open(target, args.allow_motion, notes_path)?
-                .with_memory_file(args.memory_file.clone());
+        let mut workspace = playtime_chat::mouse::MouseWorkspace::open(
+            target,
+            args.allow_motion,
+            notes_path.clone(),
+        )?
+        .with_memory_file(args.memory_file.clone());
+        if use_scratchpad {
+            if local_selection {
+                workspace = workspace.with_scratchpad_enabled(true);
+            } else {
+                let scratch_root = args.scratch_dir.clone().unwrap_or_else(|| {
+                    notes_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(&session_path)
+                        .join("scratchpad")
+                });
+                let preview_dir = notes_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("tool-images"));
+                let scratch = playtime_chat::scratchpad::Scratchpad::open(
+                    playtime_chat::scratchpad::ScratchpadConfig::new(scratch_root, preview_dir),
+                )?;
+                workspace = workspace.with_scratchpad(Some(scratch));
+            }
+        }
         root = PathBuf::from(workspace.target_label());
         mouse = Some(Arc::new(Mutex::new(workspace)));
     } else {
@@ -508,6 +556,23 @@ async fn main_run(mut args: Args) -> Result<i32> {
         .await??;
         root = opened.root().path().to_owned();
         directory = Some(Arc::new(opened));
+    }
+    if use_scratchpad && args.preset != Preset::Mouse && !local_selection {
+        let scratch_root = args
+            .scratch_dir
+            .clone()
+            .unwrap_or_else(|| session_path.join("scratchpad"));
+        let preview_dir = Some(
+            scratch_root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&session_path)
+                .join("tool-images"),
+        );
+        let scratch = playtime_chat::scratchpad::Scratchpad::open(
+            playtime_chat::scratchpad::ScratchpadConfig::new(scratch_root, preview_dir),
+        )?;
+        standalone_scratchpad = Some(Arc::new(Mutex::new(scratch)));
     }
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&args.model_lock)?)?;
     let uses_docker = args.preset == Preset::Workshop;
@@ -532,7 +597,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
         pids: 256,
         seed: 1042,
     });
-    let (binding, inventory) = if let Some(host) = &host {
+    let (binding, mut inventory) = if let Some(host) = &host {
         let workspace = host.lock().await;
         (workspace.binding(), workspace.inventory())
     } else if let Some(mouse) = &mouse {
@@ -544,6 +609,11 @@ async fn main_run(mut args: Args) -> Result<i32> {
             playtime_chat::environment::inventory(&image, &root)?,
         )
     };
+    if use_scratchpad && args.preset != Preset::Mouse {
+        inventory.push_str(
+            " Sandboxed Python 3 scratchpad enabled (`scratch_run`, `scratch_files`; /scratch RW, /in RO; no network).",
+        );
+    }
     let config = config(&args, &lock, &binding, inventory, limits.as_ref())?;
     let earlier = lock.earlier_fingerprint()?;
     let overrides = explicit_limits(&args)?;
@@ -776,6 +846,14 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 return_overhead: Duration::from_secs(1),
             }))
             };
+            let effects = if let Some(scratch) = &standalone_scratchpad {
+                ChatEffects::Scratchpad(playtime_chat::scratchpad::ScratchpadEffects {
+                    inner: Box::new(effects),
+                    scratchpad: scratch.clone(),
+                })
+            } else {
+                effects
+            };
             let effects = Arc::new(Mutex::new(effects));
             let (tx, mut rx) = runtime::events();
             let cancel = shutdown.child_token();
@@ -936,6 +1014,7 @@ enum ChatEffects {
     Docker(Box<NativeEffects>),
     Host(playtime_chat::host::HostEffects<ModelEffects>),
     Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
+    Scratchpad(playtime_chat::scratchpad::ScratchpadEffects<Box<ChatEffects>>),
 }
 #[async_trait::async_trait]
 impl Effects for ChatEffects {
@@ -950,6 +1029,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Host(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Scratchpad(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
     }
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
@@ -957,6 +1037,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.cleanup(deadline).await,
             Self::Host(e) => e.cleanup(deadline).await,
             Self::Mouse(e) => e.cleanup(deadline).await,
+            Self::Scratchpad(e) => e.cleanup(deadline).await,
         }
     }
 }
