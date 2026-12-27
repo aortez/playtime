@@ -5,6 +5,8 @@
 //! and cancellation via `rustix::process::kill_process_group`).
 
 use crate::{
+    autonomy::{BehaviorConfig, MissionSnapshot, MissionState, MissionStatus, StepDecision},
+    journal::{JournalSnapshot, JournalStore},
     memory::{
         DurableMemoryStore, build_snapshot, compose_prompt_with_memory,
         fixtures_dir_for_memory_file, load_fixture_entries, save_custom_fixture,
@@ -399,6 +401,8 @@ impl PlaytimeRunner {
             notes_available: self.config.preset == ChatPreset::Mouse,
             memory_available: self.config.preset == ChatPreset::Mouse,
             scratch_available: self.scratchpad_enabled(),
+            journal_available: true,
+            behaviors_available: self.config.preset == ChatPreset::Mouse,
         }
     }
 
@@ -633,6 +637,48 @@ impl PlaytimeRunner {
             }));
     }
 
+    fn session_journal_dir(&self, sid: &str) -> PathBuf {
+        self.session_dir(sid).join("journal")
+    }
+
+    fn push_journal_event(&mut self, sid: &str) {
+        let dir = self.session_journal_dir(sid);
+        let store = JournalStore::load(&dir);
+        let journal_dir = dir.is_dir().then(|| dir.display().to_string());
+        self.pending_events
+            .push(ChatEvent::JournalUpdated(JournalSnapshot {
+                session_id: sid.to_owned(),
+                journal_dir,
+                entries: store.entries,
+            }));
+    }
+
+    fn push_mission_event(&mut self, sid: &str) {
+        let dir = self.session_journal_dir(sid);
+        let snap = MissionState::load(&dir)
+            .map(|m| m.snapshot(sid))
+            .unwrap_or_else(|| MissionSnapshot {
+                session_id: sid.to_owned(),
+                ..Default::default()
+            });
+        self.pending_events.push(ChatEvent::MissionUpdated(snap));
+    }
+
+    fn stop_active_mission_if_any(&mut self, sid: &str, note: &str) {
+        let jdir = self.session_journal_dir(sid);
+        if let Some(mut mission) = MissionState::load(&jdir)
+            && matches!(
+                mission.status,
+                MissionStatus::Running | MissionStatus::Paused | MissionStatus::WaitingConfirmation
+            )
+        {
+            mission.status = MissionStatus::Stopped;
+            mission.last_note = Some(note.to_owned());
+            let _ = mission.save(&jdir);
+            self.push_mission_event(sid);
+        }
+    }
+
     fn push_history_event(&mut self, sid: &str) {
         let Some(meta) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
             return;
@@ -657,6 +703,8 @@ impl PlaytimeRunner {
         });
         self.push_notes_event(sid);
         self.push_scratch_event(sid, None, None);
+        self.push_journal_event(sid);
+        self.push_mission_event(sid);
     }
 
     fn seed_demo_session(&mut self) {
@@ -1135,7 +1183,7 @@ impl Drop for PlaytimeRunner {
 }
 
 impl ChatBackend for PlaytimeRunner {
-    fn poll(&mut self, _ctx: &egui::Context) -> Vec<ChatEvent> {
+    fn poll(&mut self, ctx: &egui::Context) -> Vec<ChatEvent> {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 WorkerMsg::HoldReady { resolved, hold } => {
@@ -1192,6 +1240,7 @@ impl ChatBackend for PlaytimeRunner {
                             &serde_json::to_vec_pretty(&snapshot).unwrap_or_default(),
                         );
                     }
+                    let finished_turn = turn.clone();
                     self.push_sessions_event();
                     self.pending_events.push(ChatEvent::TurnFinished {
                         session_id: session_id.clone(),
@@ -1200,17 +1249,53 @@ impl ChatBackend for PlaytimeRunner {
                     });
                     self.push_notes_event(&session_id);
                     self.push_scratch_event(&session_id, None, None);
+
+                    // Advance active autonomous mission cleanly between bounded phase turns.
+                    let jdir = self.session_journal_dir(&session_id);
+                    if let Some(mut mission) = MissionState::load(&jdir)
+                        && mission.status == MissionStatus::Running
+                    {
+                        let scratch_work = self
+                            .session_scratch_root(&session_id)
+                            .map(|r| r.join("work"));
+                        let mut journal = JournalStore::load(&jdir);
+                        let decision = mission.advance_after_turn(
+                            &finished_turn,
+                            self.motion_mode,
+                            &jdir,
+                            scratch_work.as_deref(),
+                            &mut journal,
+                        );
+                        self.push_journal_event(&session_id);
+                        self.push_mission_event(&session_id);
+                        if let StepDecision::ContinueWithPrompt(next_prompt) = decision {
+                            self.start_turn(ctx, Some(session_id.clone()), next_prompt);
+                        }
+                    }
                 }
                 WorkerMsg::ProposalStatus {
                     session_id,
                     turn_id,
                     card,
                 } => {
+                    let completed = card.status == ProposalStatus::Completed;
                     self.pending_events.push(ChatEvent::ProposalUpdated {
-                        session_id,
+                        session_id: session_id.clone(),
                         turn_id,
                         card,
                     });
+                    if completed {
+                        let jdir = self.session_journal_dir(&session_id);
+                        if let Some(mut mission) = MissionState::load(&jdir)
+                            && mission.status == MissionStatus::WaitingConfirmation
+                        {
+                            mission.last_note = Some(
+                                "Confirmed move ran — click Resume to continue behavior".into(),
+                            );
+                            let _ = mission.save(&jdir);
+                            self.push_mission_event(&session_id);
+                        }
+                    }
                 }
                 WorkerMsg::EmergencyStopResult(res) => match res {
                     Ok(msg) => {
@@ -1261,10 +1346,11 @@ impl ChatBackend for PlaytimeRunner {
             ChatCommand::SendPrompt { session_id, prompt } => {
                 self.start_turn(ctx, session_id, prompt);
             }
-            ChatCommand::StopTurn { .. } => {
+            ChatCommand::StopTurn { session_id, .. } => {
                 if let Some(turn) = &self.active_turn {
                     turn.cancel.store(true, Ordering::Release);
                 }
+                self.stop_active_mission_if_any(&session_id, "Stopped by operator");
             }
             ChatCommand::RecoverSession { session_id } => {
                 if self.active_turn.is_none() {
@@ -1304,6 +1390,9 @@ impl ChatBackend for PlaytimeRunner {
                 self.handle_proposal_discard(&session_id, &turn_id, &card_id);
             }
             ChatCommand::EmergencyStopRover => {
+                if let Some(sid) = self.selected_session.clone() {
+                    self.stop_active_mission_if_any(&sid, "Halted via STOP Rover");
+                }
                 self.trigger_emergency_stop(ctx);
             }
             ChatCommand::SaveNotes {
@@ -1520,6 +1609,118 @@ impl ChatBackend for PlaytimeRunner {
                             self.pending_events.push(ChatEvent::Error(Some(err)));
                         }
                     }
+                }
+            }
+            ChatCommand::StartBehavior {
+                session_id,
+                behavior,
+                max_stops,
+                return_home,
+            } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let sid = match session_id.or_else(|| self.selected_session.clone()) {
+                    Some(existing) if self.sessions.iter().any(|s| s.id == existing) => existing,
+                    _ => {
+                        let mode =
+                            (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                        match self.create_session(mode) {
+                            Ok(meta) => {
+                                let id = meta.id;
+                                self.push_sessions_event();
+                                self.push_history_event(&id);
+                                id
+                            }
+                            Err(err) => {
+                                self.pending_events.push(ChatEvent::Error(Some(format!(
+                                    "create session failed: {err}"
+                                ))));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let jdir = self.session_journal_dir(&sid);
+                let cfg = BehaviorConfig {
+                    max_stops: max_stops.clamp(1, 8),
+                    return_home,
+                    ..Default::default()
+                };
+                let mission = MissionState::start(behavior, cfg);
+                let prompt = mission.build_phase_prompt(self.motion_mode);
+                if let Err(err) = mission.save(&jdir) {
+                    self.pending_events.push(ChatEvent::Error(Some(format!(
+                        "Failed to start behavior: {err}"
+                    ))));
+                    return;
+                }
+                self.pending_events.push(ChatEvent::Error(None));
+                self.push_mission_event(&sid);
+                self.start_turn(ctx, Some(sid), prompt);
+            }
+            ChatCommand::PauseBehavior { session_id } => {
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir)
+                    && mission.status == MissionStatus::Running
+                {
+                    mission.status = MissionStatus::Paused;
+                    mission.last_note =
+                        Some("Paused after current step — steer via chat or click Resume".into());
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                }
+            }
+            ChatCommand::ResumeBehavior { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir)
+                    && matches!(
+                        mission.status,
+                        MissionStatus::Paused | MissionStatus::WaitingConfirmation
+                    )
+                {
+                    mission.status = MissionStatus::Running;
+                    mission.last_note = None;
+                    let prompt = mission.build_phase_prompt(self.motion_mode);
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                    self.start_turn(ctx, Some(session_id), prompt);
+                }
+            }
+            ChatCommand::StopBehavior { session_id } => {
+                if let Some(turn) = &self.active_turn {
+                    turn.cancel.store(true, Ordering::Release);
+                }
+                self.stop_active_mission_if_any(&session_id, "Stopped by operator");
+            }
+            ChatCommand::DismissBehavior { session_id } => {
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir) {
+                    mission.status = MissionStatus::Idle;
+                    mission.last_note = None;
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                }
+            }
+            ChatCommand::RefreshJournal { session_id } => {
+                self.push_journal_event(&session_id);
+            }
+            ChatCommand::ClearJournal { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let jdir = self.session_journal_dir(&session_id);
+                let mut store = JournalStore::load(&jdir);
+                if let Err(err) = store.clear(&jdir) {
+                    self.pending_events.push(ChatEvent::Error(Some(format!(
+                        "Failed to clear journal: {err}"
+                    ))));
+                } else {
+                    self.pending_events.push(ChatEvent::Error(None));
+                    self.push_journal_event(&session_id);
                 }
             }
             ChatCommand::ClosePanel => {}
@@ -4809,5 +5010,75 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             reducer.turn.tools[3].summary.as_deref(),
             Some("3/3 stops · sector pano + depth")
         );
+    }
+
+    #[test]
+    fn explorer_behavior_runs_phases_persists_journal_and_supports_clear() {
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-explorer-demo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some("http://127.0.0.1:7421".into()),
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let sid = runner.selected_session.clone().expect("selected session");
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::StartBehavior {
+                session_id: Some(sid.clone()),
+                behavior: crate::autonomy::BehaviorId::Explorer,
+                max_stops: 1,
+                return_home: false,
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        let mut journal_entries = 0usize;
+        while Instant::now() < deadline && !completed {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::MissionUpdated(snap) if snap.status == MissionStatus::Completed => {
+                        completed = true;
+                    }
+                    ChatEvent::JournalUpdated(j) => {
+                        journal_entries = j.entries.len();
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(completed, "expected Explorer demo run to reach Completed");
+        assert_eq!(journal_entries, 1, "expected 1 journal entry recorded");
+        let jdir = runner.session_journal_dir(&sid);
+        assert!(JournalStore::json_path(&jdir).is_file());
+        assert!(JournalStore::markdown_path(&jdir).is_file());
+        assert!(MissionState::path_in_journal(&jdir).is_file());
+
+        runner.dispatch(&ctx, ChatCommand::ClearJournal { session_id: sid });
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::JournalUpdated(j) if j.entries.is_empty()
+        )));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

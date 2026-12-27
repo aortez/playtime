@@ -762,6 +762,31 @@ impl MouseWorkspace {
         let initial_id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
         let plan = resp.get("plan").filter(|v| !v.is_null()).cloned();
         let initial_route_sig = accepted_route_signature(&resp, plan.as_ref(), initial_id);
+        let oled_route = if self.oled_supported {
+            extract_oled_route_points(endpoint, &payload, plan.as_ref())
+        } else {
+            None
+        };
+        let oled_mode_label = match endpoint {
+            "/goto" => "GOTO",
+            "/orbit" => "ORBIT",
+            "/path" => "PATH",
+            _ => "MOVE",
+        };
+        let mut last_oled_push: Option<Instant> = None;
+        if let Some((ref pts, total_len)) = oled_route {
+            let segs = pts.len().saturating_sub(1).max(1);
+            let fb = super::oled_viz::render_route_progress_oled(
+                pts,
+                0,
+                0.0,
+                oled_mode_label,
+                &format!("SEG 1/{segs}"),
+                (total_len > 0.0).then_some(total_len),
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            last_oled_push = Some(Instant::now());
+        }
         let mut id = initial_id;
         let mut replanned = false;
         loop {
@@ -773,6 +798,30 @@ impl MouseWorkspace {
             let status = self
                 .live_get_json("/motion", deadline, cancel.clone())
                 .await?;
+            if let Some((ref pts, total_len)) = oled_route
+                && last_oled_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+                && consistent_active_step_id(&status) == Some(id)
+            {
+                let total_segs = pts.len().saturating_sub(1).max(1);
+                let active_seg = status["path_active_segment"]
+                    .as_u64()
+                    .map(|s| (s as usize).min(total_segs.saturating_sub(1)))
+                    .unwrap_or(0);
+                let rem_m = status["path_remaining_m"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let frac = estimate_segment_fraction(pts, active_seg, rem_m, total_len);
+                let fb = super::oled_viz::render_route_progress_oled(
+                    pts,
+                    active_seg,
+                    frac,
+                    oled_mode_label,
+                    &format!("SEG {}/{total_segs}", active_seg + 1),
+                    rem_m,
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+                last_oled_push = Some(Instant::now());
+            }
             let done = &status["last_step"];
             if done["step_id"] == id {
                 if let Some(raw_next) = done.get("replaced_by_step_id").filter(|v| !v.is_null()) {
@@ -1497,11 +1546,34 @@ impl MouseWorkspace {
         let mut distance_m = 0.0_f64;
         let mut aborted_reason: Option<String> = None;
         let mut last_pose = initial_scene.pose;
+        let oled_home_pts: Vec<(f64, f64)> = std::iter::once((
+            initial_scene.pose.position.x_m,
+            initial_scene.pose.position.y_m,
+        ))
+        .chain(full_waypoints.iter().map(|p| (p.x_m, p.y_m)))
+        .collect();
 
-        for leg_world in &legs {
+        for (leg_idx, leg_world) in legs.iter().enumerate() {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 aborted_reason = Some("cancelled_or_deadline".into());
                 break;
+            }
+            if self.oled_supported && oled_home_pts.len() >= 2 {
+                let seg_idx = (leg_idx * (oled_home_pts.len() - 1) / legs.len().max(1))
+                    .min(oled_home_pts.len().saturating_sub(2));
+                let fb = super::oled_viz::render_route_progress_oled(
+                    &oled_home_pts,
+                    seg_idx,
+                    0.15,
+                    if explicit_goal.is_none() {
+                        "HOME"
+                    } else {
+                        "BACKTRK"
+                    },
+                    &format!("LEG {}/{}", leg_idx + 1, legs.len()),
+                    Some((total_length_m - distance_m).max(0.0)),
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
             }
             let body = self.fetch_vitals(deadline, cancel.clone()).await?;
             if let Some(v) = self.motion_veto(&body) {
@@ -2172,4 +2244,96 @@ fn world_leg_to_local_waypoints(pose: MapPose, leg_world: &[Point]) -> Vec<Waypo
         }
     }
     out
+}
+
+fn extract_oled_route_points(
+    endpoint: &str,
+    payload: &Value,
+    plan: Option<&Value>,
+) -> Option<(Vec<(f64, f64)>, f64)> {
+    if !matches!(endpoint, "/goto" | "/path" | "/orbit") {
+        return None;
+    }
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    if let Some(p) = plan {
+        if let Some(arr) = p.get("world_waypoints").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(x), Some(y)) = (
+                        pair.first().and_then(Value::as_f64),
+                        pair.get(1).and_then(Value::as_f64),
+                    )
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    pts.push((x, y));
+                }
+            }
+        }
+        if pts.len() < 2
+            && let Some(arr) = p.get("local_waypoints").and_then(Value::as_array)
+        {
+            pts.clear();
+            pts.push((0.0, 0.0));
+            for item in arr {
+                if let (Some(dx), Some(dy)) = (
+                    item.get("dx_m").and_then(Value::as_f64),
+                    item.get("dy_m").and_then(Value::as_f64),
+                ) && dx.is_finite()
+                    && dy.is_finite()
+                {
+                    pts.push((dx, dy));
+                }
+            }
+        }
+    }
+    if pts.len() < 2
+        && let Some(arr) = payload.get("waypoints").and_then(Value::as_array)
+    {
+        pts.clear();
+        pts.push((0.0, 0.0));
+        for item in arr {
+            if let (Some(dx), Some(dy)) = (
+                item.get("dx_m").and_then(Value::as_f64),
+                item.get("dy_m").and_then(Value::as_f64),
+            ) && dx.is_finite()
+                && dy.is_finite()
+            {
+                pts.push((dx, dy));
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        total += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    }
+    Some((pts, total))
+}
+
+fn estimate_segment_fraction(
+    pts: &[(f64, f64)],
+    active_seg: usize,
+    remaining_m: Option<f64>,
+    total_len: f64,
+) -> f64 {
+    let Some(rem) = remaining_m else {
+        return 0.5;
+    };
+    if pts.len() < 2 || total_len <= 1e-4 {
+        return 0.5;
+    }
+    let seg_len = (pts[active_seg + 1].0 - pts[active_seg].0)
+        .hypot(pts[active_seg + 1].1 - pts[active_seg].1);
+    if seg_len <= 1e-4 {
+        return 0.5;
+    }
+    let mut tail_after_active = 0.0;
+    for w in pts[active_seg + 1..].windows(2) {
+        tail_after_active += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    }
+    let rem_in_seg = (rem - tail_after_active).clamp(0.0, seg_len);
+    (1.0 - rem_in_seg / seg_len).clamp(0.0, 1.0)
 }

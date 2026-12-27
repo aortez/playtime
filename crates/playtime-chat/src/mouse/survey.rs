@@ -969,6 +969,30 @@ impl MouseWorkspace {
         let mut returned_to_start = false;
         let mut current_offset_deg = 0.0_f64;
 
+        let planned_world_headings: Vec<f64> = if let Some(ref angles) = sector_angles {
+            angles
+                .iter()
+                .map(|&a| (start_pose.heading_deg + a).rem_euclid(360.0))
+                .collect()
+        } else {
+            (0..stops_requested)
+                .map(|i| (start_pose.heading_deg + i as f64 * step_angle_deg).rem_euclid(360.0))
+                .collect()
+        };
+        let mut recorded_world_headings: Vec<f64> = Vec::with_capacity(stops_requested);
+        if self.oled_supported {
+            let fb = super::oled_viz::render_survey_compass_oled(
+                &planned_world_headings,
+                &recorded_world_headings,
+                start_pose.heading_deg,
+                is_sector,
+                "STARTING",
+                None,
+                None,
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+        }
+
         for idx in 0..stops_requested {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 aborted_reason = Some("cancelled_or_deadline".into());
@@ -1056,6 +1080,27 @@ impl MouseWorkspace {
             };
 
             max_excursion_m = max_excursion_m.max(start_pose.position.distance(stop.pose.position));
+            recorded_world_headings.push(stop.pose.heading_deg);
+            if self.oled_supported {
+                let rel_now =
+                    shortest_angle_delta_deg(start_pose.heading_deg, stop.pose.heading_deg);
+                let low_cm = stop
+                    .depth
+                    .as_ref()
+                    .and_then(|d| d.nearest_low_mm)
+                    .map(|mm| (mm + 5) / 10);
+                let hdg_str = format!("HDG {:+.0}°", rel_now);
+                let fb = super::oled_viz::render_survey_compass_oled(
+                    &planned_world_headings,
+                    &recorded_world_headings,
+                    stop.pose.heading_deg,
+                    is_sector,
+                    &hdg_str,
+                    stop.forward_clearance_m,
+                    low_cm,
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            }
             captured.push(stop);
 
             let is_last = idx + 1 == stops_requested;
@@ -1091,13 +1136,29 @@ impl MouseWorkspace {
 
         let end_pose = match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => self
-                .live_get_json("/status", deadline, cancel)
+                .live_get_json("/status", deadline, cancel.clone())
                 .await
                 .map(|s| parse_status_pose(&s))
                 .unwrap_or_else(|_| captured.last().map_or(start_pose, |s| s.pose)),
             (MouseTarget::Simulated(_), Some(sim)) => sim.pose,
             _ => start_pose,
         };
+        if self.oled_supported && !captured.is_empty() {
+            let fb = super::oled_viz::render_survey_compass_oled(
+                &planned_world_headings,
+                &recorded_world_headings,
+                end_pose.heading_deg,
+                is_sector,
+                if aborted_reason.is_some() {
+                    "STOPPED"
+                } else {
+                    "COMPLETE"
+                },
+                captured.last().and_then(|s| s.forward_clearance_m),
+                None,
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel).await;
+        }
         let net_drift_m = start_pose.position.distance(end_pose.position);
         max_excursion_m = max_excursion_m.max(net_drift_m);
 

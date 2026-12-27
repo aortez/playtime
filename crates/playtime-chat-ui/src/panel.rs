@@ -2,6 +2,8 @@
 //! [`ChatBackend`] trait.
 
 use crate::{
+    autonomy::{BehaviorId, MissionSnapshot, MissionStatus},
+    journal::{CandidateStatus, JournalSnapshot},
     markdown::render_markdown,
     memory::{MEMORY_TOPICS, MemorySnapshot},
     model::{
@@ -86,6 +88,30 @@ pub enum ChatCommand {
     SaveMemoryFixture {
         name: String,
     },
+    StartBehavior {
+        session_id: Option<String>,
+        behavior: BehaviorId,
+        max_stops: u32,
+        return_home: bool,
+    },
+    PauseBehavior {
+        session_id: String,
+    },
+    ResumeBehavior {
+        session_id: String,
+    },
+    StopBehavior {
+        session_id: String,
+    },
+    DismissBehavior {
+        session_id: String,
+    },
+    RefreshJournal {
+        session_id: String,
+    },
+    ClearJournal {
+        session_id: String,
+    },
     ClosePanel,
 }
 
@@ -127,6 +153,8 @@ pub enum ChatEvent {
     },
     ScratchUpdated(ScratchSnapshot),
     MemoryUpdated(MemorySnapshot),
+    JournalUpdated(JournalSnapshot),
+    MissionUpdated(MissionSnapshot),
     Error(Option<String>),
 }
 
@@ -172,6 +200,12 @@ pub struct ChatPanel {
     memory_add_summary: String,
     memory_add_pinned: bool,
     memory_fixture_name: String,
+    journal_open: bool,
+    journal: JournalSnapshot,
+    behaviors_open: bool,
+    behavior_max_stops: u32,
+    behavior_return_home: bool,
+    mission: MissionSnapshot,
 }
 
 impl Default for ChatPanel {
@@ -219,6 +253,12 @@ impl ChatPanel {
             memory_add_summary: String::new(),
             memory_add_pinned: false,
             memory_fixture_name: String::new(),
+            journal_open: false,
+            journal: JournalSnapshot::default(),
+            behaviors_open: false,
+            behavior_max_stops: 4,
+            behavior_return_home: true,
+            mission: MissionSnapshot::default(),
         }
     }
 
@@ -298,6 +338,9 @@ impl ChatPanel {
                     self.scratch_open = false;
                     self.scratch = ScratchSnapshot::default();
                     self.media_open = false;
+                    self.journal_open = false;
+                    self.journal = JournalSnapshot::default();
+                    self.mission = MissionSnapshot::default();
                 }
                 self.selected_session = Some(session_id);
                 self.turns = turns;
@@ -386,6 +429,20 @@ impl ChatPanel {
             }
             ChatEvent::MemoryUpdated(snapshot) => {
                 self.memory = snapshot;
+            }
+            ChatEvent::JournalUpdated(snapshot) => {
+                if self.selected_session.is_none()
+                    || self.selected_session.as_deref() == Some(snapshot.session_id.as_str())
+                {
+                    self.journal = snapshot;
+                }
+            }
+            ChatEvent::MissionUpdated(snapshot) => {
+                if self.selected_session.is_none()
+                    || self.selected_session.as_deref() == Some(snapshot.session_id.as_str())
+                {
+                    self.mission = snapshot;
+                }
             }
             ChatEvent::Error(err) => {
                 self.error = err;
@@ -563,6 +620,76 @@ impl ChatPanel {
                     }
                 }
             }
+            if self.config.journal_available
+                && let Some(sid) = self.selected_session.clone()
+            {
+                let count = self.journal.entries.len();
+                let (label, fg, bg) = if count > 0 {
+                    (
+                        format!("Journal ({count})"),
+                        theme.emerald,
+                        theme.tint_emerald,
+                    )
+                } else {
+                    (
+                        "Journal".to_owned(),
+                        theme.ink_secondary,
+                        theme.tint_neutral,
+                    )
+                };
+                let j_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(j_btn)
+                    .on_hover_text(
+                        "Inspect this session's Field Journal (2D overhead diagrams, sketches, prose, and areas to explore)",
+                    )
+                    .clicked()
+                {
+                    self.journal_open = !self.journal_open;
+                    if self.journal_open {
+                        commands.push(ChatCommand::RefreshJournal { session_id: sid });
+                    }
+                }
+            }
+            if self.config.behaviors_available {
+                let (label, fg, bg) = if self.mission.active
+                    && matches!(
+                        self.mission.status,
+                        MissionStatus::Running
+                            | MissionStatus::Paused
+                            | MissionStatus::WaitingConfirmation
+                    ) {
+                    (
+                        format!(
+                            "{} · {}",
+                            self.mission.behavior_label,
+                            self.mission.status.label()
+                        ),
+                        theme.amber,
+                        theme.tint_amber,
+                    )
+                } else {
+                    (
+                        "Behaviors ▾".to_owned(),
+                        theme.teal,
+                        theme.tint_teal,
+                    )
+                };
+                let b_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                if ui
+                    .add(b_btn)
+                    .on_hover_text(
+                        "Launch triggered autonomous behaviors (Explorer, Return Home)",
+                    )
+                    .clicked()
+                {
+                    self.behaviors_open = !self.behaviors_open;
+                }
+            }
             let media_count: usize = self.turns.iter().map(|t| t.images.len()).sum();
             if media_count > 0 {
                 let (fg, bg) = if self.media_open {
@@ -617,6 +744,23 @@ impl ChatPanel {
         {
             ui.add_space(4.0);
             self.draw_scratch_drawer(ui, controls, &sid, &mut commands);
+        }
+        if self.behaviors_open && self.config.behaviors_available {
+            ui.add_space(4.0);
+            self.draw_behaviors_drawer(ui, controls, &mut commands);
+        }
+        if self.mission.active
+            && let Some(sid) = self.selected_session.clone()
+        {
+            ui.add_space(4.0);
+            self.draw_mission_strip(ui, controls, &sid, &mut commands);
+        }
+        if self.journal_open
+            && self.config.journal_available
+            && let Some(sid) = self.selected_session.clone()
+        {
+            ui.add_space(4.0);
+            self.draw_journal_drawer(ui, controls, &sid, &mut commands);
         }
         if self.media_open && self.turns.iter().any(|t| !t.images.is_empty()) {
             ui.add_space(4.0);
@@ -788,19 +932,487 @@ impl ChatPanel {
             });
     }
 
-    fn ensure_image_texture(&mut self, ctx: &egui::Context, img: &TurnImage) {
-        if !self.textures.contains_key(&img.id)
-            && !img.bytes.is_empty()
-            && let Ok(decoded) = image::load_from_memory(&img.bytes)
+    fn ensure_texture_bytes(&mut self, ctx: &egui::Context, id: &str, bytes: &[u8]) {
+        if !self.textures.contains_key(id)
+            && !bytes.is_empty()
+            && let Ok(decoded) = image::load_from_memory(bytes)
         {
             let rgba = decoded.to_rgba8();
             let color_img = ColorImage::from_rgba_unmultiplied(
                 [rgba.width() as usize, rgba.height() as usize],
                 rgba.as_raw(),
             );
-            let tex = ctx.load_texture(&img.id, color_img, TextureOptions::LINEAR);
-            self.textures.insert(img.id.clone(), tex);
+            let tex = ctx.load_texture(id, color_img, TextureOptions::LINEAR);
+            self.textures.insert(id.to_owned(), tex);
         }
+    }
+
+    fn ensure_image_texture(&mut self, ctx: &egui::Context, img: &TurnImage) {
+        self.ensure_texture_bytes(ctx, &img.id, &img.bytes);
+    }
+
+    fn draw_behaviors_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let running = self.mission.active
+            && matches!(
+                self.mission.status,
+                MissionStatus::Running | MissionStatus::WaitingConfirmation
+            );
+        let can_launch = controls && self.active_turn.is_none() && !running;
+        theme
+            .card_frame(Stroke::new(1.0, theme.teal.linear_multiply(0.5)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Autonomous Behaviors")
+                            .small()
+                            .strong()
+                            .color(theme.teal),
+                    );
+                    ui.label(
+                        RichText::new("Triggered multi-step routines")
+                            .small()
+                            .color(theme.ink_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.behaviors_open = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(theme.bg_inset)
+                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Explorer")
+                                    .small()
+                                    .strong()
+                                    .color(theme.ink_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Survey (OLED compass) → 2D overhead diagram + inspired sketch → Navigate (OLED map)",
+                                )
+                                .small()
+                                .color(theme.ink_muted),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Stops:").small().color(theme.ink_secondary));
+                            if ui
+                                .add_enabled(
+                                    can_launch && self.behavior_max_stops > 1,
+                                    egui::Button::new("−").small(),
+                                )
+                                .clicked()
+                            {
+                                self.behavior_max_stops -= 1;
+                            }
+                            ui.label(
+                                RichText::new(self.behavior_max_stops.to_string())
+                                    .small()
+                                    .strong()
+                                    .monospace()
+                                    .color(theme.ink_primary),
+                            );
+                            if ui
+                                .add_enabled(
+                                    can_launch && self.behavior_max_stops < 8,
+                                    egui::Button::new("+").small(),
+                                )
+                                .clicked()
+                            {
+                                self.behavior_max_stops += 1;
+                            }
+                            ui.add_enabled(
+                                can_launch,
+                                egui::Checkbox::new(&mut self.behavior_return_home, "Return home"),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let start_btn = egui::Button::new(
+                                        RichText::new("Start Explorer")
+                                            .small()
+                                            .strong()
+                                            .color(theme.emerald),
+                                    )
+                                    .fill(theme.tint_emerald)
+                                    .stroke(Stroke::new(1.0, theme.emerald.linear_multiply(0.6)));
+                                    if ui.add_enabled(can_launch, start_btn).clicked() {
+                                        self.behaviors_open = false;
+                                        commands.push(ChatCommand::StartBehavior {
+                                            session_id: self.selected_session.clone(),
+                                            behavior: BehaviorId::Explorer,
+                                            max_stops: self.behavior_max_stops,
+                                            return_home: self.behavior_return_home,
+                                        });
+                                    }
+                                    let home_btn = egui::Button::new(
+                                        RichText::new("Return Home").small().color(theme.sky),
+                                    )
+                                    .fill(theme.tint_sky)
+                                    .stroke(Stroke::new(1.0, theme.sky.linear_multiply(0.55)));
+                                    if ui
+                                        .add_enabled(can_launch, home_btn)
+                                        .on_hover_text(
+                                            "Reusable trail backtrack to start pose (shows HOME map on OLED)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.behaviors_open = false;
+                                        commands.push(ChatCommand::StartBehavior {
+                                            session_id: self.selected_session.clone(),
+                                            behavior: BehaviorId::ReturnHome,
+                                            max_stops: 1,
+                                            return_home: true,
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+
+    fn draw_mission_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        sid: &str,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let (accent, tint) = match self.mission.status {
+            MissionStatus::Running => (theme.teal, theme.tint_teal),
+            MissionStatus::Paused | MissionStatus::WaitingConfirmation => {
+                (theme.amber, theme.tint_amber)
+            }
+            MissionStatus::Completed => (theme.emerald, theme.tint_emerald),
+            MissionStatus::Stopped | MissionStatus::Idle => (theme.coral, theme.tint_coral),
+        };
+        egui::Frame::NONE
+            .fill(tint)
+            .stroke(Stroke::new(1.0, accent.linear_multiply(0.65)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    theme.pill_with_dot(
+                        ui,
+                        &format!(
+                            "{} · {}",
+                            self.mission.behavior_label,
+                            self.mission.status.label()
+                        ),
+                        accent,
+                        theme.bg_card,
+                        self.mission.status == MissionStatus::Running,
+                    );
+                    ui.label(
+                        RichText::new(&self.mission.phase_label)
+                            .small()
+                            .strong()
+                            .color(theme.ink_primary),
+                    );
+                    if self.mission.behavior_id == Some(BehaviorId::Explorer) {
+                        ui.label(
+                            RichText::new(format!(
+                                "({}/{} documented · {} queued)",
+                                self.mission.stops_documented,
+                                self.mission.max_stops,
+                                self.mission.pending_candidates
+                            ))
+                            .small()
+                            .color(theme.ink_secondary),
+                        );
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| match self.mission.status {
+                            MissionStatus::Running => {
+                                if ui
+                                    .small_button(RichText::new("Stop").color(theme.coral))
+                                    .clicked()
+                                {
+                                    commands.push(ChatCommand::StopBehavior {
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
+                                if ui
+                                    .small_button(RichText::new("Pause").color(theme.amber))
+                                    .clicked()
+                                {
+                                    commands.push(ChatCommand::PauseBehavior {
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
+                            }
+                            MissionStatus::Paused | MissionStatus::WaitingConfirmation => {
+                                if ui
+                                    .small_button(RichText::new("Stop").color(theme.coral))
+                                    .clicked()
+                                {
+                                    commands.push(ChatCommand::StopBehavior {
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(
+                                        controls && self.active_turn.is_none(),
+                                        egui::Button::new(
+                                            RichText::new("Resume").color(theme.emerald),
+                                        )
+                                        .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    commands.push(ChatCommand::ResumeBehavior {
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
+                            }
+                            MissionStatus::Completed
+                            | MissionStatus::Stopped
+                            | MissionStatus::Idle => {
+                                if ui.small_button("Dismiss").clicked() {
+                                    commands.push(ChatCommand::DismissBehavior {
+                                        session_id: sid.to_owned(),
+                                    });
+                                }
+                            }
+                        },
+                    );
+                });
+                if let Some(note) = &self.mission.last_note {
+                    ui.label(RichText::new(note).small().color(theme.ink_secondary));
+                }
+            });
+    }
+
+    fn draw_journal_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        controls: bool,
+        sid: &str,
+        commands: &mut Vec<ChatCommand>,
+    ) {
+        let theme = self.theme;
+        let editable = controls && self.active_turn.is_none();
+        let inner_w = (ui.available_width() - 22.0).max(160.0);
+        theme
+            .card_frame(Stroke::new(1.0, theme.emerald.linear_multiply(0.45)))
+            .show(ui, |ui| {
+                ui.set_max_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Field Journal ({})", self.journal.entries.len()))
+                            .small()
+                            .strong()
+                            .color(theme.emerald),
+                    );
+                    if let Some(dir) = &self.journal.journal_dir {
+                        ui.label(
+                            RichText::new("journal.md")
+                                .small()
+                                .monospace()
+                                .color(theme.ink_muted),
+                        )
+                        .on_hover_text(dir);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.journal_open = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                editable && !self.journal.entries.is_empty(),
+                                egui::Button::new(
+                                    RichText::new("Clear").small().color(theme.coral),
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            commands.push(ChatCommand::ClearJournal {
+                                session_id: sid.to_owned(),
+                            });
+                        }
+                        if ui.small_button("Refresh").clicked() {
+                            commands.push(ChatCommand::RefreshJournal {
+                                session_id: sid.to_owned(),
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                if self.journal.entries.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No journal entries yet. Start Explorer from Behaviors ▾ to record 2D overhead area diagrams, inspired sketches, and areas to explore.",
+                            )
+                            .small()
+                            .color(theme.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    let entries = self.journal.entries.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("playtime-chat-journal-list")
+                        .max_width(inner_w)
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (idx, entry) in entries.iter().enumerate() {
+                                egui::Frame::NONE
+                                    .fill(theme.bg_inset)
+                                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}. {}",
+                                                    idx + 1,
+                                                    entry.title
+                                                ))
+                                                .small()
+                                                .strong()
+                                                .color(theme.ink_primary),
+                                            );
+                                            if let Some(stop) = &entry.stop_id {
+                                                theme.pill(
+                                                    ui,
+                                                    stop,
+                                                    theme.teal,
+                                                    theme.tint_teal,
+                                                );
+                                            }
+                                            if let Some(loc) = &entry.location_label {
+                                                ui.label(
+                                                    RichText::new(loc)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(theme.ink_muted),
+                                                );
+                                            }
+                                        });
+                                        if !entry.images.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for img in &entry.images {
+                                                    self.ensure_texture_bytes(
+                                                        ui.ctx(),
+                                                        &img.id,
+                                                        &img.bytes,
+                                                    );
+                                                    if let Some(tex) = self.textures.get(&img.id) {
+                                                        let sz = tex.size_vec2();
+                                                        let scale = (156.0 / sz.x.max(1.0))
+                                                            .min(104.0 / sz.y.max(1.0));
+                                                        ui.vertical(|ui| {
+                                                            let resp = ui.add(
+                                                                egui::Image::new((
+                                                                    tex.id(),
+                                                                    sz * scale,
+                                                                ))
+                                                                .sense(egui::Sense::click()),
+                                                            );
+                                                            if resp
+                                                                .on_hover_text("Click to enlarge")
+                                                                .clicked()
+                                                            {
+                                                                self.enlarged_image = Some((
+                                                                    img.id.clone(),
+                                                                    format!(
+                                                                        "{} — {}",
+                                                                        entry.title, img.label
+                                                                    ),
+                                                                ));
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(&img.label)
+                                                                    .small()
+                                                                    .color(theme.ink_muted),
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if !entry.prose.trim().is_empty() {
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(entry.prose.trim())
+                                                        .small()
+                                                        .color(theme.ink_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        if !entry.tags.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for tag in &entry.tags {
+                                                    theme.pill(
+                                                        ui,
+                                                        tag,
+                                                        theme.sky,
+                                                        theme.tint_sky,
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        if !entry.candidates.is_empty() {
+                                            ui.add_space(2.0);
+                                            for cand in &entry.candidates {
+                                                let col = match cand.status {
+                                                    CandidateStatus::Visited => theme.emerald,
+                                                    CandidateStatus::Blocked => theme.coral,
+                                                    CandidateStatus::Pending => theme.amber,
+                                                    CandidateStatus::Skipped => theme.ink_muted,
+                                                };
+                                                let line = if cand.target_hint.is_empty() {
+                                                    format!(
+                                                        "{} {}",
+                                                        cand.status.checkbox(),
+                                                        cand.label
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} {} — {}",
+                                                        cand.status.checkbox(),
+                                                        cand.label,
+                                                        cand.target_hint
+                                                    )
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(line).small().color(col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
     }
 
     fn draw_memory_drawer(&mut self, ui: &mut egui::Ui, commands: &mut Vec<ChatCommand>) {
@@ -2412,5 +3024,88 @@ mod tests {
         harness.run();
         harness.get_by_label("Clear scratch").click();
         harness.run();
+    }
+
+    #[test]
+    fn behaviors_drawer_mission_strip_and_journal_drawer_emit_commands() {
+        let mut cfg = ChatConfigView {
+            title: "Mouse Chat".into(),
+            journal_available: true,
+            behaviors_available: true,
+            ..Default::default()
+        };
+        cfg.controls_enabled = true;
+        let mut panel = ChatPanel::new(cfg);
+        panel.apply_event(ChatEvent::SessionsListed {
+            sessions: vec![ChatSessionSummary {
+                id: "s1".into(),
+                title: "Explore room".into(),
+                turns_count: 1,
+                ..Default::default()
+            }],
+            selected: Some("s1".into()),
+        });
+        panel.apply_event(ChatEvent::JournalUpdated(JournalSnapshot {
+            session_id: "s1".into(),
+            journal_dir: Some("/tmp/journal".into()),
+            entries: vec![crate::journal::JournalEntry {
+                id: "entry-1".into(),
+                title: "Duck & Monolith".into(),
+                created_at: "2026-12-27T21:00:00Z".into(),
+                behavior_id: Some("explorer".into()),
+                stop_id: Some("stop_01".into()),
+                location_label: Some("(0.00m, 0.00m) · 0°".into()),
+                prose: "A bright yellow duck overlooks the carpet edge.".into(),
+                tags: vec!["duck".into()],
+                images: Vec::new(),
+                candidates: vec![crate::journal::JournalCandidate {
+                    id: "c1".into(),
+                    label: "Behind box".into(),
+                    target_hint: "viewpoint B".into(),
+                    status: CandidateStatus::Pending,
+                }],
+            }],
+        }));
+        panel.apply_event(ChatEvent::MissionUpdated(MissionSnapshot {
+            session_id: "s1".into(),
+            active: true,
+            behavior_id: Some(BehaviorId::Explorer),
+            behavior_label: "Explorer".into(),
+            status: MissionStatus::Paused,
+            phase_label: "Stop 1/4 · Navigate → Behind box".into(),
+            stops_documented: 1,
+            max_stops: 4,
+            pending_candidates: 1,
+            last_note: Some("Paused for steering".into()),
+        }));
+
+        let dispatched = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChatCommand>::new()));
+        let dispatched_c = std::rc::Rc::clone(&dispatched);
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(520.0, 780.0))
+            .build_ui(move |ui| {
+                let cmds = panel.show(ui, &mut backend);
+                dispatched_c.borrow_mut().extend(cmds);
+            });
+        harness.run();
+        harness.get_by_label("Resume").click();
+        harness.run();
+        harness.get_by_label("Journal (1)").click();
+        harness.run();
+        harness.get_by_label("Clear").click();
+        harness.run();
+        drop(harness);
+
+        let cmds = dispatched.borrow();
+        assert!(cmds.contains(&ChatCommand::ResumeBehavior {
+            session_id: "s1".into()
+        }));
+        assert!(cmds.contains(&ChatCommand::RefreshJournal {
+            session_id: "s1".into()
+        }));
+        assert!(cmds.contains(&ChatCommand::ClearJournal {
+            session_id: "s1".into()
+        }));
     }
 }

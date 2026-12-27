@@ -28,6 +28,8 @@ pub struct ChatConfigView {
     pub notes_available: bool,
     pub memory_available: bool,
     pub scratch_available: bool,
+    pub journal_available: bool,
+    pub behaviors_available: bool,
 }
 
 impl Default for ChatConfigView {
@@ -48,6 +50,8 @@ impl Default for ChatConfigView {
             notes_available: false,
             memory_available: false,
             scratch_available: false,
+            journal_available: false,
+            behaviors_available: false,
         }
     }
 }
