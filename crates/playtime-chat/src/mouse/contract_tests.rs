@@ -2834,3 +2834,123 @@ async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn oled_viz_pushes_survey_compass_and_route_progress_bitmaps_when_supported() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-oled-viz-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        // 1) goto -> push_oled_activity ("Driving to goal"), GET /status, POST /goto,
+        //    push_oled_bitmap (route map), GET /motion (settled)
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({
+                    "ok": true,
+                    "step_id": 9,
+                    "move": "path:0.400,0.000;0.700,0.200",
+                    "plan": {
+                        "truncated": false,
+                        "move_spec": "path:0.400,0.000;0.700,0.200",
+                        "world_waypoints": [[0.0, 0.0], [0.4, 0.0], [0.7, 0.2]]
+                    }
+                }),
+            )
+        },
+        reply("POST /oled", json!({"ok":true})),
+        reply(
+            "GET /motion",
+            json!({
+                "mode": "idle",
+                "lidar": {"forward_clearance_m": 0.9, "reflex_veto": false},
+                "last_step": {
+                    "step_id": 9,
+                    "move_spec": "path:0.400,0.000;0.700,0.200",
+                    "stop_reason": "target_reached",
+                    "settled_at_rest": true,
+                    "travel_cm": 75.0,
+                    "gyro_deg": 12.0
+                }
+            }),
+        ),
+        // 2) survey_from_here (2 stops, include_depth=false, return_to_start=false):
+        //    push_oled_activity ("Peeking sector..."), initial vitals /status, start_pose /status,
+        //    initial compass POST /oled, pivot -45 (/status, POST /step, GET /motion),
+        //    stop 1 (/status, snapshot x2, compass POST /oled),
+        //    pivot +45 (/status, POST /step, GET /motion),
+        //    stop 2 (/status, snapshot x2, compass POST /oled),
+        //    end_pose /status, final compass POST /oled
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        status(),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":10,"move":"pivot:-45.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":10,"move_spec":"pivot:-45.0","stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        status(),
+        frame(1),
+        frame(2),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":11,"move":"pivot:45.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":11,"move_spec":"pivot:45.0","stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        status(),
+        frame(3),
+        frame(4),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        reply("POST /oled", json!({"ok":true})),
+    ])
+    .await;
+    ws.oled_supported = true;
+    ws.notes_path = dir.join("mouse-notes.md");
+
+    let g = call(&mut ws, "goto", json!({"x_m": 0.7, "y_m": 0.2})).await;
+    assert_eq!(g["ok"], true, "{g}");
+
+    let s = call(
+        &mut ws,
+        "survey_from_here",
+        json!({"angles_deg": [-45, 0], "include_depth": false, "return_to_start": false}),
+    )
+    .await;
+    assert_eq!(s["ok"], true, "{s}");
+    assert_eq!(s["stops_completed"], 2);
+
+    let posted = server.await.unwrap();
+    let bitmaps: Vec<&Value> = posted
+        .iter()
+        .filter(|b| b.get("bitmap_b64").and_then(Value::as_str).is_some())
+        .collect();
+    // 1 route progress bitmap + 4 survey compass bitmaps (start, stop 1, stop 2, complete) = 5 bitmaps!
+    assert_eq!(bitmaps.len(), 5, "expected 5 OLED bitmaps, got {bitmaps:?}");
+    for b in &bitmaps {
+        assert_eq!(b["source"], "activity");
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b["bitmap_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded.len(), 512);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -12,6 +12,7 @@ mod draw;
 mod inspection;
 mod landmarks;
 pub mod memory;
+mod oled_viz;
 mod sim;
 mod spatial;
 mod survey;
@@ -1707,6 +1708,28 @@ impl MouseWorkspace {
             "text": text,
             "mood": mood,
             "show_header": true,
+            "ttl_s": 30.0,
+            "source": "activity",
+        });
+        let _ = self
+            .live_post_json("/oled", Some(&payload), short_deadline, cancel)
+            .await;
+    }
+
+    pub(super) async fn push_oled_bitmap(
+        &self,
+        fb: &[u8; OLED_BYTES],
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) {
+        if !matches!(self.target, MouseTarget::Live { .. }) || !self.oled_supported {
+            return;
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(fb);
+        let short_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+        let payload = json!({
+            "bitmap_b64": b64,
             "ttl_s": 30.0,
             "source": "activity",
         });

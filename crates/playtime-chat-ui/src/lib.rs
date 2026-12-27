@@ -6,6 +6,8 @@
 //! - host desktop applications (such as Mouse Desktop or Devbot Desktop) that
 //!   embed [`panel::ChatPanel`] behind a custom [`panel::ChatBackend`].
 
+pub mod autonomy;
+pub mod journal;
 pub mod markdown;
 pub mod memory;
 pub mod model;
@@ -13,6 +15,14 @@ pub mod panel;
 pub mod runner;
 pub mod theme;
 
+pub use autonomy::{
+    BehaviorConfig, BehaviorId, MissionPhase, MissionSnapshot, MissionState, MissionStatus,
+    StepDecision, StopNode, StopPose,
+};
+pub use journal::{
+    CandidateStatus, JournalCandidate, JournalEntry, JournalImage, JournalImageBlob,
+    JournalSnapshot, JournalStore,
+};
 pub use memory::{DurableMemoryEntry, DurableMemoryStore, MemoryFixtureInfo, MemorySnapshot};
 pub use model::{
     ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
