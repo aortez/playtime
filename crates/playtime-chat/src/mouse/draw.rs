@@ -273,6 +273,21 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             c.line(CENTER, offset(CENTER, a, length), 2., AMBER);
         }
     }
+    // Draw subtle observed-heading sightline ticks (true chassis/camera heading only,
+    // never fabricating a lens cone when uncalibrated).
+    let in_map = |(x, y): XY| (26.0..=738.0).contains(&x) && (64.0..=776.0).contains(&y);
+    let tick_len = (ppm * 0.28).clamp(20.0, 44.0);
+    for s in &map.sightings {
+        let p = xy(s.position);
+        let rel = (s.heading_deg - map.pose.heading_deg) as f32;
+        let tip = offset(p, rel, tick_len);
+        if in_map(p) && in_map(tip) {
+            c.line(p, tip, 2.0, [233, 157, 21, 165]);
+            c.line(tip, offset(tip, rel + 145.0, 7.0), 1.8, [233, 157, 21, 185]);
+            c.line(tip, offset(tip, rel - 145.0, 7.0), 1.8, [233, 157, 21, 185]);
+            c.disk(p, 2.8, [233, 157, 21, 185]);
+        }
+    }
     for pair in map.trail.windows(2) {
         c.line(xy(pair[0]), xy(pair[1]), 4., TEAL);
     }
@@ -343,6 +358,9 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         17.,
         &match map.pan_deg.zip(map.camera_fov_deg) {
             Some((pan, fov)) => format!("Pan {pan:+.0}°  FOV {fov:.0}°"),
+            None if !map.sightings.is_empty() => {
+                format!("Uncalibrated · {} views", map.sightings.len())
+            }
             None => "Uncalibrated".into(),
         },
         DIM,
@@ -460,6 +478,7 @@ mod projection_tests {
             trail: vec![],
             trail_headings_deg: vec![],
             trail_saved_to_disk: false,
+            sightings: vec![],
             landmarks: vec![],
             viewpoints: vec![],
         };

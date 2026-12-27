@@ -3,13 +3,13 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Rover identity, host, battery, audio, clearance, motion, optional ToF.",
+      "description": "Rover vitals, host, power, clearance, motion, optional ToF.",
       "parameters": {
         "type": "object",
         "properties": {
           "include_terrain": {
             "type": "boolean",
-            "description": "Add /terrain 8x8 ToF."
+            "description": "Add 8x8 ToF."
           }
         },
         "additionalProperties": false
@@ -20,17 +20,17 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "Capture current view (no args). Angles need camera_mount=pan_tilt.",
+      "description": "Capture view (no args). Angles need pan_tilt.",
       "parameters": {
         "type": "object",
         "properties": {
           "pan_deg": {
             "type": "number",
-            "description": "Pan deg (-90..+90, +right)."
+            "description": "Pan (-90..+90, +right)."
           },
           "tilt_deg": {
             "type": "number",
-            "description": "Tilt deg (-20..+45, +up)."
+            "description": "Tilt (-20..+45, +up)."
           }
         },
         "additionalProperties": false
@@ -41,7 +41,7 @@
     "type": "function",
     "function": {
       "name": "panorama",
-      "description": "pan_tilt only: capture 1-3 pan angles and recenter (sim floor check: tilt_deg=-20).",
+      "description": "pan_tilt: 1-3 pan views, recenter (sim: tilt_deg=-20).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -52,11 +52,11 @@
             },
             "minItems": 1,
             "maxItems": 3,
-            "description": "Pan angles (-90..+90), default [-60,0,60]."
+            "description": "Pan (-90..+90), def [-60,0,60]."
           },
           "tilt_deg": {
             "type": "number",
-            "description": "Tilt (-20..+45), default 0."
+            "description": "Tilt (-20..+45), def 0."
           }
         },
         "additionalProperties": false
@@ -67,13 +67,13 @@
     "type": "function",
     "function": {
       "name": "locate_object",
-      "description": "Sim floor contact from original image pixels (x right, y down). Pass both ends of a bottom edge for suggested_pin.",
+      "description": "Sim floor contact (x right, y down); pass bottom-edge ends for suggested_pin.",
       "parameters": {
         "type": "object",
         "properties": {
           "frame_id": {
             "type": "integer",
-            "description": "Latest look/panorama frame_id."
+            "description": "Latest frame_id."
           },
           "x_px": {
             "type": "number"
@@ -101,7 +101,7 @@
     "type": "function",
     "function": {
       "name": "get_map_state",
-      "description": "Read LiDAR clearances, motion/queue status, and last step.",
+      "description": "LiDAR clearances, motion queue, last step.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -113,7 +113,7 @@
     "type": "function",
     "function": {
       "name": "read_notes",
-      "description": "Read persistent room/session notes.",
+      "description": "Read session notes.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -125,7 +125,7 @@
     "type": "function",
     "function": {
       "name": "update_notes",
-      "description": "Overwrite persistent Markdown notes (max 16 KiB).",
+      "description": "Overwrite Markdown notes (<=16 KiB).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -144,7 +144,7 @@
     "type": "function",
     "function": {
       "name": "step",
-      "description": "Bounded forward or pivot move (requires armed, untethered, idle).",
+      "description": "Forward/pivot step (armed, untethered, idle). look_after attaches view.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -162,9 +162,12 @@
           },
           "angle_deg": {
             "type": "number",
-            "description": "5..90 deg mag (+right/CW).",
+            "description": "5..90 deg mag (+CW).",
             "minimum": -90,
             "maximum": 90
+          },
+          "look_after": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -178,7 +181,7 @@
     "type": "function",
     "function": {
       "name": "get_map_image",
-      "description": "Rover-up map PNG + body/space/experience/purpose JSON (pose, viewpoints, pins, visual_check).",
+      "description": "Rover-up map PNG + body/space/experience/purpose JSON.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -190,7 +193,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m); low_obstacle=true sets keep-out.",
+      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m); low_obstacle=keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -212,6 +215,10 @@
           "note": {
             "type": "string",
             "maxLength": 240
+          },
+          "view_id": {
+            "type": "string",
+            "maxLength": 32
           },
           "dx_m": {
             "type": "number"
@@ -249,7 +256,7 @@
     "type": "function",
     "function": {
       "name": "move_path",
-      "description": "Blended path of 1-12 start-frame points (+dx fwd, +dy right; <=1.2m rad, >=0.05m seg, <=2.4m total).",
+      "description": "1-12 start-frame points (+dx fwd, +dy right; <=1.2m rad, <=2.4m total).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -273,6 +280,9 @@
             },
             "minItems": 1,
             "maxItems": 12
+          },
+          "look_after": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -286,7 +296,7 @@
     "type": "function",
     "function": {
       "name": "navigate_to_viewpoint",
-      "description": "Drive to a checked viewpoint by id and revision from get_map_image.",
+      "description": "Drive to viewpoint by id+revision from get_map_image.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -296,6 +306,9 @@
           "revision": {
             "type": "integer",
             "minimum": 0
+          },
+          "look_after": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -310,7 +323,7 @@
     "type": "function",
     "function": {
       "name": "goto",
-      "description": "Route to (x_m,y_m), (dx_m,dy_m), landmark, or target=\"start\" (trail backtrack). dry_run previews.",
+      "description": "Route to (x_m,y_m), (dx_m,dy_m), landmark, or target=\"start\". dry_run previews.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -353,6 +366,9 @@
           },
           "dry_run": {
             "type": "boolean"
+          },
+          "look_after": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
@@ -363,7 +379,7 @@
     "type": "function",
     "function": {
       "name": "orbit_landmark",
-      "description": "360-deg orbit around landmark or (x_m,y_m). dry_run=true previews.",
+      "description": "360-deg orbit around landmark or (x_m,y_m).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -386,6 +402,9 @@
           },
           "dry_run": {
             "type": "boolean"
+          },
+          "look_after": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
@@ -396,7 +415,7 @@
     "type": "function",
     "function": {
       "name": "drive_around",
-      "description": "Bounded roam (POST /roam) under Reflex. Needs armed, untethered, idle.",
+      "description": "Bounded roam (/roam) under Reflex.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -436,7 +455,7 @@
     "type": "function",
     "function": {
       "name": "survey_from_here",
-      "description": "360-deg in-place survey (6x60 deg): pano + ToF depth ring. Needs armed, untethered, idle.",
+      "description": "In-place pano+ToF survey: 360 (stops=2..8) or sector (angles_deg).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -444,6 +463,14 @@
             "type": "integer",
             "minimum": 2,
             "maximum": 8
+          },
+          "angles_deg": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 6,
+            "items": {
+              "type": "number"
+            }
           },
           "clockwise": {
             "type": "boolean"
@@ -462,8 +489,34 @@
   {
     "type": "function",
     "function": {
+      "name": "recall_view",
+      "description": "List saved views or recall photo by view_id/landmark.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "view_id": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "landmark": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 24
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "memory",
-      "description": "List or propose durable cross-session memory changes (remember/forget need operator confirmation).",
+      "description": "List or propose durable memory changes (confirm-gated).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -508,7 +561,7 @@
     "type": "function",
     "function": {
       "name": "set_display",
-      "description": "Set OLED text/mood, /scratch 128x32 bitmap/GIF/frames anim, or LEDs (0-255).",
+      "description": "Set OLED text/mood, /scratch 128x32 bitmap/GIF/frames, or LEDs.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -540,7 +593,7 @@
           "bitmap_file": {
             "type": "string",
             "maxLength": 160,
-            "description": "/scratch PNG/JPEG/GIF (<=32f) or 512B .bin."
+            "description": "/scratch image/GIF (<=32f) or 512B .bin."
           },
           "bitmap_files": {
             "type": "array",
@@ -549,7 +602,7 @@
             "items": {
               "type": "string"
             },
-            "description": "2-32 /scratch frame paths."
+            "description": "2-32 /scratch frames."
           },
           "fps": {
             "type": "number",

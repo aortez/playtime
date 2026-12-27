@@ -356,6 +356,7 @@ impl SimState {
             trail: self.trail.clone(),
             trail_headings_deg: Vec::new(),
             trail_saved_to_disk: false,
+            sightings: Vec::new(),
             viewpoints,
             landmarks: self.pins.clone(),
         }

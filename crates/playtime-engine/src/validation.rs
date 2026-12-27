@@ -53,6 +53,40 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("Invalid landmark name for orbit_landmark".into());
             }
         }
+        "survey_from_here" => {
+            if let Some(angles) = arguments.get("angles_deg").and_then(Value::as_array) {
+                if arguments.contains_key("stops") || arguments.contains_key("clockwise") {
+                    return Some(
+                        "survey_from_here angles_deg cannot be combined with stops or clockwise"
+                            .into(),
+                    );
+                }
+                if angles.iter().any(|v| {
+                    v.as_f64()
+                        .is_none_or(|a| !a.is_finite() || !(-180.0..=180.0).contains(&a))
+                }) {
+                    return Some(
+                        "survey_from_here angles_deg entries must be finite numbers in -180..=180"
+                            .into(),
+                    );
+                }
+            }
+        }
+        "recall_view" => {
+            if arguments.contains_key("view_id") && arguments.contains_key("landmark") {
+                return Some("recall_view accepts either view_id or landmark, not both".into());
+            }
+            if let Some(v) = arguments.get("view_id").and_then(Value::as_str)
+                && (v.trim().is_empty() || v.len() > 32)
+            {
+                return Some("Invalid recall_view view_id".into());
+            }
+            if let Some(l) = arguments.get("landmark").and_then(Value::as_str)
+                && (l.trim().is_empty() || l.len() > 80)
+            {
+                return Some("Invalid recall_view landmark".into());
+            }
+        }
         "memory" => {
             let valid_slug = |s: &str| {
                 (2..=48).contains(&s.len())
@@ -501,6 +535,44 @@ mod tests {
         );
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":1})).is_some());
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":9})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "survey_from_here",
+                &json!({"angles_deg":[-45,0,45],"include_depth":true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "survey_from_here",
+                &json!({"angles_deg":[-45,0,45],"stops":3})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(&tools, "survey_from_here", &json!({"angles_deg":[-200,0]})).is_some()
+        );
+        assert!(validate_call(&tools, "recall_view", &json!({})).is_none());
+        assert!(validate_call(&tools, "recall_view", &json!({"view_id":"v1"})).is_none());
+        assert!(validate_call(&tools, "recall_view", &json!({"landmark":"totoro"})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "recall_view",
+                &json!({"view_id":"v1","landmark":"totoro"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "step",
+                &json!({"kind":"forward","distance_m":0.15,"look_after":true})
+            )
+            .is_none()
+        );
         assert!(validate_call(&tools, "survey_from_here", &json!({"unknown_key":1})).is_some());
         assert!(validate_call(&tools, "set_display", &json!({})).is_some());
         assert!(

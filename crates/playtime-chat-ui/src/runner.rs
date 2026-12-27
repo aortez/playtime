@@ -1852,8 +1852,62 @@ impl TurnStreamReducer {
                             }]));
                         }
                     }
+                    if ok
+                        && tool_name.as_deref() == Some("recall_view")
+                        && val["mode"].as_str() == Some("recall")
+                        && let Some(sha) = val["sha256"].as_str()
+                    {
+                        let ext = match val["ext"].as_str() {
+                            Some("jpg" | "jpeg") => "jpg",
+                            _ => "png",
+                        };
+                        let vid = val["view_id"].as_str().unwrap_or("view");
+                        let lbl = val["label"].as_str().unwrap_or("");
+                        let label = if lbl.is_empty() {
+                            format!("Recalled {vid}")
+                        } else {
+                            format!("Recalled {vid} · {lbl}")
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext,
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
+                    if matches!(
+                        tool_name.as_deref(),
+                        Some(
+                            "step"
+                                | "move_path"
+                                | "navigate_to_viewpoint"
+                                | "goto"
+                                | "orbit_landmark"
+                        )
+                    ) && val["look_after"]["ok"] == true
+                        && let Some(sha) = val["look_after"]["sha256"].as_str()
+                    {
+                        let ext = match val["look_after"]["ext"].as_str() {
+                            Some("jpg" | "jpeg") => "jpg",
+                            _ => "png",
+                        };
+                        let vid = val["look_after"]["view_id"].as_str();
+                        let label = match (tool_name.as_deref(), vid) {
+                            (Some(t), Some(v)) => format!("After {t} ({v})"),
+                            (Some(t), None) => format!("After {t}"),
+                            _ => "Post-move look".into(),
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext,
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
                     if tool_name.as_deref() == Some("survey_from_here") {
                         let mut refs = Vec::new();
+                        let is_sector = val["mode"].as_str() == Some("sector");
+                        let prefix = if is_sector { "Sector" } else { "360°" };
                         let suffix = match (
                             val["stops_completed"].as_u64(),
                             val["stops_requested"].as_u64(),
@@ -1865,7 +1919,7 @@ impl TurnStreamReducer {
                             refs.push(MouseImageRef {
                                 sha256: Some(sha.to_owned()),
                                 ext: "jpg",
-                                label: format!("360° Survey Panorama{suffix}"),
+                                label: format!("{prefix} Survey Panorama{suffix}"),
                                 fallback_snapshot: false,
                             });
                         }
@@ -1873,7 +1927,7 @@ impl TurnStreamReducer {
                             refs.push(MouseImageRef {
                                 sha256: Some(sha.to_owned()),
                                 ext: "png",
-                                label: format!("360° Depth + LiDAR Ring{suffix}"),
+                                label: format!("{prefix} Depth + LiDAR Ring{suffix}"),
                                 fallback_snapshot: false,
                             });
                         }
@@ -2108,6 +2162,25 @@ fn summarize_tool_result(val: &Value) -> String {
             _ => format!("/{root} {action}"),
         };
     }
+    if val["mode"].as_str() == Some("list") && val.get("views").and_then(Value::as_array).is_some()
+    {
+        let total = val["total_views"].as_u64().unwrap_or(0);
+        return format!("{total} saved view(s)");
+    }
+    if val["mode"].as_str() == Some("recall")
+        && let Some(vid) = val["view_id"].as_str()
+    {
+        let mut s = format!("recalled {vid}");
+        if let Some(lms) = val["landmarks"].as_array()
+            && !lms.is_empty()
+        {
+            let names: Vec<&str> = lms.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                s.push_str(&format!(" · {}", names.join(", ")));
+            }
+        }
+        return s;
+    }
     let mut parts = Vec::new();
     if val.get("oled").is_some() || val.get("leds").is_some() {
         let mut bits = Vec::new();
@@ -2175,10 +2248,25 @@ fn summarize_tool_result(val: &Value) -> String {
         val["stops_requested"].as_u64(),
     ) {
         let hazards = val["low_hazards"].as_array().map_or(0, Vec::len);
+        let kind = if val["mode"].as_str() == Some("sector") {
+            "sector"
+        } else {
+            "360°"
+        };
         if hazards > 0 {
             parts.push(format!("{done}/{req} stops · {hazards} low hazard(s)"));
         } else {
-            parts.push(format!("{done}/{req} stops · 360° pano + depth"));
+            parts.push(format!("{done}/{req} stops · {kind} pano + depth"));
+        }
+    }
+    if let Some(vid) = val["linked_view_id"].as_str() {
+        parts.push(format!("linked {vid}"));
+    }
+    if val["look_after"]["ok"] == true {
+        if let Some(vid) = val["look_after"]["view_id"].as_str() {
+            parts.push(format!("+look ({vid})"));
+        } else {
+            parts.push("+look".into());
         }
     }
     if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
@@ -4614,5 +4702,112 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         )));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn look_after_recall_view_and_sector_survey_attach_inline_previews_and_summaries() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-spatial".into(),
+                prompt: "Pivot, peek sector, and recall Totoro".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::Armed,
+            Some(131_072),
+            75,
+        );
+
+        // 1. step with look_after=true attaches post-move frame inline.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"step","arguments":{"kind":"pivot","angle_deg":30,"look_after":true}}}}}}"#
+            )
+            .is_none());
+        let hook1 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"step_id":7,"forward_clearance_m":0.78,"look_after":{"ok":true,"view_id":"v2","sha256":"aabbccdd","ext":"jpg"}}}}"#,
+        );
+        assert_eq!(
+            hook1,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("aabbccdd".into()),
+                ext: "jpg",
+                label: "After step (v2)".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[0].summary.as_deref(),
+            Some("clr 0.78 m · +look (v2)")
+        );
+
+        // 2. recall_view list vs recall photo.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"recall_view","arguments":{}}}}}}"#
+            )
+            .is_none());
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"list","total_views":3,"views":[]}}}"#
+            )
+            .is_none());
+        assert_eq!(
+            reducer.turn.tools[1].summary.as_deref(),
+            Some("3 saved view(s)")
+        );
+
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"recall_view","arguments":{"landmark":"totoro"}}}}}}"#
+            )
+            .is_none());
+        let hook3 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"recall","view_id":"v1","label":"Fixed front camera","landmarks":["totoro"],"sha256":"deadbeef","ext":"jpg"}}}"#,
+        );
+        assert_eq!(
+            hook3,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("deadbeef".into()),
+                ext: "jpg",
+                label: "Recalled v1 · Fixed front camera".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[2].summary.as_deref(),
+            Some("recalled v1 · totoro")
+        );
+
+        // 3. sector survey attaches Sector labels.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"tool","data":{"name":"survey_from_here","arguments":{"angles_deg":[-45,0,45]}}}}}}"#
+            )
+            .is_none());
+        let hook4 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"sector","stops_completed":3,"stops_requested":3,"panorama_sha256":"1111","depth_ring_sha256":"2222","low_hazards":[]}}}"#,
+        );
+        assert_eq!(
+            hook4,
+            Some(StreamHook::AttachMouseImages(vec![
+                MouseImageRef {
+                    sha256: Some("1111".into()),
+                    ext: "jpg",
+                    label: "Sector Survey Panorama (3/3 stops)".into(),
+                    fallback_snapshot: false,
+                },
+                MouseImageRef {
+                    sha256: Some("2222".into()),
+                    ext: "png",
+                    label: "Sector Depth + LiDAR Ring (3/3 stops)".into(),
+                    fallback_snapshot: false,
+                },
+            ]))
+        );
+        assert_eq!(
+            reducer.turn.tools[3].summary.as_deref(),
+            Some("3/3 stops · sector pano + depth")
+        );
     }
 }

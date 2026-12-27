@@ -131,6 +131,7 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         trail,
         trail_headings_deg,
         trail_saved_to_disk: m.trail_saved_to_disk.unwrap_or(false),
+        sightings: Vec::new(),
         landmarks: m
             .landmarks
             .into_iter()
@@ -533,12 +534,27 @@ impl MouseWorkspace {
     ) -> Result<Outcome> {
         let body = self.fetch_vitals(deadline, cancel.clone()).await?;
         let mut map = self.get_scene(deadline, cancel.clone()).await?;
+        map.sightings = self.views.map_sightlines(32);
         if self.sim.is_none() {
             // The live map is valid independently of gimbal telemetry. Only show
-            // a reported axis, never copy the simulated lens onto a live map.
+            // reported optics when explicitly calibrated, never invent a lens cone.
             map.pan_deg = body["gimbal_pan_deg"].as_f64();
+            if body["projection_calibrated"] == true
+                && let Some(fov) = body["horizontal_fov_deg"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+            {
+                map.camera_fov_deg = Some(fov);
+                if map.pan_deg.is_none() {
+                    map.pan_deg = Some(0.0);
+                }
+            }
         }
         let mut space = compact_space(&map);
+        let recent_views = self.views.list_recent(8);
+        if !recent_views.is_empty() {
+            space["recent_views"] = Value::Array(recent_views);
+        }
         if let Some(sim) = &self.sim {
             // Camera coverage changes while stationary, independently of
             // the map revision. Recheck the actual path again in follow().
@@ -670,6 +686,8 @@ impl MouseWorkspace {
             "stops_requested",
             "completed_full_circle",
             "net_drift_m",
+            "view_id",
+            "linked_view_id",
         ] {
             if let Some(v) = res.get(k) {
                 item[k] = v.clone();
@@ -814,6 +832,15 @@ impl MouseWorkspace {
                 let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
                     "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
+                if let Some(clr) = status["lidar"]["forward_clearance_m"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    result["forward_clearance_m"] = json!(round_mm(clr));
+                }
+                if let Some(reflex_veto) = status["lidar"]["reflex_veto"].as_bool() {
+                    result["reflex_veto"] = json!(reflex_veto);
+                }
                 if replanned {
                     result["replanned"] = json!(true);
                     result["initial_step_id"] = json!(initial_id);
@@ -1017,10 +1044,27 @@ impl MouseWorkspace {
                 }
             }
         };
+        let view_id_arg = match args.get("view_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 32)
+                    .ok_or("view_id must be a non-empty string (<= 32 chars)")?;
+                Some(s.to_owned())
+            }
+        };
+        let note_str = args["note"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(240)
+            .collect::<String>();
         let payload = json!({"name":name,"x_m":pos.x_m,"y_m":pos.y_m,"radius_m":radius,"low_obstacle":low,
             "kind":kind,
-            "note":args["note"].as_str().unwrap_or("").chars().take(240).collect::<String>()});
-        let result = if let Some(sim) = &mut self.sim {
+            "note":note_str});
+        let mut result = if let Some(sim) = &mut self.sim {
             if let Some(p) = sim
                 .pins
                 .iter_mut()
@@ -1036,6 +1080,19 @@ impl MouseWorkspace {
             self.live_post_json("/landmarks", Some(&payload), deadline, cancel)
                 .await?
         };
+        if let Some(vid) = view_id_arg {
+            let linked = self.views.link_landmark(
+                &vid,
+                name,
+                (!note_str.is_empty()).then_some(note_str.as_str()),
+            );
+            if let Some(linked_id) = linked {
+                self.views.save_for_notes(&self.notes_path);
+                result["linked_view_id"] = json!(linked_id);
+            } else {
+                result["linked_view_id"] = Value::Null;
+            }
+        }
         self.offered = None;
         Ok(result)
     }
