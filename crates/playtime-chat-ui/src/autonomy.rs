@@ -225,6 +225,10 @@ pub struct MissionState {
     pub last_battery_v: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_soc_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tether_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_motion_armed: Option<bool>,
 }
 
 fn default_version() -> u8 {
@@ -302,6 +306,8 @@ impl MissionState {
             last_note: None,
             last_battery_v: None,
             last_soc_pct: None,
+            last_tether_state: None,
+            last_motion_armed: None,
         }
     }
 
@@ -467,8 +473,8 @@ impl MissionState {
                     "[Autonomous Explorer · {stop_id} ({stop_index}/{}) · Phase 2/3: Document & Draw]\n\
                      Do NOT move wheels in this phase.\n\
                      Use one `scratch_run` Python (Pillow) call with `preview_images: [\"{overhead}\", \"{sketch}\"]` to create TWO distinct drawings plus a tiny JSON note:\n\
-                     1. `/scratch/{overhead}` (360×240 PNG): an **imaginary 2D overhead diagram** of this immediate area—Mouse in the center facing up, walls/boxes/plushies/furniture/floor borders sketched cleanly with clear text labels, and dashed arrows pointing toward 1–3 unvisited areas worth exploring next.\n\
-                     2. `/scratch/{sketch}` (320×200 PNG): a **small creative cartoon / field sketch** inspired by what you just saw here (e.g. Mouse reacting with a tiny speech bubble and the memorable landmark/scene).\n\
+                     1. `/scratch/{overhead}` (480×320 PNG): an **imaginary 2D overhead diagram** of this immediate area—Mouse in the center facing up (0° = up, negative bearings = LEFT/-X, positive bearings = RIGHT/+X, 180° = down). Sketch walls, boxes, plushies, furniture, and floor borders cleanly with short padded label pills so text never overlaps boxes or arrows, and draw dashed arrows toward 1–3 unvisited areas worth exploring next.\n\
+                     2. `/scratch/{sketch}` (360×240 PNG): a **small creative cartoon / field sketch** inspired by what you just saw here (e.g. Mouse reacting with a neat speech bubble and the memorable landmark/scene, keeping text cleanly inside boxes).\n\
                      3. `/scratch/{note_json}`: valid UTF-8 JSON with keys:\n\
                         `{{\"title\":\"3-6 word area title\",\"prose\":\"2-4 sentences of field-journal prose inspired by this spot\",\"landmarks\":[\"...\"],\"overhead_image\":\"{overhead}\",\"sketch_image\":\"{sketch}\",\"candidates\":[{{\"label\":\"short area name\",\"target_hint\":\"viewpoint ID or direction/distance\"}}]}}`.\n\
                      {known_stops}\n\
@@ -592,6 +598,12 @@ impl MissionState {
         if let Some(soc) = obs.soc_pct {
             self.last_soc_pct = Some(soc);
         }
+        if let Some(ref tether) = obs.tether_state {
+            self.last_tether_state = Some(tether.clone());
+        }
+        if let Some(armed) = obs.motion_armed {
+            self.last_motion_armed = Some(armed);
+        }
 
         // If the turn failed/stopped abnormally, pause safely for operator review.
         if turn.status != crate::model::TurnStatus::Completed {
@@ -681,36 +693,38 @@ impl MissionState {
 
                 // Pick next unvisited candidate on current stop, else backtrack to a junction,
                 // else try one frontier lookup via map viewpoints!
-                if let Some(cand) = self.next_pending_candidate_on(&stop_id) {
-                    self.phase = MissionPhase::Navigate {
+                let next_phase = if let Some(cand) = self.next_pending_candidate_on(&stop_id) {
+                    MissionPhase::Navigate {
                         from_stop_id: stop_id,
                         candidate_id: Some(cand.id),
                         target_label: cand.label,
                         target_hint: cand.target_hint,
-                    };
-                    self.last_note = None;
-                    let _ = self.save(journal_dir);
-                    StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode))
+                    }
                 } else if let Some(junction) = self.find_backtrack_junction().cloned() {
-                    self.phase = MissionPhase::Backtrack {
+                    MissionPhase::Backtrack {
                         target_stop_id: junction.id,
                         target_pose: junction.pose,
                         reason: "no new candidates here; backtracking to earlier junction".into(),
-                    };
-                    self.last_note = Some("Backtracking to earlier junction".into());
-                    let _ = self.save(journal_dir);
-                    StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode))
+                    }
                 } else {
-                    self.phase = MissionPhase::Navigate {
+                    MissionPhase::Navigate {
                         from_stop_id: stop_id,
                         candidate_id: None,
                         target_label: "Next unvisited map viewpoint".into(),
                         target_hint: "pick best unvisited viewpoint from get_map_image".into(),
-                    };
-                    self.last_note = None;
+                    }
+                };
+                self.phase = next_phase;
+                if let Some(gate_msg) = self.motion_gate_pause_reason(motion_mode) {
+                    self.status = MissionStatus::Paused;
+                    self.last_note = Some(gate_msg);
                     let _ = self.save(journal_dir);
-                    StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode))
+                    return StepDecision::Hold;
                 }
+                self.last_note = matches!(self.phase, MissionPhase::Backtrack { .. })
+                    .then(|| "Backtracking to earlier junction".into());
+                let _ = self.save(journal_dir);
+                StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode))
             }
             MissionPhase::Navigate {
                 from_stop_id,
@@ -745,7 +759,25 @@ impl MissionState {
                     return StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode));
                 }
 
-                // Navigation did not succeed (vetoed, blocked, or tethered).
+                // If the move could not run because tether is connected/unknown or motion
+                // isn't armed on the rover, pause cleanly WITHOUT marking the candidate blocked!
+                if obs.tether_blocked {
+                    self.status = MissionStatus::Paused;
+                    self.last_note = Some(
+                        "Paused: rover is tethered or charging — unplug, Confirm Unplugged & Resume"
+                            .into(),
+                    );
+                    let _ = self.save(journal_dir);
+                    return StepDecision::Hold;
+                }
+                if let Some(gate_msg) = self.motion_gate_pause_reason(motion_mode) {
+                    self.status = MissionStatus::Paused;
+                    self.last_note = Some(gate_msg);
+                    let _ = self.save(journal_dir);
+                    return StepDecision::Hold;
+                }
+
+                // Navigation actually failed/blocked on the physical route.
                 if let Some(cid) = candidate_id.as_deref() {
                     self.set_candidate_status(
                         &from_stop_id,
@@ -754,13 +786,6 @@ impl MissionState {
                         journal_dir,
                         journal,
                     );
-                }
-                if obs.tether_blocked {
-                    self.status = MissionStatus::Paused;
-                    self.last_note =
-                        Some("Paused: rover is tethered or charging — unplug and Resume".into());
-                    let _ = self.save(journal_dir);
-                    return StepDecision::Hold;
                 }
                 self.consecutive_nav_failures += 1;
                 if self.consecutive_nav_failures >= 2 {
@@ -884,6 +909,23 @@ impl MissionState {
         StepDecision::ContinueWithPrompt(self.build_phase_prompt(motion_mode))
     }
 
+    fn motion_gate_pause_reason(&self, motion_mode: MotionMode) -> Option<String> {
+        if let Some(tether) = self.last_tether_state.as_deref()
+            && tether != "disconnected"
+        {
+            return Some(format!(
+                "Paused before driving: tether is '{tether}' — unplug, click Confirm Unplugged & Resume"
+            ));
+        }
+        if motion_mode == MotionMode::Armed && self.last_motion_armed == Some(false) {
+            return Some(
+                "Paused before driving: rover motion_armed is false — check Arm / Confirm Unplugged & Resume"
+                    .into(),
+            );
+        }
+        None
+    }
+
     fn set_candidate_status(
         &mut self,
         stop_id: &str,
@@ -906,6 +948,8 @@ struct TurnObservations {
     view_id: Option<String>,
     battery_v: Option<f64>,
     soc_pct: Option<f64>,
+    tether_state: Option<String>,
+    motion_armed: Option<bool>,
     motion_succeeded: bool,
     tether_blocked: bool,
     looks_blocked: bool,
@@ -917,10 +961,28 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
         view_id: None,
         battery_v: None,
         soc_pct: None,
+        tether_state: None,
+        motion_armed: None,
         motion_succeeded: false,
         tether_blocked: false,
         looks_blocked: false,
     };
+    if let Some(tel) = &turn.telemetry {
+        if let (Some(x), Some(y)) = (tel.x_m, tel.y_m) {
+            obs.pose = Some(StopPose {
+                x_m: x,
+                y_m: y,
+                heading_deg: tel.heading_deg.unwrap_or(0.0),
+            });
+        }
+        obs.view_id = tel.view_id.clone();
+        obs.battery_v = tel.battery_v;
+        obs.soc_pct = tel.soc_pct;
+        obs.tether_state = tel.tether_state.clone();
+        obs.motion_armed = tel.motion_armed;
+        obs.motion_succeeded = tel.motion_succeeded;
+        obs.tether_blocked = tel.tether_blocked;
+    }
     for tool in &turn.tools {
         let Some(detail) = tool.detail.as_deref() else {
             continue;
@@ -930,31 +992,50 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
             .map(|(_, r)| r)
             .unwrap_or(detail);
         if let Ok(val) = serde_json::from_str::<Value>(json_str) {
-            if let Some(v) = val["battery_v"]
-                .as_f64()
-                .or_else(|| val["body"]["battery_v"].as_f64())
+            if obs.battery_v.is_none()
+                && let Some(v) = val["battery_v"]
+                    .as_f64()
+                    .or_else(|| val["body"]["battery_v"].as_f64())
             {
                 obs.battery_v = Some(v);
             }
-            if let Some(s) = val["soc_pct"]
-                .as_f64()
-                .or_else(|| val["body"]["soc_pct"].as_f64())
+            if obs.soc_pct.is_none()
+                && let Some(s) = val["soc_pct"]
+                    .as_f64()
+                    .or_else(|| val["body"]["soc_pct"].as_f64())
             {
                 obs.soc_pct = Some(s);
             }
-            for pose_val in [
-                &val["end_pose"],
-                &val["pose"],
-                &val["space"]["pose"],
-                &val["world"]["pose"],
-            ] {
-                if let Some(p) = parse_pose(pose_val) {
-                    obs.pose = Some(p);
+            if obs.tether_state.is_none()
+                && let Some(t) = val["tether_state"]
+                    .as_str()
+                    .or_else(|| val["body"]["tether_state"].as_str())
+            {
+                obs.tether_state = Some(t.to_owned());
+            }
+            if obs.motion_armed.is_none()
+                && let Some(a) = val["motion_armed"]
+                    .as_bool()
+                    .or_else(|| val["body"]["motion_armed"].as_bool())
+            {
+                obs.motion_armed = Some(a);
+            }
+            if obs.pose.is_none() {
+                for pose_val in [
+                    &val["end_pose"],
+                    &val["pose"],
+                    &val["space"]["pose"],
+                    &val["world"]["pose"],
+                ] {
+                    if let Some(p) = parse_pose(pose_val) {
+                        obs.pose = Some(p);
+                    }
                 }
             }
-            if let Some(vid) = val["view_id"]
-                .as_str()
-                .or_else(|| val["look_after"]["view_id"].as_str())
+            if obs.view_id.is_none()
+                && let Some(vid) = val["view_id"]
+                    .as_str()
+                    .or_else(|| val["look_after"]["view_id"].as_str())
             {
                 obs.view_id = Some(vid.to_owned());
             }
@@ -970,10 +1051,12 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
             {
                 obs.motion_succeeded = true;
             }
-        } else if matches!(
-            tool.name.as_str(),
-            "goto" | "navigate_to_viewpoint" | "move_path" | "step" | "orbit_landmark"
-        ) && tool.status == ToolStatus::Done
+        } else if !obs.motion_succeeded
+            && matches!(
+                tool.name.as_str(),
+                "goto" | "navigate_to_viewpoint" | "move_path" | "step" | "orbit_landmark"
+            )
+            && tool.status == ToolStatus::Done
         {
             // Fallback when tool detail was truncated beyond JSON validity.
             if !detail.contains("\"dry_run\": true") && !detail.contains("\"vetoed\": true") {
@@ -1453,6 +1536,88 @@ mod tests {
             mission.phase,
             MissionPhase::Backtrack { ref target_stop_id, .. } if target_stop_id == "stop_01"
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_tether_pauses_before_navigate_preserving_pose_and_pending_candidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-autonomy-tether-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let journal_dir = dir.join("journal");
+        let work_dir = dir.join("scratch/work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let mut journal = JournalStore::default();
+        let mut mission = MissionState::start(BehaviorId::Explorer, BehaviorConfig::default());
+
+        // Observe sees untruncated TurnTelemetry with pose (0.1, -0.2, 15.0) and tether="unknown".
+        let mut t_obs = done_turn(vec![], "Observed stop 1.");
+        t_obs.telemetry = Some(crate::model::TurnTelemetry {
+            x_m: Some(0.1),
+            y_m: Some(-0.2),
+            heading_deg: Some(15.0),
+            battery_v: Some(12.04),
+            soc_pct: Some(91.0),
+            tether_state: Some("unknown".into()),
+            motion_armed: Some(false),
+            view_id: Some("v1".into()),
+            motion_succeeded: false,
+            tether_blocked: false,
+        });
+        let d1 = mission.advance_after_turn(
+            &t_obs,
+            MotionMode::Armed,
+            &journal_dir,
+            Some(&work_dir),
+            &mut journal,
+        );
+        assert!(matches!(d1, StepDecision::ContinueWithPrompt(_)));
+        assert_eq!(
+            mission.stops[0].pose,
+            Some(StopPose {
+                x_m: 0.1,
+                y_m: -0.2,
+                heading_deg: 15.0,
+            })
+        );
+
+        // Document stop 1 with pending candidates -> must PAUSE before Navigate without marking blocked!
+        fs::write(
+            work_dir.join("stop_01_note.json"),
+            r#"{"title":"Shelf Outlook","prose":"Yellow duck ahead.","candidates":[{"label":"Viewpoint B","target_hint":"-73 deg"}]}"#,
+        )
+        .unwrap();
+        let t_doc = done_turn(vec![], "Documented stop 1.");
+        let d2 = mission.advance_after_turn(
+            &t_doc,
+            MotionMode::Armed,
+            &journal_dir,
+            Some(&work_dir),
+            &mut journal,
+        );
+        assert_eq!(d2, StepDecision::Hold);
+        assert_eq!(mission.status, MissionStatus::Paused);
+        assert_eq!(mission.consecutive_nav_failures, 0);
+        assert_eq!(
+            mission.stops[0].candidates[0].status,
+            CandidateStatus::Pending
+        );
+        assert!(
+            mission
+                .last_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Confirm Unplugged")
+        );
+        assert_eq!(
+            journal.entries[0].location_label.as_deref(),
+            Some("(0.10m, -0.20m) · 15°")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

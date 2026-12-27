@@ -27,7 +27,7 @@ pub use memory::{DurableMemoryEntry, DurableMemoryStore, MemoryFixtureInfo, Memo
 pub use model::{
     ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
     MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
-    SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+    SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnTelemetry, TurnUsage,
 };
 pub use panel::{ChatBackend, ChatCommand, ChatEvent, ChatPanel};
 pub use runner::{
