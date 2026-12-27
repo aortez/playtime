@@ -529,10 +529,11 @@ impl SpacewarsWorkspace {
             // Mutating app tools (governed by allow_app_control)
             "spacewars_ui_activate"
             | "spacewars_ui_press"
+            | "spacewars_host_training"
+            | "spacewars_host_launch"
             | "spacewars_clock_trigger"
             | "spacewars_clock_message"
             | "spacewars_clock_presents"
-            | "spacewars_host_launch"
             | "spacewars_host_pause"
             | "spacewars_input_press" => self
                 .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
@@ -1492,6 +1493,33 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
             cli.push(action.clone());
             Ok((cli, format!("Clock presents action `{action}`")))
         }
+        "spacewars_host_training" => {
+            let mut cli = vec!["host".into(), "training".into(), "--json".into()];
+            let mut details = Vec::new();
+            if let Some(view) = args.get("view").and_then(Value::as_str) {
+                cli.push("--view".into());
+                cli.push(view.into());
+                details.push(format!("view={view}"));
+            }
+            if let Some(panel) = args.get("panel").and_then(Value::as_str) {
+                cli.push("--panel".into());
+                cli.push(panel.into());
+                details.push(format!("panel={panel}"));
+            }
+            if let Some(run) = args.get("run").and_then(Value::as_str).map(str::trim)
+                && !run.is_empty()
+            {
+                cli.push("--run".into());
+                cli.push(run.into());
+                details.push(format!("run={run}"));
+            }
+            let summary = if details.is_empty() {
+                "Open Space Wars Training Viewer".to_owned()
+            } else {
+                format!("Open Training Viewer ({})", details.join(", "))
+            };
+            Ok((cli, summary))
+        }
         "spacewars_host_launch" => {
             let scenario = args["scenario"]
                 .as_str()
@@ -1764,6 +1792,24 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
             let action = args["action"].as_str().unwrap_or("seed").to_owned();
             sim.presents_state = action.clone();
             json!({"ok": true, "source": "simulated", "presents_action": action, "state": sim.clock_state_json()})
+        }
+        "spacewars_host_training" => {
+            sim.ui_revision += 1;
+            sim.screen = "launcher.training".into();
+            let view = args.get("view").and_then(Value::as_str).unwrap_or("split");
+            let panel = args
+                .get("panel")
+                .and_then(Value::as_str)
+                .unwrap_or("replay");
+            let run = args.get("run").and_then(Value::as_str).unwrap_or("live");
+            json!({
+                "ok": true,
+                "source": "simulated",
+                "view": view,
+                "panel": panel,
+                "run": run,
+                "state": sim.ui_state_json(),
+            })
         }
         "spacewars_host_launch" => {
             let scenario = args["scenario"]
@@ -2364,6 +2410,25 @@ mod tests {
         assert_eq!(
             launch_gated["display_command"],
             "spacewars-cli host launch --json -- clock"
+        );
+
+        let Outcome::Tool(train_view_gated) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_host_training".into(),
+                    arguments: json!({"view": "split", "run": "live"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(train_view_gated["pending_confirmation"], true);
+        assert_eq!(
+            train_view_gated["display_command"],
+            "spacewars-cli host training --json --view split --run live"
         );
 
         // Notes round-trip & size cap

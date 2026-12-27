@@ -178,6 +178,13 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 );
             }
         }
+        "spacewars_host_training" => {
+            if let Some(run) = arguments.get("run")
+                && run.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_host_training run must be a non-empty string".into());
+            }
+        }
         "spacewars_host_launch" => {
             if arguments
                 .get("scenario")
@@ -496,7 +503,7 @@ mod tests {
     #[test]
     fn spacewars_tools_validate_live_and_training_contracts() {
         let tools = ToolProfile::SpacewarsV1.tools(false);
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 29);
         assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
         assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
         assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
@@ -538,6 +545,19 @@ mod tests {
         assert!(
             validate_call(&tools, "spacewars_host_launch", &json!({"scenario": "   "})).is_some()
         );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_host_training",
+                &json!({"view": "split", "panel": "replay", "run": "live"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_host_training", &json!({})).is_none());
+        assert!(
+            validate_call(&tools, "spacewars_host_training", &json!({"view": "quad"})).is_some()
+        );
+        assert!(validate_call(&tools, "spacewars_host_training", &json!({"run": "  "})).is_some());
         assert!(
             validate_call(&tools, "spacewars_input_press", &json!({"button": "south"})).is_none()
         );

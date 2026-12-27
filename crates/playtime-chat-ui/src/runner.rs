@@ -2361,6 +2361,20 @@ fn summarize_tool_result(val: &Value) -> String {
     {
         if let Some(scen) = val["data"]["active_scenario"].as_str() {
             parts.push(format!("{scr} ({scen})"));
+        } else if scr == "launcher.training"
+            && let Some(controls) = val["data"]["controls"].as_array()
+        {
+            let find_val = |id: &str| {
+                controls
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(id))
+                    .and_then(|c| c["value"].as_str())
+            };
+            match (find_val("training.view"), find_val("training.panel")) {
+                (Some(v), Some(p)) if p != "replay" => parts.push(format!("{scr} ({v} · {p})")),
+                (Some(v), _) => parts.push(format!("{scr} ({v})")),
+                _ => parts.push(scr.to_owned()),
+            }
         } else {
             parts.push(scr.to_owned());
         }

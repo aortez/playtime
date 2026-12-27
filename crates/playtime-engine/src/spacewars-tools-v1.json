@@ -323,6 +323,33 @@
   {
     "type": "function",
     "function": {
+      "name": "spacewars_host_training",
+      "description": "Open the live Space Wars Training Viewer (launcher.training) on screen from any screen (including active gameplay like Clock) and optionally choose the replay view (current, best, or split), panel (replay, brain-current, brain-best, insights, runs, or steer), or watched run ('live' for the active job, or a run label like 'smb-v3'). Use this whenever the operator asks to show, watch, or switch the display to training (e.g. 'show me active training in split view' or 'show me smb-v3 best replay'). App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "view": {
+            "type": "string",
+            "enum": ["current", "best", "split"],
+            "description": "Replay layout: 'current' (latest generation), 'best' (champion), or 'split' (Latest on left, Best on right)."
+          },
+          "panel": {
+            "type": "string",
+            "enum": ["replay", "brain-current", "brain-best", "insights", "runs", "steer"],
+            "description": "Panel to show in the Training Viewer: 'replay' (main replay canvas), 'brain-current'/'brain-best' (Brain Inspector), 'insights', 'runs' (Training Manager), or 'steer' (Generation settings)."
+          },
+          "run": {
+            "type": "string",
+            "description": "Run to display on screen: 'live' (currently running job), a queue label (e.g. 'smb-v3', 'ship-v4'), numeric job ID, or catalog run name."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "spacewars_host_launch",
       "description": "Directly launch a named scenario (e.g. clock, spacewars, pizza, clock-launch) from any screen and wait until gameplay is active. Preferred over navigating launcher menus. App-control gated (queues Confirm & Run when App is Read-only).",
       "parameters": {
