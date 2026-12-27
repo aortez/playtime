@@ -388,6 +388,7 @@ impl ChatPanel {
     /// Pure UI draw pass (usable either via [`Self::show`] or by callers that
     /// drive commands manually).
     pub fn draw_ui(&mut self, ui: &mut egui::Ui) -> Vec<ChatCommand> {
+        ui.set_max_width(ui.available_width().max(240.0));
         let mut commands = Vec::new();
         let theme = self.theme;
         let controls = self.config.controls_enabled;
@@ -659,9 +660,11 @@ impl ChatPanel {
         if entries.is_empty() {
             return;
         }
+        let gallery_inner_w = (ui.available_width() - 22.0).max(140.0);
         theme
             .card_frame(Stroke::new(1.0, theme.sky.linear_multiply(0.45)))
             .show(ui, |ui| {
+                ui.set_max_width(gallery_inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Session Media ({})", entries.len()))
@@ -683,6 +686,7 @@ impl ChatPanel {
                 ui.add_space(4.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("playtime-chat-media-gallery")
+                    .max_width(gallery_inner_w)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (turn_num, img) in &entries {
@@ -693,29 +697,33 @@ impl ChatPanel {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(4))
                                     .show(ui, |ui| {
-                                        ui.set_width(132.0);
-                                        if let Some(tex) = self.textures.get(&img.id) {
-                                            let sz = tex.size_vec2();
-                                            let scale =
-                                                (124.0 / sz.x.max(1.0)).min(76.0 / sz.y.max(1.0));
-                                            let resp = ui.add(
-                                                egui::Image::new((tex.id(), sz * scale))
-                                                    .sense(egui::Sense::click()),
-                                            );
-                                            if resp.on_hover_text("Click to enlarge").clicked() {
-                                                self.enlarged_image =
-                                                    Some((img.id.clone(), img.label.clone()));
+                                        ui.vertical(|ui| {
+                                            ui.set_width(124.0);
+                                            ui.set_max_width(124.0);
+                                            if let Some(tex) = self.textures.get(&img.id) {
+                                                let sz = tex.size_vec2();
+                                                let scale = (124.0 / sz.x.max(1.0))
+                                                    .min(76.0 / sz.y.max(1.0));
+                                                let resp = ui.add(
+                                                    egui::Image::new((tex.id(), sz * scale))
+                                                        .sense(egui::Sense::click()),
+                                                );
+                                                if resp.on_hover_text("Click to enlarge").clicked()
+                                                {
+                                                    self.enlarged_image =
+                                                        Some((img.id.clone(), img.label.clone()));
+                                                }
                                             }
-                                        }
-                                        let caption = format!("T{turn_num} · {}", img.label);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(caption)
-                                                    .small()
-                                                    .color(theme.ink_secondary),
-                                            )
-                                            .truncate(),
-                                        );
+                                            let caption = format!("T{turn_num} · {}", img.label);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(caption)
+                                                        .small()
+                                                        .color(theme.ink_secondary),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
                                     });
                             }
                         });
@@ -938,8 +946,10 @@ impl ChatPanel {
                     );
                 } else {
                     let entries = self.memory.entries.clone();
+                    let mem_scroll_w = ui.available_width().max(160.0);
                     egui::ScrollArea::vertical()
                         .id_salt("playtime-chat-memory-list")
+                        .max_width(mem_scroll_w)
                         .max_height(180.0)
                         .show(ui, |ui| {
                             for entry in &entries {
@@ -1100,8 +1110,10 @@ impl ChatPanel {
                     });
                 });
                 ui.add_space(4.0);
+                let notes_scroll_w = ui.available_width().max(160.0);
                 let resp = egui::ScrollArea::vertical()
                     .id_salt("playtime-chat-notes-scroll")
+                    .max_width(notes_scroll_w)
                     .max_height(130.0)
                     .show(ui, |ui| {
                         ui.add_enabled(
@@ -1213,8 +1225,10 @@ impl ChatPanel {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
+                let composer_w = ui.available_width().max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("playtime-chat-composer-scroll")
+                    .max_width(composer_w)
                     .max_height(112.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -1323,6 +1337,7 @@ impl ChatPanel {
 
         egui::ScrollArea::vertical()
             .id_salt(("playtime-chat-scroll", &self.selected_session))
+            .max_width(panel_width)
             .max_height(transcript_height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -1436,6 +1451,9 @@ impl ChatPanel {
                                             .corner_radius(CornerRadius::same(6))
                                             .inner_margin(Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
+                                                ui.set_max_width(
+                                                    (card_inner_width - 18.0).max(120.0),
+                                                );
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(detail)
@@ -1450,14 +1468,36 @@ impl ChatPanel {
                                 }
                             }
 
-                            // Inline images (e.g., Mouse camera frames or map snapshots)
+                            // Inline images (e.g., Mouse camera frames or map snapshots).
+                            // Lay out explicit fixed-column rows rather than putting nested
+                            // `Frame` containers inside `horizontal_wrapped`, because egui does
+                            // not wrap nested `Frame::show` sub-UIs and would otherwise stretch
+                            // the enclosing dock panel horizontally across all images.
                             if !turn.images.is_empty() {
                                 ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for img in &turn.images {
-                                        self.draw_inline_image(ui, img, card_inner_width);
+                                let cols = if turn.images.len() == 1 || card_inner_width < 320.0 {
+                                    1
+                                } else {
+                                    2
+                                };
+                                let gap = ui.spacing().item_spacing.x;
+                                let tile_outer_w = if cols == 1 {
+                                    card_inner_width
+                                } else {
+                                    ((card_inner_width - gap * (cols as f32 - 1.0)) / cols as f32)
+                                        .floor()
+                                        .max(120.0)
+                                };
+                                for (row_idx, row) in turn.images.chunks(cols).enumerate() {
+                                    if row_idx > 0 {
+                                        ui.add_space(4.0);
                                     }
-                                });
+                                    ui.horizontal(|ui| {
+                                        for img in row {
+                                            self.draw_inline_image(ui, img, tile_outer_w);
+                                        }
+                                    });
+                                }
                             }
 
                             // Collapsible thinking
@@ -1520,14 +1560,17 @@ impl ChatPanel {
             });
     }
 
-    fn draw_inline_image(&mut self, ui: &mut egui::Ui, img: &TurnImage, max_width: f32) {
+    fn draw_inline_image(&mut self, ui: &mut egui::Ui, img: &TurnImage, max_outer_width: f32) {
         self.ensure_image_texture(ui.ctx(), img);
         let Some(tex) = self.textures.get(&img.id) else {
             return;
         };
         let tex_sz = tex.size_vec2();
-        let target_w = max_width.min(440.0);
-        let scale = (target_w / tex_sz.x.max(1.0)).min(300.0 / tex_sz.y.max(1.0));
+        // Reserve 4 px inner margin + 1 px border stroke on left and right.
+        let inner_budget = (max_outer_width - 10.0).max(64.0);
+        let target_w = inner_budget.min(440.0);
+        let max_h = if inner_budget < 260.0 { 160.0 } else { 300.0 };
+        let scale = (target_w / tex_sz.x.max(1.0)).min(max_h / tex_sz.y.max(1.0));
         let draw_sz = tex_sz * scale;
         egui::Frame::NONE
             .fill(self.theme.bg_inset)
@@ -1535,16 +1578,23 @@ impl ChatPanel {
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
-                let resp =
-                    ui.add(egui::Image::new((tex.id(), draw_sz)).sense(egui::Sense::click()));
-                if resp.on_hover_text("Click to enlarge").clicked() {
-                    self.enlarged_image = Some((img.id.clone(), img.label.clone()));
-                }
-                ui.label(
-                    RichText::new(&img.label)
-                        .small()
-                        .color(self.theme.ink_muted),
-                );
+                ui.vertical(|ui| {
+                    ui.set_width(inner_budget);
+                    ui.set_max_width(inner_budget);
+                    let resp =
+                        ui.add(egui::Image::new((tex.id(), draw_sz)).sense(egui::Sense::click()));
+                    if resp.on_hover_text("Click to enlarge").clicked() {
+                        self.enlarged_image = Some((img.id.clone(), img.label.clone()));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&img.label)
+                                .small()
+                                .color(self.theme.ink_muted),
+                        )
+                        .truncate(),
+                    );
+                });
             });
     }
 }
@@ -2046,5 +2096,91 @@ mod tests {
             turn_id: "t1".into(),
             card_id: "m2".into(),
         }));
+    }
+
+    #[test]
+    fn docked_left_panel_never_overflows_width_with_multiple_images_or_wide_code() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([40, 120, 180, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 640x480 png");
+
+        let mut cfg = ChatConfigView {
+            title: "Mouse Chat".into(),
+            ..Default::default()
+        };
+        cfg.controls_enabled = true;
+        let mut panel = ChatPanel::new(cfg);
+        let images = (0..4)
+            .map(|i| crate::model::TurnImage {
+                id: format!("img-{i}"),
+                label: format!(
+                    "Mouse look frame #{i} with a very long descriptive caption that should truncate cleanly"
+                ),
+                mime: "image/png".into(),
+                bytes: png_bytes.clone(),
+            })
+            .collect();
+        let wide_code = format!("```\n{}\n```", "x".repeat(260));
+        let long_bullet = format!(
+            "- **Left diagonal:** {}\n\n{wide_code}",
+            "long narrative text that must wrap cleanly inside the 460 px dock ".repeat(6)
+        );
+        panel.apply_event(ChatEvent::HistoryLoaded {
+            session_id: "s-wide".into(),
+            turns: vec![ChatTurn {
+                id: "t1".into(),
+                prompt: "Survey and check around the corner".into(),
+                status: TurnStatus::Completed,
+                images,
+                assistant_text: long_bullet,
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+
+        let mut backend = MockBackend::default();
+        let drawer_w = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let central_w = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+        let drawer_w_c = std::rc::Rc::clone(&drawer_w);
+        let central_w_c = std::rc::Rc::clone(&central_w);
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(2560.0, 1080.0))
+            .build_ui(move |ui| {
+                let left_resp = egui::Panel::left("operator_chat_drawer")
+                    .resizable(true)
+                    .default_size(460.0)
+                    .size_range(380.0..=780.0)
+                    .show_inside(ui, |ui| {
+                        panel.show(ui, &mut backend);
+                    });
+                drawer_w_c.set(left_resp.response.rect.width());
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    central_w_c.set(ui.available_width());
+                });
+            });
+        harness.run();
+        // Open the Media gallery as well and verify it also respects the drawer width.
+        harness.get_by_label("Media (4)").click();
+        harness.run();
+        drop(harness);
+
+        assert!(
+            drawer_w.get() <= 470.0,
+            "left chat drawer overflowed width: got {} px (expected <= 470 px)",
+            drawer_w.get()
+        );
+        assert!(
+            central_w.get() >= 2050.0,
+            "central panel lost width to chat drawer overflow: got {} px",
+            central_w.get()
+        );
     }
 }
