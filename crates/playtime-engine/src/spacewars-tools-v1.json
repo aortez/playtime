@@ -39,17 +39,29 @@
     "type": "function",
     "function": {
       "name": "spacewars_ui_wait",
-      "description": "Poll the Space Wars UI until all supplied conditions match (at least one of screen, scenario, or revision_after is required).",
+      "description": "Poll the Space Wars UI until all supplied conditions match (at least one of screen, scenario, or revision_after is required). Note: screen is a UI screen ID like 'gameplay' or 'launcher.main', NOT a scenario name — pass scenario names like 'clock' in the `scenario` parameter.",
       "parameters": {
         "type": "object",
         "properties": {
           "screen": {
             "type": "string",
-            "description": "Wait for this screen ID (e.g. launcher.main, gameplay, pause.main, launcher.training)."
+            "enum": [
+              "launcher.updates", "pause.updates", "launcher.busy", "launcher.main",
+              "launcher.art-studio", "launcher.training", "launcher.sound", "launcher.info",
+              "launcher.autostart", "launcher.controllers", "launcher.network", "launcher.stations",
+              "launcher.settings", "launcher.clock-look", "launcher.clock-artwork",
+              "launcher.clock-events", "launcher.clock-fonts", "launcher.controls",
+              "launcher.touch-test", "gameplay", "pause.main", "pause.sound", "pause.info",
+              "pause.autostart", "pause.controllers", "pause.network", "pause.stations",
+              "pause.controls", "pause.more", "pause.play", "pause.invite", "pause.events",
+              "pause.clock", "pause.clock-look", "pause.clock-artwork", "pause.clock-events",
+              "pause.clock-fonts", "pause.art-studio", "game-over"
+            ],
+            "description": "Wait for this UI screen ID (e.g. launcher.main, gameplay, pause.main, launcher.training)."
           },
           "scenario": {
             "type": "string",
-            "description": "Wait for this active or selected scenario name (e.g. clock, spacewars)."
+            "description": "Wait for this active or selected scenario ID (e.g. clock, spacewars, pizza)."
           },
           "revision_after": {
             "type": "integer",
@@ -63,6 +75,18 @@
             "description": "Maximum seconds to wait (default 10)."
           }
         },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_host_scenarios",
+      "description": "List all available launcher scenarios with their exact IDs, display names, main/extra category, Clock-control support, and active/selected flags. Use this before spacewars_host_launch instead of cycling launcher menus.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
         "additionalProperties": false
       }
     }
@@ -110,7 +134,14 @@
           },
           "event": {
             "type": "string",
-            "description": "Event ID to match (e.g. duck, crow, tanks, chess, marquee, rain, snow)."
+            "enum": [
+              "falling", "color-cycle", "meltdown", "duck", "marquee", "digit-slide",
+              "rain", "crow", "explosion", "aquarium", "cell-swap", "grass",
+              "slot-machine", "spider", "coins", "tanks", "chess", "snow",
+              "evergreen", "cocoa", "life", "santa", "new-year", "counting-sheep",
+              "calendar", "night-sky"
+            ],
+            "description": "Event ID to match (e.g. duck, crow, santa, tanks, chess, marquee, rain, snow)."
           },
           "event_id": {
             "type": "integer",
@@ -197,7 +228,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_trigger",
-      "description": "Trigger a named Clock event preview from idle (e.g. duck, crow, tanks, chess, marquee, rain, snow, meltdown, falling). App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Trigger a named Clock event preview from idle (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -292,6 +323,30 @@
   {
     "type": "function",
     "function": {
+      "name": "spacewars_host_launch",
+      "description": "Directly launch a named scenario (e.g. clock, spacewars, pizza, clock-launch) from any screen and wait until gameplay is active. Preferred over navigating launcher menus. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "scenario": {
+            "type": "string",
+            "description": "Exact scenario ID from spacewars_host_scenarios (e.g. clock, spacewars, pizza)."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "Maximum seconds to wait for gameplay to start (default 15)."
+          }
+        },
+        "required": ["scenario"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "spacewars_host_pause",
       "description": "Pause active Space Wars gameplay and wait for the pause menu. App-control gated (queues Confirm & Run when App is Read-only).",
       "parameters": {
@@ -321,7 +376,11 @@
         "properties": {
           "button": {
             "type": "string",
-            "description": "Named virtual button (e.g. a, b, up, down, left, right, start, select, thrust, fire)."
+            "enum": [
+              "up", "down", "left", "right", "south", "east", "north", "west",
+              "left-shoulder", "right-shoulder", "start", "select"
+            ],
+            "description": "Named virtual controller button (use south/east/north/west rather than a/b)."
           },
           "player": {
             "type": "integer",
@@ -442,7 +501,7 @@
             "enum": [
               "auto", "2d", "1d", "clock-crow", "clock-tank", "spaceling",
               "spacewars-ship", "nes-falling", "nes-smb", "nes-contra", "nes-smb2",
-              "nes-bubble-bobble"
+              "nes-bubble-bobble", "nes-smb3"
             ],
             "description": "Course suite preset (default auto)."
           },
@@ -508,7 +567,7 @@
           },
           "recipe_or_run": {
             "type": "string",
-            "description": "For kind=train: recipe slug (duck-clock, crow-clock, tank-clock, spaceling, ship-spacewars, nes-falling, nes-smb, nes-contra, nes-smb2, nes-bubble-bobble). For kind=resume: catalog run name, queue label, or server run path."
+            "description": "For kind=train: recipe slug (duck-clock, crow-clock, tank-clock, spaceling, ship-spacewars, nes-falling, nes-smb, nes-contra, nes-smb2, nes-bubble-bobble, nes-smb3). For kind=resume: catalog run name, queue label, or server run path."
           },
           "name": {
             "type": "string",

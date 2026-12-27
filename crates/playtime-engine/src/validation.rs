@@ -178,6 +178,15 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 );
             }
         }
+        "spacewars_host_launch" => {
+            if arguments
+                .get("scenario")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_host_launch requires a non-empty scenario ID".into());
+            }
+        }
         "training_queue_enqueue" => {
             const RECIPES: &[&str] = &[
                 "duck-clock",
@@ -190,6 +199,7 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 "nes-contra",
                 "nes-smb2",
                 "nes-bubble-bobble",
+                "nes-smb3",
             ];
             let target = arguments
                 .get("recipe_or_run")
@@ -486,7 +496,7 @@ mod tests {
     #[test]
     fn spacewars_tools_validate_live_and_training_contracts() {
         let tools = ToolProfile::SpacewarsV1.tools(false);
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 28);
         assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
         assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
         assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
@@ -512,6 +522,39 @@ mod tests {
                 &tools,
                 "spacewars_ui_wait",
                 &json!({"screen": "gameplay", "timeout_secs": 5})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_ui_wait", &json!({"screen": "clock"})).is_some());
+        assert!(validate_call(&tools, "spacewars_host_scenarios", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_host_launch",
+                &json!({"scenario": "clock", "timeout_secs": 15})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_host_launch", &json!({"scenario": "   "})).is_some()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_input_press", &json!({"button": "south"})).is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_input_press", &json!({"button": "a"})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "santa"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "nes-smb3", "name": "smb3-v1"})
             )
             .is_none()
         );

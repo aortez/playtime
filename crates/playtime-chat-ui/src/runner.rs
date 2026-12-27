@@ -2337,6 +2337,11 @@ fn summarize_tool_result(val: &Value) -> String {
         }
     } else if let Some(runs) = val["data"]["runs"].as_array() {
         parts.push(format!("{} catalog run(s)", runs.len()));
+    } else if let Some(scenarios) = val["data"]["scenarios"]
+        .as_array()
+        .or_else(|| val["scenarios"].as_array())
+    {
+        parts.push(format!("{} scenario(s)", scenarios.len()));
     } else if let Some(done) = val["data"]["completed_generations"].as_u64() {
         let mut bits = vec![format!("gen {done}")];
         if let Some(tier) = val["data"]["current_tier"].as_u64() {
@@ -2354,7 +2359,11 @@ fn summarize_tool_result(val: &Value) -> String {
         .as_str()
         .or_else(|| val["screen"].as_str())
     {
-        parts.push(scr.to_owned());
+        if let Some(scen) = val["data"]["active_scenario"].as_str() {
+            parts.push(format!("{scr} ({scen})"));
+        } else {
+            parts.push(scr.to_owned());
+        }
     }
     if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
         parts.push(format!("{w}x{h}"));

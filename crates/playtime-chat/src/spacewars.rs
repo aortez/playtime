@@ -494,6 +494,15 @@ impl SpacewarsWorkspace {
                 .tool_ui_wait(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "spacewars_host_scenarios" => self
+                .tool_spacewars_readonly(
+                    &["host", "scenarios", "--json"],
+                    "host_scenarios",
+                    deadline,
+                    cancel,
+                )
+                .await
+                .map(Outcome::Tool),
             "spacewars_clock_state" => self
                 .tool_spacewars_readonly(
                     &["clock", "state", "--json"],
@@ -523,6 +532,7 @@ impl SpacewarsWorkspace {
             | "spacewars_clock_trigger"
             | "spacewars_clock_message"
             | "spacewars_clock_presents"
+            | "spacewars_host_launch"
             | "spacewars_host_pause"
             | "spacewars_input_press" => self
                 .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
@@ -729,6 +739,18 @@ impl SpacewarsWorkspace {
         if let Some(sim) = &self.sim {
             return Ok(match sim_kind {
                 "ui_state" => sim.ui_state_json(),
+                "host_scenarios" => json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "schema_version": 1,
+                    "active_scenario": if sim.screen.starts_with("launcher") { Value::Null } else { json!(sim.scenario) },
+                    "selected_scenario": sim.scenario,
+                    "scenarios": [
+                        {"id": "clock", "display_name": "Clock", "category": "main", "supports_clock_controls": true, "supports_benchmark": false, "active": sim.scenario == "clock", "selected": sim.scenario == "clock"},
+                        {"id": "spacewars", "display_name": "Space-Wars", "category": "main", "supports_clock_controls": false, "supports_benchmark": true, "active": sim.scenario == "spacewars", "selected": sim.scenario == "spacewars"},
+                        {"id": "clock-launch", "display_name": "Clock Launch", "category": "extra", "supports_clock_controls": true, "supports_benchmark": false, "active": sim.scenario == "clock-launch", "selected": sim.scenario == "clock-launch"},
+                    ],
+                }),
                 "clock_state" => sim.clock_state_json(),
                 "clock_events" => json!({
                     "ok": true,
@@ -1470,6 +1492,21 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
             cli.push(action.clone());
             Ok((cli, format!("Clock presents action `{action}`")))
         }
+        "spacewars_host_launch" => {
+            let scenario = args["scenario"]
+                .as_str()
+                .ok_or("missing scenario")?
+                .trim()
+                .to_owned();
+            let mut cli = vec!["host".into(), "launch".into(), "--json".into()];
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push("--".into());
+            cli.push(scenario.clone());
+            Ok((cli, format!("Launch scenario `{scenario}`")))
+        }
         "spacewars_host_pause" => {
             let mut cli = vec!["host".into(), "pause".into(), "--json".into()];
             if let Some(r) = args.get("expect_revision").and_then(Value::as_u64) {
@@ -1727,6 +1764,17 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
             let action = args["action"].as_str().unwrap_or("seed").to_owned();
             sim.presents_state = action.clone();
             json!({"ok": true, "source": "simulated", "presents_action": action, "state": sim.clock_state_json()})
+        }
+        "spacewars_host_launch" => {
+            let scenario = args["scenario"]
+                .as_str()
+                .unwrap_or("clock")
+                .trim()
+                .to_owned();
+            sim.ui_revision += 1;
+            sim.screen = "gameplay".into();
+            sim.scenario = scenario.clone();
+            json!({"ok": true, "source": "simulated", "launched": scenario, "state": sim.ui_state_json()})
         }
         "spacewars_host_pause" => {
             sim.ui_revision += 1;
@@ -2276,6 +2324,47 @@ mod tests {
             panic!("expected tool result");
         };
         assert_eq!(app_still_gated["pending_confirmation"], true);
+
+        let Outcome::Tool(scenarios) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_host_scenarios".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(scenarios["ok"], true);
+        assert!(
+            scenarios["scenarios"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "clock" && s["supports_clock_controls"] == true)
+        );
+
+        let Outcome::Tool(launch_gated) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_host_launch".into(),
+                    arguments: json!({"scenario": "clock"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(launch_gated["pending_confirmation"], true);
+        assert_eq!(
+            launch_gated["display_command"],
+            "spacewars-cli host launch --json -- clock"
+        );
 
         // Notes round-trip & size cap
         let Outcome::Tool(wr) = ws_train
