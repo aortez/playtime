@@ -2612,3 +2612,225 @@ print("ok")
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn look_after_attaches_post_move_view_and_free_motion_clearance() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-look-after-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let notes = dir.join("mouse-notes.md");
+
+    let (mut ws, server) = fixture(vec![
+        // 1) step(pivot 30, look_after=true) -> GET /status, POST /step, GET /motion (with lidar),
+        //    then capture_view -> GET /status, GET /snapshot.jpg x2
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":11,"move":"pivot:30.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({
+                "mode":"idle",
+                "lidar":{"forward_clearance_m":0.784,"reflex_veto":false},
+                "last_step":{"step_id":11,"move_spec":"pivot:30.0","stop_reason":"target_reached","settled_at_rest":true,"gyro_deg":30.1,"travel_cm":0.0}
+            }),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":false}},
+                "world":{"pose":{"x_m":0.1,"y_m":0.2,"heading_deg":30.1}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.784,"reflex_veto":false}}
+            }),
+        ),
+        frame(20),
+        frame(21),
+        // 2) goto(dry_run=true, look_after=true) -> must NOT capture a camera frame!
+        reply(
+            "POST /goto",
+            json!({"ok":true,"dry_run":true,"plan":{"goal_world":[0.5,0.0],"total_length_m":0.4}}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+
+    let req = ToolRequest {
+        name: "step".into(),
+        arguments: json!({"kind":"pivot","angle_deg":30,"look_after":true}),
+    };
+    let outcome = ws
+        .execute_tool(
+            &req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match outcome {
+        Outcome::ToolWithImages { result, images } => {
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["forward_clearance_m"], 0.784);
+            assert_eq!(result["reflex_veto"], false);
+            assert_eq!(result["look_after"]["ok"], true);
+            assert_eq!(result["look_after"]["view_id"], "v1");
+            assert_eq!(result["look_after"]["ext"], "jpg");
+            assert_eq!(result["look_after"]["forward_clearance_m"], 0.784);
+            assert_eq!(images.len(), 1);
+            assert_eq!(
+                result["look_after"]["sha256"].as_str(),
+                Some(images[0].sha256.as_str())
+            );
+        }
+        other => panic!("expected ToolWithImages from look_after, got {other:?}"),
+    }
+
+    let dry_req = ToolRequest {
+        name: "goto".into(),
+        arguments: json!({"x_m":0.5,"y_m":0.0,"dry_run":true,"look_after":true}),
+    };
+    let dry_out = ws
+        .execute_tool(
+            &dry_req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match dry_out {
+        Outcome::Tool(v) => {
+            assert_eq!(v["dry_run"], true);
+            assert!(v.get("look_after").is_none());
+        }
+        other => panic!("dry_run with look_after must not capture frame: {other:?}"),
+    }
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-views-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let notes = dir.join("mouse-notes.md");
+
+    let uncal_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":false}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
+    let cal_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":true,"horizontal_fov_deg":118.0}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
+
+    let mut script = vec![
+        // 1) look -> records v1
+        uncal_status(),
+        frame(1),
+        frame(2),
+    ];
+    // 2) record_landmark(view_id="latest")
+    script.extend(snapshot(1, 0.5));
+    script.push(reply("POST /landmarks", json!({"ok":true})));
+    // 3) get_map_image uncalibrated -> recent_views + sightlines, approx_horizontal_fov_deg == null
+    script.push(uncal_status());
+    script.extend(snapshot(2, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+    // 4) get_map_image calibrated -> approx_horizontal_fov_deg == 118.0, camera_pan_deg == 0.0
+    script.push(cal_status());
+    script.extend(snapshot(3, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+
+    let (mut ws, server) = fixture(script).await;
+    ws.notes_path = notes.clone();
+
+    let shot = call(&mut ws, "look", json!({})).await;
+    assert_eq!(shot["view_id"], "v1", "{shot}");
+
+    let pin = call(
+        &mut ws,
+        "record_landmark",
+        json!({
+            "name":"totoro",
+            "dx_m":0.4,
+            "dy_m":0.0,
+            "radius_m":0.1,
+            "low_obstacle":false,
+            "kind":"plush",
+            "note":"Green plush facing robot",
+            "view_id":"latest"
+        }),
+    )
+    .await;
+    assert_eq!(pin["linked_view_id"], "v1", "{pin}");
+
+    let map_uncal = call(&mut ws, "get_map_image", json!({})).await;
+    assert!(map_uncal["space"]["approx_horizontal_fov_deg"].is_null());
+    assert!(map_uncal["space"]["camera_pan_deg"].is_null());
+    assert_eq!(map_uncal["space"]["recent_views"][0]["view_id"], "v1");
+    assert_eq!(
+        map_uncal["space"]["recent_views"][0]["landmarks"],
+        json!(["totoro"])
+    );
+
+    let map_cal = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map_cal["space"]["approx_horizontal_fov_deg"], 118.0);
+    assert_eq!(map_cal["space"]["camera_pan_deg"], 0.0);
+
+    server.await.unwrap();
+
+    // Reopen fresh workspace pointing at the same session directory (post-compaction/restart).
+    let mut reopened = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        notes,
+    )
+    .unwrap();
+    let list = call(&mut reopened, "recall_view", json!({})).await;
+    assert_eq!(list["mode"], "list");
+    assert_eq!(list["total_views"], 1);
+    assert_eq!(list["views"][0]["view_id"], "v1");
+
+    let recall_req = ToolRequest {
+        name: "recall_view".into(),
+        arguments: json!({"landmark":"TOTORO"}),
+    };
+    let recalled = reopened
+        .execute_tool(
+            &recall_req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match recalled {
+        Outcome::ToolWithImages { result, images } => {
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["mode"], "recall");
+            assert_eq!(result["view_id"], "v1");
+            assert_eq!(result["landmarks"], json!(["totoro"]));
+            assert_eq!(result["ext"], "jpg");
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].media_type, "image/jpeg");
+        }
+        other => panic!("expected recalled ToolWithImages, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

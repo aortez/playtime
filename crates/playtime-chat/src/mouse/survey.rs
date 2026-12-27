@@ -522,7 +522,7 @@ fn pivot_legs(delta_deg: f64) -> Vec<f64> {
     vec![leg; count]
 }
 
-fn parse_status_pose(status: &Value) -> MapPose {
+pub(super) fn parse_status_pose(status: &Value) -> MapPose {
     let p = &status["world"]["pose"];
     let x = p.get("x_m").and_then(Value::as_f64).unwrap_or(0.0);
     let y = p.get("y_m").and_then(Value::as_f64).unwrap_or(0.0);
@@ -533,7 +533,23 @@ fn parse_status_pose(status: &Value) -> MapPose {
     }
 }
 
-fn format_bearing_label(index: usize, deg: f64) -> String {
+fn shortest_angle_delta_deg(from: f64, to: f64) -> f64 {
+    (to - from + 180.0).rem_euclid(360.0) - 180.0
+}
+
+fn format_bearing_label(index: usize, deg: f64, sector_mode: bool) -> String {
+    if sector_mode {
+        let rounded = deg.round() as i32;
+        let tag = match rounded {
+            0 => "0° (start)".to_owned(),
+            90 => "+90° (right)".to_owned(),
+            -90 => "-90° (left)".to_owned(),
+            180 | -180 => "±180° (rear)".to_owned(),
+            n if n > 0 => format!("+{n}°"),
+            n => format!("{n}°"),
+        };
+        return format!("#{index} {tag}");
+    }
     let norm = deg.rem_euclid(360.0).round() as i32;
     let tag = match norm {
         0 | 360 => "0° (start)".to_owned(),
@@ -548,6 +564,7 @@ fn format_bearing_label(index: usize, deg: f64) -> String {
 /// Render all survey frames into a compact, labeled contact-sheet panorama JPEG.
 fn render_survey_panorama(
     stops: &[SurveyStop],
+    sector_mode: bool,
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     let count = stops.len().max(1);
     let (cols, tile_w, tile_h) = match count {
@@ -581,7 +598,7 @@ fn render_survey_panorama(
             header_h as f32,
             [18, 30, 42, 255],
         );
-        let title = format_bearing_label(stop.index, stop.nominal_bearing_deg);
+        let title = format_bearing_label(stop.index, stop.nominal_bearing_deg, sector_mode);
         canvas.text(
             x0 as f32 + 6.0,
             y0 as f32 + 18.0,
@@ -648,10 +665,11 @@ fn render_survey_panorama(
     Ok((jpeg, width, height))
 }
 
-/// Render a 360° polar radar plot combining ToF 8x8 depth cells and LiDAR
-/// forward clearances around the full survey circle (forward = start heading up).
+/// Render a polar radar plot combining ToF 8x8 depth cells and LiDAR
+/// forward clearances around the surveyed headings (forward = start heading up).
 fn render_survey_depth_ring(
     stops: &[SurveyStop],
+    sector_mode: bool,
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     const SIZE: u32 = 560;
     const CX: f32 = 280.0;
@@ -669,7 +687,11 @@ fn render_survey_depth_ring(
         14.0,
         19.0,
         14.0,
-        "360° Survey Depth + LiDAR Ring (start heading UP)",
+        if sector_mode {
+            "Sector Survey Depth + LiDAR Ring (start heading UP)"
+        } else {
+            "360° Survey Depth + LiDAR Ring (start heading UP)"
+        },
         [228, 238, 248, 255],
     );
     c.text(
@@ -781,27 +803,125 @@ fn render_survey_depth_ring(
 }
 
 impl MouseWorkspace {
+    async fn execute_survey_pivot_delta(
+        &mut self,
+        delta_deg: f64,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        let legs = pivot_legs(delta_deg);
+        if legs.is_empty() {
+            return Ok(None);
+        }
+        // Re-verify safety gates before every pivot sequence.
+        let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(v) = self.motion_veto(&pre_vitals) {
+            return Ok(Some(
+                v["reason"].as_str().unwrap_or("motion_vetoed").to_owned(),
+            ));
+        }
+        for leg_deg in legs {
+            if cancel.is_cancelled() || deadline <= Instant::now() {
+                return Ok(Some("cancelled_or_deadline".into()));
+            }
+            let step_res = if let Some(sim) = self.sim.as_mut() {
+                sim.pivot(leg_deg)
+            } else {
+                let move_spec = format!("pivot:{leg_deg:.1}");
+                match self
+                    .dispatch_motion(
+                        "/step",
+                        json!({"move": move_spec}),
+                        false,
+                        deadline,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return Ok(Some(err.to_string())),
+                }
+            };
+            let ok = step_res["ok"].as_bool().unwrap_or(false);
+            let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
+            if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
+                return Ok(Some(
+                    step_res["stop_reason"]
+                        .as_str()
+                        .or_else(|| step_res["reason"].as_str())
+                        .or_else(|| step_res["error"].as_str())
+                        .unwrap_or("pivot_failed")
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn survey_from_here_tool(
         &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Outcome> {
-        let stops_requested = match args.get("stops") {
-            None => DEFAULT_STOPS,
+        let sector_angles: Option<Vec<f64>> = match args.get("angles_deg") {
+            None => None,
             Some(v) => {
-                let Some(n) = v.as_u64() else {
-                    return Ok(Outcome::Tool(
-                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
-                    ));
-                };
-                let n = n as usize;
-                if !(MIN_STOPS..=MAX_STOPS).contains(&n) {
-                    return Ok(Outcome::Tool(
-                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
-                    ));
+                if args.get("stops").is_some() || args.get("clockwise").is_some() {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg cannot be combined with stops or clockwise"
+                    })));
                 }
-                n
+                let Some(arr) = v.as_array() else {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg must be an array of 2..=6 numbers in -180..=180"
+                    })));
+                };
+                if !(2..=6).contains(&arr.len()) {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg must contain 2..=6 bearings in -180..=180"
+                    })));
+                }
+                let mut parsed = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(a) = item
+                        .as_f64()
+                        .filter(|x| x.is_finite() && (-180.0..=180.0).contains(x))
+                    else {
+                        return Ok(Outcome::Tool(json!({
+                            "ok": false,
+                            "error": "angles_deg entries must be finite numbers in -180..=180"
+                        })));
+                    };
+                    parsed.push((a * 10.0).round() / 10.0);
+                }
+                Some(parsed)
+            }
+        };
+        let is_sector = sector_angles.is_some();
+
+        let stops_requested = if let Some(ref angles) = sector_angles {
+            angles.len()
+        } else {
+            match args.get("stops") {
+                None => DEFAULT_STOPS,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return Ok(Outcome::Tool(
+                            json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                        ));
+                    };
+                    let n = n as usize;
+                    if !(MIN_STOPS..=MAX_STOPS).contains(&n) {
+                        return Ok(Outcome::Tool(
+                            json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                        ));
+                    }
+                    n
+                }
             }
         };
         let clockwise = args
@@ -826,8 +946,11 @@ impl MouseWorkspace {
         }
 
         self.offered = None;
-        let step_angle_deg = (360.0 / stops_requested as f64) * if clockwise { 1.0 } else { -1.0 };
-        let legs_per_stop = pivot_legs(step_angle_deg);
+        let step_angle_deg = if is_sector {
+            0.0
+        } else {
+            (360.0 / stops_requested as f64) * if clockwise { 1.0 } else { -1.0 }
+        };
 
         let start_pose = match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
@@ -844,13 +967,28 @@ impl MouseWorkspace {
         let mut max_excursion_m = 0.0_f64;
         let mut aborted_reason: Option<String> = None;
         let mut returned_to_start = false;
+        let mut current_offset_deg = 0.0_f64;
 
         for idx in 0..stops_requested {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 aborted_reason = Some("cancelled_or_deadline".into());
                 break;
             }
-            let nominal_bearing = (idx as f64 * step_angle_deg).rem_euclid(360.0);
+            let nominal_bearing = if let Some(ref angles) = sector_angles {
+                let target = angles[idx];
+                let delta = shortest_angle_delta_deg(current_offset_deg, target);
+                if let Some(reason) = self
+                    .execute_survey_pivot_delta(delta, deadline, cancel.clone())
+                    .await?
+                {
+                    aborted_reason = Some(reason);
+                    break;
+                }
+                current_offset_deg = target;
+                target
+            } else {
+                (idx as f64 * step_angle_deg).rem_euclid(360.0)
+            };
 
             // Capture settled view + depth + pose/clearance at this stop.
             let stop = match (&self.target, &mut self.sim) {
@@ -921,65 +1059,33 @@ impl MouseWorkspace {
             captured.push(stop);
 
             let is_last = idx + 1 == stops_requested;
-            let should_pivot = !is_last || return_to_start;
-            if !should_pivot {
-                break;
-            }
-
-            // Re-verify safety gates before every pivot leg.
-            let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
-            if let Some(v) = self.motion_veto(&pre_vitals) {
-                aborted_reason = Some(v["reason"].as_str().unwrap_or("motion_vetoed").to_owned());
-                break;
-            }
-
-            let mut leg_failed: Option<String> = None;
-            for &leg_deg in &legs_per_stop {
-                if cancel.is_cancelled() || deadline <= Instant::now() {
-                    leg_failed = Some("cancelled_or_deadline".into());
-                    break;
-                }
-                let step_res = if let Some(sim) = self.sim.as_mut() {
-                    sim.pivot(leg_deg)
-                } else {
-                    let move_spec = format!("pivot:{leg_deg:.1}");
-                    match self
-                        .dispatch_motion(
-                            "/step",
-                            json!({"move": move_spec}),
-                            false,
-                            deadline,
-                            cancel.clone(),
-                        )
-                        .await
+            if is_sector {
+                if is_last && return_to_start {
+                    let return_delta = shortest_angle_delta_deg(current_offset_deg, 0.0);
+                    if let Some(reason) = self
+                        .execute_survey_pivot_delta(return_delta, deadline, cancel.clone())
+                        .await?
                     {
-                        Ok(v) => v,
-                        Err(err) => {
-                            leg_failed = Some(err.to_string());
-                            break;
-                        }
+                        aborted_reason = Some(reason);
+                        break;
                     }
-                };
-                let ok = step_res["ok"].as_bool().unwrap_or(false);
-                let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
-                if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
-                    leg_failed = Some(
-                        step_res["stop_reason"]
-                            .as_str()
-                            .or_else(|| step_res["reason"].as_str())
-                            .or_else(|| step_res["error"].as_str())
-                            .unwrap_or("pivot_failed")
-                            .to_owned(),
-                    );
+                    returned_to_start = true;
+                }
+            } else {
+                let should_pivot = !is_last || return_to_start;
+                if !should_pivot {
                     break;
                 }
-            }
-            if let Some(reason) = leg_failed {
-                aborted_reason = Some(reason);
-                break;
-            }
-            if is_last && return_to_start {
-                returned_to_start = true;
+                if let Some(reason) = self
+                    .execute_survey_pivot_delta(step_angle_deg, deadline, cancel.clone())
+                    .await?
+                {
+                    aborted_reason = Some(reason);
+                    break;
+                }
+                if is_last && return_to_start {
+                    returned_to_start = true;
+                }
             }
         }
 
@@ -998,31 +1104,58 @@ impl MouseWorkspace {
         let mut images = Vec::new();
         let mut panorama_sha256 = None;
         let mut depth_ring_sha256 = None;
+        let mut view_id = None;
         if !captured.is_empty() {
-            let (pano_jpeg, pw, ph) = render_survey_panorama(&captured)?;
-            let pano_label = format!(
-                "360° Survey Panorama ({}/{} stops, {:.0}° steps)",
-                captured.len(),
-                stops_requested,
-                step_angle_deg.abs()
-            );
+            let (pano_jpeg, pw, ph) = render_survey_panorama(&captured, is_sector)?;
+            let pano_label = if is_sector {
+                format!(
+                    "Sector Survey Panorama ({}/{} stops)",
+                    captured.len(),
+                    stops_requested,
+                )
+            } else {
+                format!(
+                    "360° Survey Panorama ({}/{} stops, {:.0}° steps)",
+                    captured.len(),
+                    stops_requested,
+                    step_angle_deg.abs()
+                )
+            };
             let pano_img = ImageAttachment::from_bytes(
                 "image/jpeg",
                 &pano_jpeg,
                 Some(pw),
                 Some(ph),
-                Some(pano_label),
+                Some(pano_label.clone()),
             )
             .map_err(|e| e.0)?;
             panorama_sha256 = Some(pano_img.sha256.clone());
             self.save_tool_image(&pano_img.sha256, "jpg", &pano_jpeg);
             self.publish_scratch_bytes("latest_survey_pano.jpg", &pano_jpeg);
+            let recorded_id = self.views.record(
+                if is_sector {
+                    "sector_survey"
+                } else {
+                    "survey_360"
+                },
+                start_pose,
+                captured.first().and_then(|s| s.forward_clearance_m),
+                "image/jpeg",
+                "jpg",
+                Some(pw),
+                Some(ph),
+                pano_img.sha256.clone(),
+                pano_label,
+            );
+            self.views.save_for_notes(&self.notes_path);
+            view_id = Some(recorded_id);
             images.push(pano_img);
 
             if include_depth {
-                let (ring_png, rw, rh) = render_survey_depth_ring(&captured)?;
+                let (ring_png, rw, rh) = render_survey_depth_ring(&captured, is_sector)?;
                 let ring_label = format!(
-                    "360° Polar ToF Depth + LiDAR Ring ({}/{} stops)",
+                    "{} Polar ToF Depth + LiDAR Ring ({}/{} stops)",
+                    if is_sector { "Sector" } else { "360°" },
                     captured.len(),
                     stops_requested
                 );
@@ -1099,17 +1232,18 @@ impl MouseWorkspace {
             })
             .collect();
 
-        let completed_full_circle = captured.len() == stops_requested && aborted_reason.is_none();
+        let completed_full_circle =
+            !is_sector && captured.len() == stops_requested && aborted_reason.is_none();
         let source = match self.target {
             MouseTarget::Live { .. } => "live",
             MouseTarget::Simulated(_) => "simulated",
         };
-        let result = json!({
+        let mut result = json!({
             "ok": !captured.is_empty() && aborted_reason.is_none(),
+            "mode": if is_sector { "sector" } else { "full_360" },
             "source": source,
             "stops_requested": stops_requested,
             "stops_completed": captured.len(),
-            "step_angle_deg": (step_angle_deg * 10.0).round() / 10.0,
             "completed_full_circle": completed_full_circle,
             "returned_to_start": returned_to_start,
             "aborted_reason": aborted_reason,
@@ -1123,6 +1257,14 @@ impl MouseWorkspace {
             "floor_transitions": floor_transitions,
             "stops": stops_json,
         });
+        if let Some(angles) = sector_angles {
+            result["angles_deg"] = json!(angles);
+        } else {
+            result["step_angle_deg"] = json!((step_angle_deg * 10.0).round() / 10.0);
+        }
+        if let Some(vid) = view_id {
+            result["view_id"] = json!(vid);
+        }
         self.publish_scratch_json("latest_survey.json", &result);
 
         if images.is_empty() {
@@ -1315,6 +1457,65 @@ mod tests {
                 );
             }
             other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sim_sector_survey_peeks_angles_returns_to_start_and_records_recallable_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-sector-sim-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let notes = dir.join("mouse-notes.md");
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                fixed_camera: true,
+                ..Default::default()
+            }),
+            true,
+            notes,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"angles_deg": [-45, 0, 45], "return_to_start": true}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(result["mode"], "sector");
+                assert_eq!(result["stops_requested"], 3);
+                assert_eq!(result["stops_completed"], 3);
+                assert_eq!(result["completed_full_circle"], false);
+                assert_eq!(result["returned_to_start"], true);
+                assert_eq!(result["angles_deg"], json!([-45.0, 0.0, 45.0]));
+                assert_eq!(result["view_id"], "v1");
+                assert_eq!(images.len(), 2);
+                let end_h = result["end_pose"]["heading_deg"].as_f64().unwrap();
+                assert!(
+                    end_h.abs() < 1e-6 || (end_h - 360.0).abs() < 1e-6,
+                    "expected return to 0 deg, got {end_h}"
+                );
+            }
+            other => panic!("expected sector ToolWithImages, got {other:?}"),
+        }
+        let recalled = ws.tool_recall_view(&json!({"view_id": "v1"}));
+        match recalled {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["source"], "sector_survey");
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("expected recalled sector pano, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

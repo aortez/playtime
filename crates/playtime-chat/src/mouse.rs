@@ -15,6 +15,7 @@ pub mod memory;
 mod sim;
 mod spatial;
 mod survey;
+mod views;
 use crate::{Result, runtime::Effects};
 use landmarks::{Landmark, MapPose, Point, SpatialMap};
 use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
@@ -135,6 +136,7 @@ pub struct MouseWorkspace {
     motion_dispatched: bool,
     mission: String,
     recent: std::collections::VecDeque<Value>,
+    views: views::ViewStore,
     offered: Option<SpatialMap>,
 }
 
@@ -207,6 +209,7 @@ impl MouseWorkspace {
             }
         };
         let recent = load_persisted_experience(&notes_path);
+        let views = views::ViewStore::load_for_notes(&notes_path);
         Ok(Self {
             target,
             http,
@@ -220,6 +223,7 @@ impl MouseWorkspace {
             motion_dispatched: false,
             mission: String::new(),
             recent,
+            views,
             offered: None,
         })
     }
@@ -590,6 +594,13 @@ impl MouseWorkspace {
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
                 });
+                if status["hardware"]["camera"]["projection_calibrated"] == true
+                    && let Some(fov) = status["hardware"]["camera"]["horizontal_fov_deg"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+                {
+                    out["horizontal_fov_deg"] = json!(fov);
+                }
                 if let Some(identity) = compact_hardware_identity(&status, mount) {
                     out["identity"] = identity;
                 }
@@ -788,18 +799,19 @@ impl MouseWorkspace {
         tilt: Option<f64>,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<(CameraMount, Option<(f64, f64)>, u64, Option<f64>)> {
+    ) -> Result<(CameraMount, Option<(f64, f64)>, u64, Option<f64>, MapPose)> {
         let status = self
             .live_get_json("/status", deadline, cancel.clone())
             .await?;
         let mount = CameraMount::from_status(&status);
+        let world_pose = survey::parse_status_pose(&status);
         let forward_clearance_m = status["motion"]["lidar"]["forward_clearance_m"]
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| (v * 1000.0).round() / 1000.0);
         if pan.is_none() && tilt.is_none() {
             let pose = mount.gimbal(&status).and_then(|g| gimbal_pose(g).ok());
-            return Ok((mount, pose, 0, forward_clearance_m));
+            return Ok((mount, pose, 0, forward_clearance_m, world_pose));
         }
         mount.require_gimbal()?;
         let old = gimbal_pose(&status["motion"])?;
@@ -818,7 +830,7 @@ impl MouseWorkspace {
             Ok(())
         })
         .await?;
-        Ok((mount, Some(pos), ms, forward_clearance_m))
+        Ok((mount, Some(pos), ms, forward_clearance_m, world_pose))
     }
 
     // The first JPEG can be from the stream cache, even once the servo is still.
@@ -875,14 +887,18 @@ impl MouseWorkspace {
         &mut self,
         pan_deg: Option<f64>,
         tilt_deg: Option<f64>,
+        source_tag: &str,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<(Value, ImageAttachment)> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let (mount, pose, wait_ms, forward_clearance_m) = self
+                let (mount, pose, wait_ms, forward_clearance_m, mut view_pose) = self
                     .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
                     .await?;
+                if let Some((pan, _)) = pose {
+                    view_pose.heading_deg = (view_pose.heading_deg + pan).rem_euclid(360.0);
+                }
                 let jpeg = self.fresh_frame(deadline, cancel).await?;
                 let (w, h) = jpeg_dimensions(&jpeg)
                     .map(|(w, h)| (Some(w), Some(h)))
@@ -892,12 +908,26 @@ impl MouseWorkspace {
                     None if mount == CameraMount::Fixed => "Fixed front camera".into(),
                     None => "Current camera view".into(),
                 };
-                let img = ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label))
-                    .map_err(|e| e.0)?;
+                let img =
+                    ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label.clone()))
+                        .map_err(|e| e.0)?;
                 self.save_tool_image(&img.sha256, "jpg", &jpeg);
+                let view_id = self.views.record(
+                    source_tag,
+                    view_pose,
+                    forward_clearance_m,
+                    "image/jpeg",
+                    "jpg",
+                    w,
+                    h,
+                    img.sha256.clone(),
+                    label,
+                );
+                self.views.save_for_notes(&self.notes_path);
                 let mut meta = json!({
                     "ok": true,
                     "source": "live",
+                    "view_id": view_id,
                     "camera_mount": mount,
                     "pan_deg": pose.map(|p| p.0),
                     "tilt_deg": pose.map(|p| p.1),
@@ -915,65 +945,277 @@ impl MouseWorkspace {
                 Ok((meta, img))
             }
             MouseTarget::Simulated(_) => {
-                let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
-                if pan_deg.is_some() || tilt_deg.is_some() {
-                    sim.camera_mount.require_gimbal()?;
-                }
-                if let Some(p) = pan_deg {
-                    sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
-                }
-                if let Some(t) = tilt_deg {
-                    sim.tilt_deg = t.clamp(TILT_MIN_DEG, TILT_MAX_DEG);
-                }
-                let pan = sim.pan_deg;
-                let tilt = sim.tilt_deg;
-                let frame = sim.optics();
-                let png = sim.camera(frame)?;
-                sim.frame_id += 1;
-                let id = sim.frame_id;
-                let movable = sim.camera_mount == CameraMount::PanTilt;
-                let label = if movable {
-                    format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}")
-                } else {
-                    format!("sim fixed forward frame_id={id}")
+                let (mut meta, img, png_copy, view_pose, forward_clearance_m, label) = {
+                    let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
+                    if pan_deg.is_some() || tilt_deg.is_some() {
+                        sim.camera_mount.require_gimbal()?;
+                    }
+                    if let Some(p) = pan_deg {
+                        sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
+                    }
+                    if let Some(t) = tilt_deg {
+                        sim.tilt_deg = t.clamp(TILT_MIN_DEG, TILT_MAX_DEG);
+                    }
+                    let pan = sim.pan_deg;
+                    let tilt = sim.tilt_deg;
+                    let frame = sim.optics();
+                    let png = sim.camera(frame)?;
+                    sim.frame_id += 1;
+                    let id = sim.frame_id;
+                    let movable = sim.camera_mount == CameraMount::PanTilt;
+                    let label = if movable {
+                        format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}")
+                    } else {
+                        format!("sim fixed forward frame_id={id}")
+                    };
+                    let img = ImageAttachment::from_bytes(
+                        "image/png",
+                        &png,
+                        Some(sim::CAM_W),
+                        Some(sim::CAM_H),
+                        Some(label.clone()),
+                    )
+                    .map_err(|e| e.0)?;
+                    let pixels = tiny_skia::Pixmap::decode_png(&png)?;
+                    let edges = sim.inspection.observe(id, frame, &pixels);
+                    let (raw_mm, kind_strs) = sim.depth_frame();
+                    let forward_zones_m =
+                        survey::forward_zones_from_sim(raw_mm, kind_strs, &sim.sectors);
+                    let mut meta = json!({
+                        "ok": true,
+                        "source": "simulated",
+                        "frame_id":id,
+                        "floor_edges_px":edges,
+                        "camera_mount":sim.camera_mount,
+                        "pan_deg": movable.then_some(pan),
+                        "tilt_deg": movable.then_some(tilt),
+                        "width": sim::CAM_W,
+                        "height": sim::CAM_H,
+                        "bytes": png.len(),
+                        "sha256": img.sha256,
+                    });
+                    if let Some(zones) = forward_zones_m {
+                        meta["forward_zones_m"] = zones;
+                    }
+                    let mut view_pose = sim.pose;
+                    if movable {
+                        view_pose.heading_deg = (view_pose.heading_deg + pan).rem_euclid(360.0);
+                    }
+                    let forward_clearance_m = Some(sim.forward_clearance_m);
+                    let png_copy = png.clone();
+                    sim.frames.push(sim::Exposure { id, frame, png });
+                    (meta, img, png_copy, view_pose, forward_clearance_m, label)
                 };
-                let img = ImageAttachment::from_bytes(
+                self.save_tool_image(&img.sha256, "png", &png_copy);
+                let view_id = self.views.record(
+                    source_tag,
+                    view_pose,
+                    forward_clearance_m,
                     "image/png",
-                    &png,
+                    "png",
                     Some(sim::CAM_W),
                     Some(sim::CAM_H),
-                    Some(label),
-                )
-                .map_err(|e| e.0)?;
-                let pixels = tiny_skia::Pixmap::decode_png(&png)?;
-                let edges = sim.inspection.observe(id, frame, &pixels);
-                let (raw_mm, kind_strs) = sim.depth_frame();
-                let forward_zones_m =
-                    survey::forward_zones_from_sim(raw_mm, kind_strs, &sim.sectors);
-                let mut meta = json!({
-                    "ok": true,
-                    "source": "simulated",
-                    "frame_id":id,
-                    "floor_edges_px":edges,
-                    "camera_mount":sim.camera_mount,
-                    "pan_deg": movable.then_some(pan),
-                    "tilt_deg": movable.then_some(tilt),
-                    "width": sim::CAM_W,
-                    "height": sim::CAM_H,
-                    "bytes": png.len(),
-                    "sha256": img.sha256,
-                });
-                if let Some(zones) = forward_zones_m {
-                    meta["forward_zones_m"] = zones;
-                }
-
-                let png_copy = png.clone();
-                sim.frames.push(sim::Exposure { id, frame, png });
-                self.save_tool_image(&img.sha256, "png", &png_copy);
+                    img.sha256.clone(),
+                    label,
+                );
+                self.views.save_for_notes(&self.notes_path);
+                meta["view_id"] = json!(view_id);
                 self.publish_scratch_bytes("latest_camera.png", &png_copy);
                 self.publish_scratch_json("latest_camera.json", &meta);
                 Ok((meta, img))
             }
+        }
+    }
+
+    async fn finalize_motion_outcome(
+        &mut self,
+        mut result: Value,
+        look_after: bool,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        if !look_after
+            || result["dry_run"] == true
+            || result["vetoed"] == true
+            || (result["ok"] != true && result["settled"] != true)
+        {
+            return Ok(Outcome::Tool(result));
+        }
+        if let Some(sim) = &mut self.sim {
+            sim.frames.clear();
+        }
+        match self
+            .capture_view(None, None, "look_after", deadline, cancel)
+            .await
+        {
+            Ok((meta, img)) => {
+                let ext = if meta["source"].as_str() == Some("simulated") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let mut digest = json!({
+                    "ok": true,
+                    "view_id": meta["view_id"],
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "sha256": meta["sha256"],
+                    "ext": ext,
+                });
+                if let Some(clr) = meta.get("forward_clearance_m").filter(|v| !v.is_null()) {
+                    digest["forward_clearance_m"] = clr.clone();
+                }
+                if let Some(zones) = meta.get("forward_zones_m").filter(|v| !v.is_null()) {
+                    digest["forward_zones_m"] = zones.clone();
+                }
+                if let Some(fid) = meta.get("frame_id").filter(|v| !v.is_null()) {
+                    digest["frame_id"] = fid.clone();
+                }
+                result["look_after"] = digest;
+                Ok(Outcome::ToolWithImages {
+                    result,
+                    images: vec![img],
+                })
+            }
+            Err(err) => {
+                result["look_after"] = json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                Ok(Outcome::Tool(result))
+            }
+        }
+    }
+
+    fn tool_recall_view(&self, args: &Value) -> Outcome {
+        let view_id = args
+            .get("view_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let landmark = args
+            .get("landmark")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if view_id.is_some() && landmark.is_some() {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "recall_view accepts either view_id or landmark, not both",
+            }));
+        }
+        let view = if let Some(vid) = view_id {
+            match self.views.get_by_id(vid) {
+                Some(v) => v,
+                None => {
+                    return Outcome::Tool(json!({
+                        "ok": false,
+                        "error": format!("unknown view_id '{vid}'; call recall_view with no args to list saved views"),
+                        "total_views": self.views.total_count(),
+                    }));
+                }
+            }
+        } else if let Some(lm) = landmark {
+            match self.views.get_by_landmark(lm) {
+                Some(v) => v,
+                None => {
+                    return Outcome::Tool(json!({
+                        "ok": false,
+                        "error": format!("no saved view linked to landmark '{lm}'; link via record_landmark(view_id=\"latest\") or list via recall_view"),
+                        "total_views": self.views.total_count(),
+                    }));
+                }
+            }
+        } else {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(12)
+                .clamp(1, 24) as usize;
+            return Outcome::Tool(json!({
+                "ok": true,
+                "mode": "list",
+                "total_views": self.views.total_count(),
+                "views": self.views.list_recent(limit),
+            }));
+        };
+
+        let valid_sha =
+            !view.sha256.is_empty() && view.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_ext = matches!(view.ext.as_str(), "jpg" | "png");
+        let Some(parent) = self
+            .notes_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "session image cache unavailable for this workspace",
+                "view": view.compact_json(),
+            }));
+        };
+        if !valid_sha || !valid_ext {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "corrupted view image reference",
+                "view": view.compact_json(),
+            }));
+        }
+        let path = parent
+            .join("tool-images")
+            .join(format!("{}.{}", view.sha256, view.ext));
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                return Outcome::Tool(json!({
+                    "ok": false,
+                    "error": format!("saved image not found on disk: {err}"),
+                    "view": view.compact_json(),
+                }));
+            }
+        };
+        let label = format!("Recalled {} ({})", view.view_id, view.label);
+        let img = match ImageAttachment::from_bytes(
+            &view.media_type,
+            &bytes,
+            view.width,
+            view.height,
+            Some(label),
+        ) {
+            Ok(img) => img,
+            Err(e) => {
+                return Outcome::Tool(json!({
+                    "ok": false,
+                    "error": e.0,
+                    "view": view.compact_json(),
+                }));
+            }
+        };
+        let compact = view.compact_json();
+        let mut result = json!({
+            "ok": true,
+            "mode": "recall",
+            "view_id": view.view_id,
+            "source": view.source,
+            "pose": compact["pose"],
+            "label": view.label,
+            "width": view.width,
+            "height": view.height,
+            "sha256": view.sha256,
+            "ext": view.ext,
+        });
+        if let Some(clr) = view.forward_clearance_m {
+            result["forward_clearance_m"] = json!((clr * 1000.0).round() / 1000.0);
+        }
+        if !view.landmarks.is_empty() {
+            result["landmarks"] = json!(view.landmarks);
+        }
+        if let Some(note) = &view.note {
+            result["note"] = json!(note);
+        }
+        Outcome::ToolWithImages {
+            result,
+            images: vec![img],
         }
     }
 
@@ -1010,13 +1252,14 @@ impl MouseWorkspace {
                 let tilt = request.arguments.get("tilt_deg").and_then(Value::as_f64);
                 self.push_oled_activity("Looking ahead", "curious", deadline, cancel.clone())
                     .await;
-                self.capture_view(pan, tilt, deadline, cancel)
+                self.capture_view(pan, tilt, "look", deadline, cancel)
                     .await
                     .map(|(meta, img)| Outcome::ToolWithImages {
                         result: meta,
                         images: vec![img],
                     })
             }
+            "recall_view" => Ok(self.tool_recall_view(&request.arguments)),
             "panorama" => {
                 self.tool_panorama(&request.arguments, deadline, cancel)
                     .await
@@ -1030,11 +1273,26 @@ impl MouseWorkspace {
                 .record_landmark(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
-            "move_path" | "navigate_to_viewpoint" => self
-                .path_tool(request, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "move_path" | "navigate_to_viewpoint" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.path_tool(request, deadline, cancel.clone()).await {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "goto" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if request.arguments.get("dry_run").and_then(Value::as_bool) != Some(true) {
                     let msg = if request.arguments.get("target").and_then(Value::as_str)
                         == Some("start")
@@ -1046,14 +1304,34 @@ impl MouseWorkspace {
                     self.push_oled_activity(msg, "scurry", deadline, cancel.clone())
                         .await;
                 }
-                self.goto_tool(&request.arguments, deadline, cancel)
+                match self
+                    .goto_tool(&request.arguments, deadline, cancel.clone())
                     .await
-                    .map(Outcome::Tool)
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            "orbit_landmark" => self
-                .orbit_tool(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "orbit_landmark" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .orbit_tool(&request.arguments, deadline, cancel.clone())
+                    .await
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "drive_around" => {
                 let mode = request
                     .arguments
@@ -1072,7 +1350,12 @@ impl MouseWorkspace {
                     .map(Outcome::Tool)
             }
             "survey_from_here" => {
-                self.push_oled_activity("Surveying 360...", "curious", deadline, cancel.clone())
+                let msg = if request.arguments.get("angles_deg").is_some() {
+                    "Peeking sector..."
+                } else {
+                    "Surveying 360..."
+                };
+                self.push_oled_activity(msg, "curious", deadline, cancel.clone())
                     .await;
                 self.survey_from_here_tool(&request.arguments, deadline, cancel)
                     .await
@@ -1094,10 +1377,23 @@ impl MouseWorkspace {
                     "error": "scratchpad is disabled for this session",
                 }))),
             },
-            "step" => self
-                .tool_step(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "step" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .tool_step(&request.arguments, deadline, cancel.clone())
+                    .await
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "stop" => self.tool_stop(deadline, cancel).await.map(Outcome::Tool),
             other => Ok(Outcome::Tool(json!({
                 "ok": false,
@@ -1173,7 +1469,13 @@ impl MouseWorkspace {
         let sweep = async {
             for angle in angles {
                 let (meta, img) = self
-                    .capture_view(Some(angle), Some(tilt), deadline, cancel.clone())
+                    .capture_view(
+                        Some(angle),
+                        Some(tilt),
+                        "panorama",
+                        deadline,
+                        cancel.clone(),
+                    )
                     .await?;
                 frames.push(meta);
                 images.push(img);

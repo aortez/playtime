@@ -118,6 +118,8 @@ pub struct SpatialMap {
     pub trail_headings_deg: Vec<Option<f64>>,
     #[serde(default)]
     pub trail_saved_to_disk: bool,
+    #[serde(default)]
+    pub sightings: Vec<MapPose>,
     pub viewpoints: Vec<Viewpoint>,
     pub landmarks: Vec<Landmark>,
 }
@@ -149,6 +151,11 @@ impl SpatialMap {
                 .iter()
                 .flatten()
                 .any(|h| !h.is_finite())
+            || self.sightings.len() > 64
+            || self
+                .sightings
+                .iter()
+                .any(|p| !p.position.finite() || !p.heading_deg.is_finite())
         {
             return Err("invalid map overlays");
         }
