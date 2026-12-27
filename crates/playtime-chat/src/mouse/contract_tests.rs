@@ -2521,3 +2521,94 @@ async fn scratchpad_bridge_publishes_sensor_inputs_and_uploads_oled_bitmap_file(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn set_display_uploads_animated_gif_and_bitmap_files_as_rle_frames() {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-oled-anim-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let notes = dir.join("mouse-notes.md");
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        dir.join("scratchpad"),
+        Some(dir.join("tool-images")),
+    ))
+    .unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "animation": {"frame_count": 3, "loop": true}}),
+        ),
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "animation": {"frame_count": 2, "loop": false}}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+    ws = ws.with_scratchpad(Some(scratch));
+
+    let run = call(
+        &mut ws,
+        "scratch_run",
+        json!({
+            "code": r#"
+from PIL import Image, ImageDraw
+frames = []
+for i in range(3):
+    im = Image.new("1", (128, 32), 0)
+    ImageDraw.Draw(im).rectangle((10 + i * 20, 8, 22 + i * 20, 22), fill=1)
+    im.save(f"/scratch/f{i}.png")
+    frames.append(im)
+frames[0].save("/scratch/waddle.gif", save_all=True, append_images=frames[1:], duration=[150, 250, 150], loop=0)
+print("ok")
+"#
+        }),
+    )
+    .await;
+    assert_eq!(run["ok"], true, "{run}");
+
+    // 1. Animated GIF via bitmap_file auto-expands into frames_rle_b64 + frame_delays_ms.
+    let anim_gif = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_file": "waddle.gif", "ttl_s": 120.0}),
+    )
+    .await;
+    assert_eq!(anim_gif["ok"], true, "{anim_gif}");
+    assert_eq!(anim_gif["animation"]["frame_count"], 3);
+    let sha1 = anim_gif["oled_preview_sha256"]
+        .as_str()
+        .expect("storyboard sha");
+    assert!(
+        dir.join("tool-images")
+            .join(format!("{sha1}.png"))
+            .is_file()
+    );
+
+    // 2. Explicit frame list via bitmap_files with fps and loop=false.
+    let anim_list = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_files": ["f0.png", "f2.png"], "fps": 6.0, "loop": false, "ttl_s": 60.0}),
+    )
+    .await;
+    assert_eq!(anim_list["ok"], true, "{anim_list}");
+    assert_eq!(anim_list["animation"]["frame_count"], 2);
+    assert_eq!(anim_list["animation"]["loop"], false);
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[0]["frames_rle_b64"].as_array().unwrap().len(), 3);
+    assert_eq!(posted[0]["frame_delays_ms"], json!([150, 250, 150]));
+    assert_eq!(posted[0]["loop"], true);
+    assert_eq!(posted[1]["frames_rle_b64"].as_array().unwrap().len(), 2);
+    assert_eq!(posted[1]["fps"], 6.0);
+    assert_eq!(posted[1]["loop"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}

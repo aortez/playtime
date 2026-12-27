@@ -1752,10 +1752,18 @@ impl TurnStreamReducer {
                         && tool_name.as_deref() == Some("set_display")
                         && let Some(sha) = val["oled_preview_sha256"].as_str()
                     {
+                        let label = if let Some(n) = val["animation"]["frame_count"]
+                            .as_u64()
+                            .or_else(|| val["oled"]["animation"]["frame_count"].as_u64())
+                        {
+                            format!("OLED animation ({n} frames)")
+                        } else {
+                            "OLED bitmap (128×32)".into()
+                        };
                         return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
                             sha256: Some(sha.to_owned()),
                             ext: "png",
-                            label: "OLED bitmap (128×32)".into(),
+                            label,
                             fallback_snapshot: false,
                         }]));
                     }
@@ -2106,6 +2114,15 @@ fn summarize_tool_result(val: &Value) -> String {
         if let Some(oled) = val.get("oled") {
             if oled["cleared"] == true {
                 bits.push("OLED cleared".into());
+            } else if let Some(n) = val["animation"]["frame_count"]
+                .as_u64()
+                .or_else(|| oled["animation"]["frame_count"].as_u64())
+            {
+                if let Some(fps) = val["animation"]["fps"].as_f64() {
+                    bits.push(format!("OLED (anim · {n}f · {fps:.1} fps)"));
+                } else {
+                    bits.push(format!("OLED (anim · {n} frames)"));
+                }
             } else if oled["custom_bitmap"] == true || val.get("bitmap").is_some() {
                 bits.push("OLED (128×32 bitmap)".into());
             } else if let Some(mood) = oled["mood"].as_str() {

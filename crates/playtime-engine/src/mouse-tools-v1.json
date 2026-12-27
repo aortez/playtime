@@ -508,7 +508,7 @@
     "type": "function",
     "function": {
       "name": "set_display",
-      "description": "Set OLED text/mood, custom 128x32 bitmap from /scratch, and/or LEDs (0-255).",
+      "description": "Set OLED text/mood, /scratch 128x32 bitmap/GIF/frames anim, or LEDs (0-255).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -540,11 +540,27 @@
           "bitmap_file": {
             "type": "string",
             "maxLength": 160,
-            "description": "Relative /scratch path to 128x32 image (PNG/JPEG) or raw 512-byte SSD1306 .bin."
+            "description": "/scratch PNG/JPEG/GIF (<=32f) or 512B .bin."
+          },
+          "bitmap_files": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 32,
+            "items": {
+              "type": "string"
+            },
+            "description": "2-32 /scratch frame paths."
+          },
+          "fps": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 10
+          },
+          "loop": {
+            "type": "boolean"
           },
           "invert": {
-            "type": "boolean",
-            "description": "Invert bitmap pixels (bitmap_file only)."
+            "type": "boolean"
           },
           "show_header": {
             "type": "boolean"

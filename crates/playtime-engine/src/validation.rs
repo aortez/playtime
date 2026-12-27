@@ -112,28 +112,52 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             let has_text_or_mood = arguments.contains_key("text")
                 || arguments.contains_key("lines")
                 || arguments.contains_key("mood");
-            let has_bitmap = arguments.contains_key("bitmap_file");
+            let has_bitmap_file = arguments.contains_key("bitmap_file");
+            let has_bitmap_files = arguments.contains_key("bitmap_files");
+            let has_bitmap = has_bitmap_file || has_bitmap_files;
             let has_oled = has_text_or_mood || has_bitmap;
             let has_led =
                 arguments.contains_key("led_chassis") || arguments.contains_key("led_head");
             if !has_oled && !has_led {
                 return Some(
-                    "set_display requires at least one of text, lines, mood, bitmap_file, led_chassis, or led_head"
+                    "set_display requires at least one of text, lines, mood, bitmap_file, bitmap_files, led_chassis, or led_head"
                         .into(),
                 );
             }
+            if has_bitmap_file && has_bitmap_files {
+                return Some("set_display cannot combine bitmap_file and bitmap_files".into());
+            }
             if has_bitmap && has_text_or_mood {
                 return Some(
-                    "set_display bitmap_file cannot be combined with text, lines, or mood".into(),
+                    "set_display bitmap_file/bitmap_files cannot be combined with text, lines, or mood"
+                        .into(),
                 );
             }
-            if arguments.contains_key("invert") && !has_bitmap {
-                return Some("set_display invert requires bitmap_file".into());
+            if (arguments.contains_key("invert")
+                || arguments.contains_key("fps")
+                || arguments.contains_key("loop"))
+                && !has_bitmap
+            {
+                return Some(
+                    "set_display invert, fps, and loop require bitmap_file or bitmap_files".into(),
+                );
             }
             if let Some(bf) = arguments.get("bitmap_file").and_then(Value::as_str)
                 && let Err(err) = playtime_protocol::scratchpad::validate_relative_path(bf, false)
             {
                 return Some(format!("Invalid set_display bitmap_file: {err}"));
+            }
+            if let Some(files) = arguments.get("bitmap_files").and_then(Value::as_array) {
+                for item in files {
+                    let Some(p) = item.as_str() else {
+                        return Some("Invalid set_display bitmap_files entry".into());
+                    };
+                    if let Err(err) =
+                        playtime_protocol::scratchpad::validate_relative_path(p, false)
+                    {
+                        return Some(format!("Invalid set_display bitmap_files path: {err}"));
+                    }
+                }
             }
             if let Some(t) = arguments.get("text").and_then(Value::as_str)
                 && t.chars().count() > 84
@@ -512,6 +536,31 @@ mod tests {
                 &tools,
                 "set_display",
                 &json!({"bitmap_file":"../escape.png"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_files":["f0.png","f1.png"],"fps":6,"loop":true,"ttl_s":60})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_file":"a.gif","bitmap_files":["f0.png","f1.png"]})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "set_display", &json!({"fps":5})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_files":["f0.png","../bad.png"]})
             )
             .is_some()
         );
