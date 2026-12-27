@@ -771,7 +771,13 @@ impl SpacewarsWorkspace {
         };
         let mut args = vec!["--socket".to_owned(), socket.display().to_string()];
         args.extend(sub_args.iter().map(|s| (*s).to_owned()));
-        Ok(run_cli_command(spacewars_cli, &args, deadline, cancel).await)
+        let mut out = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        match sim_kind {
+            "clock_state" => compact_clock_state_response(&mut out),
+            "clock_events" => compact_clock_events_response(&mut out),
+            _ => {}
+        }
+        Ok(out)
     }
 
     async fn tool_ui_wait(
@@ -871,7 +877,9 @@ impl SpacewarsWorkspace {
         };
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+        let mut out = run_cli_command(spacewars_cli, &full, deadline, cancel).await;
+        compact_clock_state_response(&mut out);
+        Ok(out)
     }
 
     async fn tool_app_mutation(
@@ -910,7 +918,14 @@ impl SpacewarsWorkspace {
         };
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+        let mut out = run_cli_command(spacewars_cli, &full, deadline, cancel).await;
+        if matches!(
+            name,
+            "spacewars_clock_trigger" | "spacewars_clock_message" | "spacewars_clock_presents"
+        ) {
+            compact_clock_state_response(&mut out);
+        }
+        Ok(out)
     }
 
     async fn tool_training_queue_list(
@@ -1079,7 +1094,7 @@ impl SpacewarsWorkspace {
                     "latest_generation": {
                         "generation": done,
                         "best_terms": {"Clears": 1.0, "Zones": 10.0, "Distance": 2722.0},
-                        "behavior": {"run_fraction": 0.99, "fall_fraction": 0.81, "jump_press_hz": 1.2}
+                        "behavior": {"run_b_fraction": 0.99, "death_fraction": 0.81, "jump_press_hz": 1.2}
                     }
                 }
             }));
@@ -2093,6 +2108,131 @@ fn extract_structured_cli_error(val: &Value) -> Option<String> {
     }
 }
 
+/// Collects active blockers from a `ClockEventInfo` JSON object (`blocked_by_*`
+/// fields that are `true` or non-null) so compact summaries omit the ~10
+/// per-event `false`/`null` blocker flags.
+fn active_clock_event_blockers(ev: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for (k, v) in ev {
+        let Some(stem) = k.strip_prefix("blocked_by_") else {
+            continue;
+        };
+        match v {
+            Value::Bool(true) => blockers.push(stem.to_owned()),
+            Value::Bool(false) | Value::Null => {}
+            Value::String(s) => blockers.push(format!("{stem}:{s}")),
+            other => blockers.push(format!("{stem}:{other}")),
+        }
+    }
+    blockers
+}
+
+fn compact_clock_event_item(item: &Value) -> Value {
+    let Some(obj) = item.as_object() else {
+        return item.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for key in [
+        "kind",
+        "label",
+        "effect",
+        "trigger",
+        "enabled",
+        "duration_ticks",
+        "cooldown_ticks",
+        "automatic_ready_at_tick",
+    ] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    let blockers = active_clock_event_blockers(obj);
+    if !blockers.is_empty() {
+        out.insert("blockers".to_owned(), json!(blockers));
+    }
+    Value::Object(out)
+}
+
+/// Shrinks a full `ClockState` JSON (~20-40 KiB) down to ~2-3 KiB so tool
+/// output truncation never drops tail fields like `presents`, `reading`,
+/// `date_label`, or `can_trigger`. Preserves all active event state while
+/// replacing the 26-entry verbose `events` catalog with `events_summary`,
+/// stripping `digit_surfaces.{sample,recent}` cell arrays, and omitting null
+/// inactive event detail slots.
+fn compact_clock_state(state: &mut Value) {
+    let Some(obj) = state.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(events)) = obj.remove("events") {
+        let total = events.len();
+        let mut enabled_count = 0usize;
+        let mut disabled = Vec::new();
+        let mut blocked = Vec::new();
+        for ev in &events {
+            let Some(ev_obj) = ev.as_object() else {
+                continue;
+            };
+            let kind = ev_obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if ev_obj.get("enabled").and_then(Value::as_bool) == Some(true) {
+                enabled_count += 1;
+            } else {
+                disabled.push(kind.to_owned());
+            }
+            let blockers = active_clock_event_blockers(ev_obj);
+            if !blockers.is_empty() {
+                blocked.push(json!({"kind": kind, "blockers": blockers}));
+            }
+        }
+        obj.insert(
+            "events_summary".to_owned(),
+            json!({
+                "total": total,
+                "enabled_count": enabled_count,
+                "disabled": disabled,
+                "blocked": blocked,
+            }),
+        );
+    }
+    if let Some(Value::Object(ds)) = obj.get_mut("digit_surfaces") {
+        if let Some(Value::Array(sample)) = ds.remove("sample") {
+            ds.insert("sample_count".to_owned(), json!(sample.len()));
+        }
+        if let Some(Value::Array(recent)) = ds.remove("recent") {
+            ds.insert("recent_count".to_owned(), json!(recent.len()));
+        }
+    }
+    // Keep explicit null on event_kind/phase/reading/date_label so idle state
+    // stays unambiguous, while pruning the ~20 null inactive event slots.
+    obj.retain(|k, v| {
+        !v.is_null()
+            || matches!(
+                k.as_str(),
+                "event_kind" | "phase" | "reading" | "date_label"
+            )
+    });
+}
+
+fn compact_clock_state_response(out: &mut Value) {
+    if out.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(data) = out.get_mut("data")
+    {
+        compact_clock_state(data);
+    }
+}
+
+fn compact_clock_events_response(out: &mut Value) {
+    if out.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(Value::Array(events)) = out.get_mut("data")
+    {
+        for item in events.iter_mut() {
+            *item = compact_clock_event_item(item);
+        }
+    }
+}
+
 fn binary_resolvable(bin: &Path) -> bool {
     if bin.components().count() > 1 {
         return bin.is_file();
@@ -2507,6 +2647,130 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_clock_state_shrinks_bulky_payload_and_preserves_tail_fields() {
+        let bulky_events: Vec<Value> = CLOCK_EVENTS
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                json!({
+                    "kind": kind,
+                    "label": format!("Event {kind}"),
+                    "effect": "Animated clock effect",
+                    "trigger": "automatic",
+                    "duration_ticks": 1200,
+                    "cooldown_ticks": 600,
+                    "enabled": i != 0,
+                    "blocked_by_player": false,
+                    "blocked_by_duck": false,
+                    "blocked_by_crow": false,
+                    "blocked_by_tanks": i == 3,
+                    "blocked_by_spider": false,
+                    "blocked_by_chess": false,
+                    "blocked_by_life": false,
+                    "blocked_by_sheep": false,
+                    "blocked_by_calendar": Value::Null,
+                    "blocked_by_arena": if i == 3 { json!("busy") } else { Value::Null },
+                    "blocked_by_unknown_time": false,
+                    "automatic_ready_at_tick": 0,
+                })
+            })
+            .collect();
+        let sample_cells: Vec<Value> = (0..48)
+            .map(|i| json!({"id": i, "slot": i % 4, "x": i * 2, "y": 10}))
+            .collect();
+        let recent_changes: Vec<Value> = (0..64)
+            .map(|i| json!({"tick": 1000 + i, "id": i, "kind": "spawned"}))
+            .collect();
+        let mut resp = json!({
+            "ok": true,
+            "exit_code": 0,
+            "data": {
+                "schema_version": 43,
+                "scenario_revision": 4,
+                "paused": false,
+                "lifecycle": "active",
+                "event_kind": "santa",
+                "phase": "delivering",
+                "event_id": 12,
+                "phase_tick": 210,
+                "simulation_tick": 9800,
+                "events": bulky_events,
+                "digit_surfaces": {
+                    "accounting": {"live": 48, "spawned": 120},
+                    "sources": [{"source": "digits", "count": 48}],
+                    "sample": sample_cells,
+                    "recent": recent_changes,
+                    "limits": {"sample": 48, "recent": 64},
+                },
+                "meltdown": Value::Null,
+                "duck": Value::Null,
+                "tanks": Value::Null,
+                "presents": {"total": 4, "wrapped": 4, "opened": 0, "unwrap_ready": false},
+                "reading": [15, 11, 20],
+                "date_label": "Sun Dec 27",
+                "can_trigger": false,
+            }
+        });
+        let raw_len = serde_json::to_string(&resp).unwrap().len();
+        assert!(raw_len > 10_000, "fixture should start bulky: {raw_len}");
+
+        compact_clock_state_response(&mut resp);
+        let compact_len = serde_json::to_string(&resp).unwrap().len();
+        assert!(
+            compact_len < 2048,
+            "compacted ClockState should be well under 2 KiB, got {compact_len}"
+        );
+        let data = &resp["data"];
+        assert_eq!(data["lifecycle"], "active");
+        assert_eq!(data["event_kind"], "santa");
+        assert_eq!(data["phase"], "delivering");
+        assert_eq!(data["presents"]["total"], 4);
+        assert_eq!(data["reading"], json!([15, 11, 20]));
+        assert_eq!(data["date_label"], "Sun Dec 27");
+        assert_eq!(data["can_trigger"], false);
+        assert!(data.get("events").is_none());
+        assert_eq!(data["events_summary"]["total"], CLOCK_EVENTS.len());
+        assert_eq!(
+            data["events_summary"]["enabled_count"],
+            CLOCK_EVENTS.len() - 1
+        );
+        assert_eq!(data["events_summary"]["disabled"], json!(["falling"]));
+        assert_eq!(
+            data["events_summary"]["blocked"],
+            json!([{"kind": "duck", "blockers": ["arena:busy", "tanks"]}])
+        );
+        assert_eq!(data["digit_surfaces"]["sample_count"], 48);
+        assert_eq!(data["digit_surfaces"]["recent_count"], 64);
+        assert!(data["digit_surfaces"].get("sample").is_none());
+        assert!(data["digit_surfaces"].get("recent").is_none());
+        assert!(data.get("meltdown").is_none());
+
+        let mut ev_resp = json!({
+            "ok": true,
+            "exit_code": 0,
+            "data": [
+                {
+                    "kind": "santa",
+                    "label": "Santa",
+                    "effect": "Delivers presents",
+                    "trigger": "automatic",
+                    "enabled": true,
+                    "duration_ticks": 1200,
+                    "cooldown_ticks": 600,
+                    "automatic_ready_at_tick": 0,
+                    "blocked_by_player": false,
+                    "blocked_by_tanks": true,
+                    "blocked_by_calendar": Value::Null,
+                }
+            ]
+        });
+        compact_clock_events_response(&mut ev_resp);
+        assert_eq!(ev_resp["data"][0]["kind"], "santa");
+        assert_eq!(ev_resp["data"][0]["blockers"], json!(["tanks"]));
+        assert!(ev_resp["data"][0].get("blocked_by_player").is_none());
     }
 
     #[tokio::test]
