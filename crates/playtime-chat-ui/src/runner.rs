@@ -14,7 +14,8 @@ use crate::{
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
         MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
-        SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+        SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnTelemetry,
+        TurnUsage,
     },
     panel::{ChatBackend, ChatCommand, ChatEvent},
 };
@@ -781,6 +782,7 @@ impl PlaytimeRunner {
                 elapsed_ms: Some(9_400),
                 compacted: false,
             }),
+            telemetry: None,
         };
         meta.turns.push(tid.clone());
         let _ = write_atomic_private(
@@ -1684,6 +1686,8 @@ impl ChatBackend for PlaytimeRunner {
                 {
                     mission.status = MissionStatus::Running;
                     mission.last_note = None;
+                    mission.last_tether_state = None;
+                    mission.last_motion_armed = None;
                     let prompt = mission.build_phase_prompt(self.motion_mode);
                     let _ = mission.save(&jdir);
                     self.push_mission_event(&session_id);
@@ -1949,6 +1953,12 @@ impl TurnStreamReducer {
                     }
                 }
                 if self.preset == ChatPreset::Mouse {
+                    merge_mouse_telemetry(
+                        self.turn.telemetry.get_or_insert_with(Default::default),
+                        tool_name.as_deref(),
+                        val,
+                        ok,
+                    );
                     if ok
                         && tool_name.as_deref() == Some("set_display")
                         && let Some(sha) = val["oled_preview_sha256"].as_str()
@@ -2162,6 +2172,78 @@ impl TurnStreamReducer {
             }
             _ => None,
         }
+    }
+}
+
+fn merge_mouse_telemetry(tel: &mut TurnTelemetry, tool_name: Option<&str>, val: &Value, ok: bool) {
+    if let Some(v) = val["battery_v"]
+        .as_f64()
+        .or_else(|| val["body"]["battery_v"].as_f64())
+        .filter(|v| v.is_finite())
+    {
+        tel.battery_v = Some(v);
+    }
+    if let Some(s) = val["soc_pct"]
+        .as_f64()
+        .or_else(|| val["body"]["soc_pct"].as_f64())
+        .filter(|v| v.is_finite())
+    {
+        tel.soc_pct = Some(s);
+    }
+    if let Some(t) = val["tether_state"]
+        .as_str()
+        .or_else(|| val["body"]["tether_state"].as_str())
+    {
+        tel.tether_state = Some(t.to_owned());
+    }
+    if let Some(armed) = val["motion_armed"]
+        .as_bool()
+        .or_else(|| val["body"]["motion_armed"].as_bool())
+    {
+        tel.motion_armed = Some(armed);
+    }
+    for pose_val in [
+        &val["end_pose"],
+        &val["pose"],
+        &val["space"]["pose"],
+        &val["world"]["pose"],
+        &val["body"]["world"]["pose"],
+    ] {
+        if let (Some(x), Some(y)) = (
+            pose_val.get("x_m").and_then(Value::as_f64),
+            pose_val.get("y_m").and_then(Value::as_f64),
+        ) && x.is_finite()
+            && y.is_finite()
+        {
+            tel.x_m = Some(x);
+            tel.y_m = Some(y);
+            if let Some(h) = pose_val
+                .get("heading_deg")
+                .or_else(|| pose_val.get("yaw_deg"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                tel.heading_deg = Some(h);
+            }
+        }
+    }
+    if let Some(vid) = val["view_id"]
+        .as_str()
+        .or_else(|| val["look_after"]["view_id"].as_str())
+    {
+        tel.view_id = Some(vid.to_owned());
+    }
+    if val["reason"].as_str() == Some("tether_not_disconnected") {
+        tel.tether_blocked = true;
+    }
+    if matches!(
+        tool_name,
+        Some("goto" | "navigate_to_viewpoint" | "move_path" | "step" | "orbit_landmark")
+    ) && ok
+        && val["dry_run"] != true
+        && val["ok"] == true
+    {
+        tel.motion_succeeded = true;
     }
 }
 
@@ -5010,6 +5092,48 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             reducer.turn.tools[3].summary.as_deref(),
             Some("3/3 stops · sector pano + depth")
         );
+
+        // 4. Oversized get_map_image (>1600 chars) still preserves untruncated TurnTelemetry.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":5,"kind":{"kind":"tool","data":{"name":"get_map_image","arguments":{}}}}}}"#
+            )
+            .is_none());
+        let big_pad = "x".repeat(2200);
+        let map_line = serde_json::json!({
+            "schema_version": 1,
+            "event": {
+                "type": "tool_result",
+                "value": {
+                    "ok": true,
+                    "body": {
+                        "battery_v": 12.04,
+                        "soc_pct": 91.2,
+                        "tether_state": "unknown",
+                        "motion_armed": false,
+                        "padding": big_pad
+                    },
+                    "space": {
+                        "revision": 321,
+                        "pose": {"x_m": 0.125, "y_m": -0.35, "heading_deg": 42.5}
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert!(reducer.apply_json_line(&map_line).is_none());
+        let tel = reducer
+            .turn
+            .telemetry
+            .as_ref()
+            .expect("untruncated telemetry");
+        assert_eq!(tel.x_m, Some(0.125));
+        assert_eq!(tel.y_m, Some(-0.35));
+        assert_eq!(tel.heading_deg, Some(42.5));
+        assert_eq!(tel.battery_v, Some(12.04));
+        assert_eq!(tel.soc_pct, Some(91.2));
+        assert_eq!(tel.tether_state.as_deref(), Some("unknown"));
+        assert_eq!(tel.motion_armed, Some(false));
     }
 
     #[test]
