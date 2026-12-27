@@ -3,14 +3,15 @@
 use clap::{Parser, ValueEnum};
 use playtime_chat_ui::{
     ChatConfigView, ChatPanel, ChatPreset, ChatTheme, EndpointSource, MotionMode,
-    MouseRunnerConfig, PlaytimeRunner, RunnerConfig, default_state_dir, derive_lock_label,
-    resolve_launcher, resolve_playtime_chat_bin,
+    MouseRunnerConfig, PlaytimeRunner, RunnerConfig, SpacewarsAuthority, SpacewarsRunnerConfig,
+    default_state_dir, derive_lock_label, resolve_launcher, resolve_playtime_chat_bin,
 };
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PresetArg {
     Mouse,
+    Spacewars,
     Workshop,
     CodingHost,
     Devbot,
@@ -20,6 +21,7 @@ impl From<PresetArg> for ChatPreset {
     fn from(p: PresetArg) -> Self {
         match p {
             PresetArg::Mouse => Self::Mouse,
+            PresetArg::Spacewars => Self::Spacewars,
             PresetArg::Workshop => Self::Workshop,
             PresetArg::CodingHost => Self::CodingHost,
             PresetArg::Devbot => Self::Devbot,
@@ -30,10 +32,10 @@ impl From<PresetArg> for ChatPreset {
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "Native egui Operator Chat client for Playtime (mouse, workshop, coding-host, devbot)"
+    about = "Native egui Operator Chat client for Playtime (mouse, spacewars, workshop, coding-host, devbot)"
 )]
 struct Args {
-    /// Target playtime-chat preset (defaults to `mouse` when --mouse-url/--mouse-sim is passed).
+    /// Target playtime-chat preset (defaults to `mouse` or `spacewars` when their target flags are passed).
     #[arg(long, value_enum)]
     preset: Option<PresetArg>,
 
@@ -89,6 +91,34 @@ struct Args {
     #[arg(long)]
     memory_file: Option<PathBuf>,
 
+    /// Live Space Wars Unix control socket (default: /tmp/spacewars-control.sock).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    spacewars_socket: Option<PathBuf>,
+
+    /// Remote Space Wars trainer address (e.g. framework.local:7878).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    training_remote: Option<String>,
+
+    /// Use the deterministic simulated Space Wars app + trainer (--preset spacewars).
+    #[arg(long)]
+    spacewars_sim: bool,
+
+    /// Optional explicit path to `spacewars-cli` (--preset spacewars).
+    #[arg(long)]
+    spacewars_cli: Option<PathBuf>,
+
+    /// Optional explicit path to `engine-agent` (--preset spacewars).
+    #[arg(long)]
+    engine_agent: Option<PathBuf>,
+
+    /// Start Space Wars sessions with live app/UI/Clock controls armed (default: read-only).
+    #[arg(long)]
+    allow_app_control: bool,
+
+    /// Start Space Wars sessions with direct training queue mutations enabled (default: confirm).
+    #[arg(long)]
+    allow_training_mutations: bool,
+
     /// Workspace path passed to `playtime-chat --workspace`.
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
@@ -141,9 +171,17 @@ impl eframe::App for ChatApp {
 }
 
 fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
+    let has_spacewars_flags = args.spacewars_socket.is_some()
+        || args.training_remote.is_some()
+        || args.spacewars_sim
+        || args.spacewars_cli.is_some()
+        || args.engine_agent.is_some()
+        || args.allow_app_control
+        || args.allow_training_mutations;
     let preset = match args.preset {
         Some(p) => ChatPreset::from(p),
         None if args.mouse_url.is_some() || args.mouse_sim => ChatPreset::Mouse,
+        None if has_spacewars_flags => ChatPreset::Spacewars,
         None => ChatPreset::Workshop,
     };
 
@@ -193,6 +231,17 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
             },
             memory_file: args.memory_file,
         },
+        spacewars: SpacewarsRunnerConfig {
+            socket: args.spacewars_socket,
+            training_remote: args.training_remote,
+            spacewars_cli: args.spacewars_cli,
+            engine_agent: args.engine_agent,
+            sim: args.spacewars_sim,
+            initial_authority: SpacewarsAuthority {
+                app_control: args.allow_app_control,
+                training_mutations: args.allow_training_mutations,
+            },
+        },
         extra_args: args.extra_args,
         show_close_button: false,
     })
@@ -209,6 +258,8 @@ fn main() -> ExitCode {
     };
     let window_title = if config.preset == ChatPreset::Mouse && config.mouse.sim {
         "Playtime — Mouse Sim Chat".to_owned()
+    } else if config.preset == ChatPreset::Spacewars && config.spacewars.sim {
+        "Playtime — Space Wars Sim Chat".to_owned()
     } else {
         format!("Playtime — {}", config.preset.display_title())
     };

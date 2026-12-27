@@ -1,0 +1,2444 @@
+//! Space Wars runtime (`spacewars-cli`) and headless training (`engine-agent`)
+//! operator adapter (`ToolProfile::SpacewarsV1`) for Playtime's compacting
+//! conversation harness.
+//!
+//! Two independent operator toggles govern side-effecting tools:
+//! - `allow_app_control` (default `false`): live Space Wars UI, Clock, pause,
+//!   and virtual controller input actions.
+//! - `allow_training_mutations` (default `false`): remote trainer queue edits
+//!   (enqueue, reorder, pause/resume/remove, flow control, schedule).
+//!
+//! Neither toggle is included in `binding()` or `inventory()` so operators can
+//! flip either gate mid-session in `playtime-chat-ui` without invalidating
+//! conversation history or session fingerprints.
+
+use crate::{Result, runtime::Effects};
+use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+const PROFILE: &str = "spacewars-v1";
+const MAX_NOTES_BYTES: usize = 16 * 1024;
+const MAX_STDOUT_BYTES: usize = 128 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+const DEFAULT_CONTROL_SOCKET: &str = "/tmp/spacewars-control.sock";
+
+const CLOCK_EVENTS: &[&str] = &[
+    "falling",
+    "color-cycle",
+    "meltdown",
+    "duck",
+    "marquee",
+    "digit-slide",
+    "rain",
+    "crow",
+    "explosion",
+    "aquarium",
+    "cell-swap",
+    "grass",
+    "slot-machine",
+    "spider",
+    "coins",
+    "tanks",
+    "chess",
+    "snow",
+    "evergreen",
+    "cocoa",
+    "life",
+    "santa",
+    "new-year",
+    "counting-sheep",
+    "calendar",
+    "night-sky",
+];
+
+#[derive(Clone, Debug)]
+pub enum SpacewarsTarget {
+    Live {
+        socket: PathBuf,
+        training_remote: Option<String>,
+        spacewars_cli: PathBuf,
+        engine_agent: PathBuf,
+    },
+    Simulated,
+}
+
+impl SpacewarsTarget {
+    pub fn live(
+        socket: Option<PathBuf>,
+        training_remote: Option<String>,
+        spacewars_cli: Option<PathBuf>,
+        engine_agent: Option<PathBuf>,
+    ) -> Self {
+        let socket = socket
+            .or_else(|| std::env::var_os("SPACEWARS_CONTROL_SOCKET").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET));
+        let training_remote = training_remote.or_else(|| {
+            std::env::var("SPACEWARS_TRAINING_REMOTE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+        Self::Live {
+            socket,
+            training_remote,
+            spacewars_cli: resolve_helper_bin(spacewars_cli, "SPACEWARS_CLI_BIN", "spacewars-cli"),
+            engine_agent: resolve_helper_bin(
+                engine_agent,
+                "SPACEWARS_ENGINE_AGENT_BIN",
+                "engine-agent",
+            ),
+        }
+    }
+}
+
+pub fn resolve_helper_bin(explicit: Option<PathBuf>, env_var: &str, name: &str) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    if let Some(env_path) = std::env::var_os(env_var) {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home).join(".local/bin").join(name);
+        if installed.is_file() {
+            return installed;
+        }
+    }
+    PathBuf::from(name)
+}
+
+#[derive(Clone, Debug)]
+struct SimJob {
+    id: u64,
+    name: String,
+    recipe: String,
+    status: String,
+    generations_done: u64,
+    generations_target: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SimSpacewars {
+    screen: String,
+    scenario: String,
+    ui_revision: u64,
+    scenario_revision: u64,
+    clock_lifecycle: String,
+    clock_event: Option<String>,
+    clock_phase: Option<String>,
+    clock_event_id: u64,
+    clock_message: String,
+    presents_state: String,
+    frame_id: u64,
+    slots: u64,
+    slice_seconds: u64,
+    schedule_mode: String,
+    pause_after: bool,
+    next_job_id: u64,
+    jobs: Vec<SimJob>,
+}
+
+impl Default for SimSpacewars {
+    fn default() -> Self {
+        Self {
+            screen: "gameplay".into(),
+            scenario: "clock".into(),
+            ui_revision: 12,
+            scenario_revision: 4,
+            clock_lifecycle: "idle".into(),
+            clock_event: None,
+            clock_phase: None,
+            clock_event_id: 7,
+            clock_message: "SPACE WARS".into(),
+            presents_state: "none".into(),
+            frame_id: 0,
+            slots: 4,
+            slice_seconds: 900,
+            schedule_mode: "priority".into(),
+            pause_after: false,
+            next_job_id: 21,
+            jobs: vec![
+                SimJob {
+                    id: 14,
+                    name: "smb-v1".into(),
+                    recipe: "nes-smb".into(),
+                    status: "running".into(),
+                    generations_done: 115,
+                    generations_target: 8000,
+                },
+                SimJob {
+                    id: 18,
+                    name: "contra-v1".into(),
+                    recipe: "nes-contra".into(),
+                    status: "queued".into(),
+                    generations_done: 0,
+                    generations_target: 8000,
+                },
+                SimJob {
+                    id: 19,
+                    name: "smb2-v1".into(),
+                    recipe: "nes-smb2".into(),
+                    status: "queued".into(),
+                    generations_done: 0,
+                    generations_target: 8000,
+                },
+                SimJob {
+                    id: 20,
+                    name: "ship-v2".into(),
+                    recipe: "ship-spacewars".into(),
+                    status: "queued".into(),
+                    generations_done: 0,
+                    generations_target: 6000,
+                },
+            ],
+        }
+    }
+}
+
+impl SimSpacewars {
+    fn ui_state_json(&self) -> Value {
+        let controls = if self.screen == "pause.main" {
+            json!([
+                {"id": "pause.resume", "label": "Resume"},
+                {"id": "pause.events", "label": "Clock Events"},
+                {"id": "pause.exit", "label": "Exit to Launcher"}
+            ])
+        } else if self.screen == "launcher.main" {
+            json!([
+                {"id": "launcher.play", "label": "Play"},
+                {"id": "launcher.training", "label": "Training"},
+                {"id": "launcher.settings", "label": "Settings"}
+            ])
+        } else {
+            json!([])
+        };
+        json!({
+            "ok": true,
+            "source": "simulated",
+            "screen": self.screen,
+            "scenario": self.scenario,
+            "revision": self.ui_revision,
+            "accepted_actions": ["up", "down", "left", "right", "confirm", "back", "start"],
+            "controls": controls,
+        })
+    }
+
+    fn clock_state_json(&self) -> Value {
+        json!({
+            "ok": true,
+            "source": "simulated",
+            "scenario": self.scenario,
+            "scenario_revision": self.scenario_revision,
+            "time": "12:34",
+            "lifecycle": self.clock_lifecycle,
+            "event": self.clock_event,
+            "phase": self.clock_phase,
+            "event_id": self.clock_event_id,
+            "marquee_message": self.clock_message,
+            "presents_state": self.presents_state,
+        })
+    }
+
+    fn queue_list_json(&self) -> Value {
+        let items: Vec<Value> = self
+            .jobs
+            .iter()
+            .map(|j| {
+                json!({
+                    "id": j.id,
+                    "label": j.name,
+                    "task": j.recipe,
+                    "status": j.status,
+                    "generations_done": j.generations_done,
+                    "generations_target": j.generations_target,
+                })
+            })
+            .collect();
+        json!({
+            "version": 1,
+            "source": "simulated",
+            "remote": "sim://framework:7878",
+            "active_slots": self.slots,
+            "slice_seconds": self.slice_seconds,
+            "schedule_mode": self.schedule_mode,
+            "pause_after_current": self.pause_after,
+            "items": items,
+        })
+    }
+
+    fn render_screenshot_png(&mut self) -> Result<(Vec<u8>, u32, u32)> {
+        self.frame_id += 1;
+        let w = 320u32;
+        let h = 180u32;
+        let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 14, 24, 255]));
+        // Draw a simple deterministic Space Wars Clock frame that reflects the
+        // current screen and active Clock event so VLM / test checks observe changes.
+        let accent = match self.clock_event.as_deref() {
+            Some("duck") => image::Rgba([250, 204, 21, 255]),
+            Some("crow") => image::Rgba([192, 132, 252, 255]),
+            Some("tanks") => image::Rgba([248, 113, 113, 255]),
+            Some("snow") | Some("rain") => image::Rgba([56, 189, 248, 255]),
+            Some(_) => image::Rgba([52, 211, 153, 255]),
+            None if self.screen == "pause.main" => image::Rgba([251, 146, 60, 255]),
+            None => image::Rgba([96, 165, 250, 255]),
+        };
+        // Border frame
+        for x in 12..(w - 12) {
+            img.put_pixel(x, 12, accent);
+            img.put_pixel(x, h - 13, accent);
+        }
+        for y in 12..(h - 12) {
+            img.put_pixel(12, y, accent);
+            img.put_pixel(w - 13, y, accent);
+        }
+        // Four stylized Clock digit blocks in center
+        for slot in 0..4u32 {
+            let x0 = 48 + slot * 58 + if slot >= 2 { 16 } else { 0 };
+            for y in 54..124 {
+                for x in x0..(x0 + 36) {
+                    let edge = x == x0 || x == x0 + 35 || y == 54 || y == 123 || y == 88;
+                    if edge {
+                        img.put_pixel(x, y, accent);
+                    }
+                }
+            }
+        }
+        // Colon + event activity indicator dot encoding frame_id
+        for dy in 0..6u32 {
+            for dx in 0..6u32 {
+                img.put_pixel(158 + dx, 74 + dy, accent);
+                img.put_pixel(158 + dx, 100 + dy, accent);
+                if self.clock_event.is_some() {
+                    let bar_x = 24 + ((self.frame_id as u32 * 13 + dx) % (w - 48));
+                    img.put_pixel(bar_x, 146 + dy, accent);
+                }
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("failed to encode simulated screenshot PNG: {e}"))?;
+        Ok((png, w, h))
+    }
+}
+
+pub struct SpacewarsWorkspace {
+    target: SpacewarsTarget,
+    allow_app_control: bool,
+    allow_training_mutations: bool,
+    notes_path: PathBuf,
+    sim: Option<SimSpacewars>,
+}
+
+impl SpacewarsWorkspace {
+    pub fn open(
+        target: SpacewarsTarget,
+        allow_app_control: bool,
+        allow_training_mutations: bool,
+        notes_path: PathBuf,
+    ) -> Result<Self> {
+        let sim = matches!(target, SpacewarsTarget::Simulated).then(SimSpacewars::default);
+        Ok(Self {
+            target,
+            allow_app_control,
+            allow_training_mutations,
+            notes_path,
+            sim,
+        })
+    }
+
+    pub fn binding(&self) -> Value {
+        // Deliberately omit `allow_app_control` and `allow_training_mutations`
+        // so operators can toggle either gate mid-session without breaking
+        // session resumption or conversation history.
+        let target = match &self.target {
+            SpacewarsTarget::Live {
+                socket,
+                training_remote,
+                ..
+            } => json!({
+                "kind": "live",
+                "socket": socket,
+                "training_remote": training_remote,
+            }),
+            SpacewarsTarget::Simulated => json!({
+                "kind": "simulated",
+            }),
+        };
+        json!({
+            "profile": PROFILE,
+            "target": target,
+            "notes_path": self.notes_path,
+        })
+    }
+
+    pub fn inventory(&self) -> String {
+        let desc = match &self.target {
+            SpacewarsTarget::Live {
+                socket,
+                training_remote,
+                ..
+            } => {
+                let remote = training_remote
+                    .as_deref()
+                    .unwrap_or("local/env default (SPACEWARS_TRAINING_REMOTE or 127.0.0.1:7878)");
+                format!(
+                    "Live Space Wars targets: app socket {} and training remote {}.",
+                    socket.display(),
+                    remote
+                )
+            }
+            SpacewarsTarget::Simulated => {
+                "Simulated Space Wars app and remote training cluster (--spacewars-sim).".into()
+            }
+        };
+        format!(
+            "{desc} Operator toggles app_control and training_mutations live; gated mutations return pending_confirmation for Confirm & Run. Notes: {}.",
+            self.notes_path.display()
+        )
+    }
+
+    pub fn target_label(&self) -> String {
+        match &self.target {
+            SpacewarsTarget::Live {
+                socket,
+                training_remote,
+                ..
+            } => match training_remote {
+                Some(remote) => format!("live ({}, trainer {remote})", socket.display()),
+                None => format!("live ({})", socket.display()),
+            },
+            SpacewarsTarget::Simulated => "simulated (spacewars-sim)".into(),
+        }
+    }
+
+    async fn check_ready(&mut self, _deadline: Instant, _cancel: CancellationToken) -> Result<()> {
+        match &self.target {
+            SpacewarsTarget::Simulated => Ok(()),
+            SpacewarsTarget::Live {
+                spacewars_cli,
+                engine_agent,
+                ..
+            } => {
+                let has_cli = binary_resolvable(spacewars_cli);
+                let has_agent = binary_resolvable(engine_agent);
+                if !has_cli && !has_agent {
+                    return Err(format!(
+                        "neither spacewars-cli ({}) nor engine-agent ({}) could be found; install them into ~/.local/bin or pass --spacewars-cli / --engine-agent",
+                        spacewars_cli.display(),
+                        engine_agent.display()
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn save_tool_image(&self, sha256: &str, ext: &str, bytes: &[u8]) {
+        let Some(parent) = self
+            .notes_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return;
+        };
+        if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return;
+        }
+        let dir = parent.join("tool-images");
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = write_atomic(&dir.join(format!("{sha256}.{ext}")), bytes);
+        }
+    }
+
+    pub async fn execute_tool(
+        &mut self,
+        request: &ToolRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Outcome {
+        if cancel.is_cancelled() || deadline <= Instant::now() {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "spacewars tool cancelled or deadline expired",
+            }));
+        }
+        let res = match request.name.as_str() {
+            // Read-only app tools
+            "spacewars_status" => self.tool_status(deadline, cancel).await.map(Outcome::Tool),
+            "spacewars_screenshot" => self.tool_screenshot(deadline, cancel).await,
+            "spacewars_ui_state" => self
+                .tool_spacewars_readonly(&["ui", "state", "--json"], "ui_state", deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "spacewars_ui_wait" => self
+                .tool_ui_wait(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "spacewars_clock_state" => self
+                .tool_spacewars_readonly(
+                    &["clock", "state", "--json"],
+                    "clock_state",
+                    deadline,
+                    cancel,
+                )
+                .await
+                .map(Outcome::Tool),
+            "spacewars_clock_events" => self
+                .tool_spacewars_readonly(
+                    &["clock", "events", "--json"],
+                    "clock_events",
+                    deadline,
+                    cancel,
+                )
+                .await
+                .map(Outcome::Tool),
+            "spacewars_clock_wait" => self
+                .tool_clock_wait(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+
+            // Mutating app tools (governed by allow_app_control)
+            "spacewars_ui_activate"
+            | "spacewars_ui_press"
+            | "spacewars_clock_trigger"
+            | "spacewars_clock_message"
+            | "spacewars_clock_presents"
+            | "spacewars_host_pause"
+            | "spacewars_input_press" => self
+                .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+
+            // Read-only training tools
+            "training_queue_list" => self
+                .tool_training_queue_list(deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "training_runs_list" => self
+                .tool_training_runs_list(deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "training_run_inspect" => self
+                .tool_training_run_inspect(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "training_brain_list" => self
+                .tool_training_brain_list(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "training_analyze" => self
+                .tool_training_analyze(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+
+            // Mutating training tools (governed by allow_training_mutations)
+            "training_queue_enqueue"
+            | "training_queue_move"
+            | "training_queue_job_control"
+            | "training_queue_flow"
+            | "training_queue_schedule" => self
+                .tool_training_mutation(&request.name, &request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+
+            // Session notes
+            "read_notes" => Ok(Outcome::Tool(self.tool_read_notes())),
+            "update_notes" => Ok(Outcome::Tool(self.tool_update_notes(&request.arguments))),
+
+            other => Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": format!("unknown spacewars tool: {other}"),
+            }))),
+        };
+        match res {
+            Ok(outcome) => outcome,
+            Err(error) => Outcome::Tool(json!({
+                "ok": false,
+                "error": error.to_string(),
+            })),
+        }
+    }
+
+    async fn tool_status(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+        if let Some(sim) = &self.sim {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "screen": sim.screen,
+                "scenario": sim.scenario,
+                "ui_revision": sim.ui_revision,
+                "clock_lifecycle": sim.clock_lifecycle,
+                "clock_event": sim.clock_event,
+                "authority": {
+                    "allow_app_control": self.allow_app_control,
+                    "allow_training_mutations": self.allow_training_mutations,
+                },
+            }));
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            training_remote,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let args = vec![
+            "--socket".to_owned(),
+            socket.display().to_string(),
+            "status".to_owned(),
+        ];
+        let mut out = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("socket".into(), json!(socket));
+            obj.insert("training_remote".into(), json!(training_remote));
+            obj.insert(
+                "authority".into(),
+                json!({
+                    "allow_app_control": self.allow_app_control,
+                    "allow_training_mutations": self.allow_training_mutations,
+                }),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn tool_screenshot(
+        &mut self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        if let Some(sim) = &mut self.sim {
+            let (png, w, h) = sim.render_screenshot_png()?;
+            let screen = sim.screen.clone();
+            let scenario = sim.scenario.clone();
+            let clock_event = sim.clock_event.clone();
+            let label = match &clock_event {
+                Some(ev) => format!("Space Wars ({screen} · {ev})"),
+                None => format!("Space Wars ({screen} · {scenario})"),
+            };
+            let img = ImageAttachment::from_bytes("image/png", &png, Some(w), Some(h), Some(label))
+                .map_err(|e| e.0)?;
+            self.save_tool_image(&img.sha256, "png", &png);
+            return Ok(Outcome::ToolWithImages {
+                result: json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "screen": screen,
+                    "scenario": scenario,
+                    "clock_event": clock_event,
+                    "width": w,
+                    "height": h,
+                    "bytes": png.len(),
+                    "sha256": img.sha256,
+                }),
+                images: vec![img],
+            });
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let token = playtime_local::Token::generate()?.expose().to_owned();
+        let tmp_path = std::env::temp_dir().join(format!("playtime-spacewars-shot-{token}.png"));
+        let args = vec![
+            "--socket".to_owned(),
+            socket.display().to_string(),
+            "screenshot".to_owned(),
+            tmp_path.display().to_string(),
+        ];
+        let res = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        if res["ok"] != true {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(Outcome::Tool(res));
+        }
+        let png = match fs::read(&tmp_path) {
+            Ok(bytes) => {
+                let _ = fs::remove_file(&tmp_path);
+                bytes
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(Outcome::Tool(json!({
+                    "ok": false,
+                    "error": format!("spacewars-cli screenshot succeeded but PNG could not be read: {err}"),
+                })));
+            }
+        };
+        let Some((w, h)) = png_dimensions(&png) else {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": "captured screenshot is not a valid PNG image",
+                "bytes": png.len(),
+            })));
+        };
+        let img = ImageAttachment::from_bytes(
+            "image/png",
+            &png,
+            Some(w),
+            Some(h),
+            Some("Space Wars screenshot".into()),
+        )
+        .map_err(|e| e.0)?;
+        self.save_tool_image(&img.sha256, "png", &png);
+        Ok(Outcome::ToolWithImages {
+            result: json!({
+                "ok": true,
+                "source": "live",
+                "width": w,
+                "height": h,
+                "bytes": png.len(),
+                "sha256": img.sha256,
+            }),
+            images: vec![img],
+        })
+    }
+
+    async fn tool_spacewars_readonly(
+        &self,
+        sub_args: &[&str],
+        sim_kind: &str,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if let Some(sim) = &self.sim {
+            return Ok(match sim_kind {
+                "ui_state" => sim.ui_state_json(),
+                "clock_state" => sim.clock_state_json(),
+                "clock_events" => json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "events": CLOCK_EVENTS.iter().map(|id| json!({"id": id, "enabled": true})).collect::<Vec<_>>(),
+                }),
+                _ => json!({"ok": false, "error": "unsupported simulated query"}),
+            });
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut args = vec!["--socket".to_owned(), socket.display().to_string()];
+        args.extend(sub_args.iter().map(|s| (*s).to_owned()));
+        Ok(run_cli_command(spacewars_cli, &args, deadline, cancel).await)
+    }
+
+    async fn tool_ui_wait(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mut sub_args = vec!["ui".to_owned(), "wait".to_owned(), "--json".to_owned()];
+        if let Some(screen) = args.get("screen").and_then(Value::as_str) {
+            sub_args.push("--screen".into());
+            sub_args.push(screen.into());
+        }
+        if let Some(scenario) = args.get("scenario").and_then(Value::as_str) {
+            sub_args.push("--scenario".into());
+            sub_args.push(scenario.into());
+        }
+        if let Some(rev) = args.get("revision_after").and_then(Value::as_u64) {
+            sub_args.push("--revision-after".into());
+            sub_args.push(rev.to_string());
+        }
+        if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+            sub_args.push("--timeout".into());
+            sub_args.push(format!("{t}s"));
+        }
+        if let Some(sim) = &self.sim {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "matched": true,
+                "state": sim.ui_state_json(),
+            }));
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
+        full.extend(sub_args);
+        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+    }
+
+    async fn tool_clock_wait(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mut sub_args = vec!["clock".to_owned(), "wait".to_owned(), "--json".to_owned()];
+        if let Some(lifecycle) = args.get("lifecycle").and_then(Value::as_str) {
+            sub_args.push("--lifecycle".into());
+            sub_args.push(lifecycle.into());
+        }
+        if let Some(phase) = args.get("phase").and_then(Value::as_str) {
+            sub_args.push("--phase".into());
+            sub_args.push(phase.into());
+        }
+        if let Some(event) = args.get("event").and_then(Value::as_str) {
+            sub_args.push("--event".into());
+            sub_args.push(event.into());
+        }
+        if let Some(event_id) = args.get("event_id").and_then(Value::as_u64) {
+            sub_args.push("--event-id".into());
+            sub_args.push(event_id.to_string());
+        }
+        if let Some(ticks) = args.get("min_phase_tick").and_then(Value::as_u64) {
+            sub_args.push("--min-phase-tick".into());
+            sub_args.push(ticks.to_string());
+        }
+        if let Some(rev) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+            sub_args.push("--expect-scenario-revision".into());
+            sub_args.push(rev.to_string());
+        }
+        if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+            sub_args.push("--timeout".into());
+            sub_args.push(format!("{t}s"));
+        }
+        if let Some(sim) = &self.sim {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "matched": true,
+                "state": sim.clock_state_json(),
+            }));
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
+        full.extend(sub_args);
+        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+    }
+
+    async fn tool_app_mutation(
+        &mut self,
+        name: &str,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let (sub_args, summary) = build_app_mutation_cli(name, args)?;
+        if !self.allow_app_control {
+            return Ok(json!({
+                "ok": false,
+                "pending_confirmation": true,
+                "vetoed": true,
+                "category": "app_control",
+                "reason": "app_control_disabled",
+                "tool": name,
+                "summary": summary,
+                "cli_program": "spacewars-cli",
+                "cli_args": sub_args,
+                "display_command": format!("spacewars-cli {}", format_cli_preview(&sub_args)),
+                "args": args,
+            }));
+        }
+        if let Some(sim) = &mut self.sim {
+            return Ok(apply_sim_app_mutation(sim, name, args));
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
+        full.extend(sub_args);
+        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+    }
+
+    async fn tool_training_queue_list(
+        &self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if let Some(sim) = &self.sim {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "authority": {
+                    "allow_app_control": self.allow_app_control,
+                    "allow_training_mutations": self.allow_training_mutations,
+                },
+                "data": sim.queue_list_json(),
+            }));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut args = vec![
+            "queue".to_owned(),
+            "list".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+        ];
+        if let Some(remote) = training_remote {
+            args.push("--remote".into());
+            args.push(remote.clone());
+        }
+        let mut out = run_cli_command(engine_agent, &args, deadline, cancel).await;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("training_remote".into(), json!(training_remote));
+            obj.insert(
+                "authority".into(),
+                json!({
+                    "allow_app_control": self.allow_app_control,
+                    "allow_training_mutations": self.allow_training_mutations,
+                }),
+            );
+            obj.insert(
+                "note".into(),
+                json!(
+                    "run_dir_path is a server-side path on training_remote (not local). Use training_run_inspect with a job label (e.g. 'smb-v1') for current case_mix, promotion history, and behavior."
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn tool_training_runs_list(
+        &self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if let Some(sim) = &self.sim {
+            let runs: Vec<Value> = sim
+                .jobs
+                .iter()
+                .map(|j| {
+                    json!({
+                        "name": format!("managed/run-{}-sim", j.name),
+                        "queue_id": j.id,
+                        "label": j.name,
+                        "queue_status": j.status,
+                        "task": j.recipe,
+                        "state": if j.status == "running" { "running" } else { "paused" },
+                        "completed_generations": j.generations_done,
+                        "target_generations": j.generations_target,
+                        "is_live": j.status == "running",
+                        "is_managed": true,
+                        "curriculum_tier": 1,
+                        "mix_label": "Auto",
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "host": "sim-framework",
+                    "runs": runs,
+                }
+            }));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut args = vec![
+            "queue".to_owned(),
+            "runs".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+        ];
+        if let Some(remote) = training_remote {
+            args.push("--remote".into());
+            args.push(remote.clone());
+        }
+        Ok(run_cli_command(engine_agent, &args, deadline, cancel).await)
+    }
+
+    async fn tool_training_run_inspect(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let Some(run) = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(json!({
+                "ok": false,
+                "error": "training_run_inspect requires a non-empty run label or name",
+            }));
+        };
+        let last = args
+            .get("last")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 50);
+        if let Some(sim) = &self.sim {
+            let job = sim
+                .jobs
+                .iter()
+                .find(|j| j.name == run || j.id.to_string() == run.trim_start_matches('#'))
+                .or_else(|| sim.jobs.first());
+            let (name, task, done, target) = match job {
+                Some(j) => (
+                    j.name.as_str(),
+                    j.recipe.as_str(),
+                    j.generations_done,
+                    j.generations_target,
+                ),
+                None => (run, "nes-smb", 0, 8000),
+            };
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "host": "sim-framework",
+                    "run_name": format!("managed/run-{name}-sim"),
+                    "label": name,
+                    "task": task,
+                    "completed_generations": done,
+                    "target_generations": target,
+                    "current_tier": 1,
+                    "current_case_mix": ["smb-1-2"],
+                    "phase": "plateau",
+                    "champion_generation": done.saturating_sub(8),
+                    "stagnation_generations": 8,
+                    "robust_promotions": 12,
+                    "latest_generation": {
+                        "generation": done,
+                        "best_terms": {"Clears": 1.0, "Zones": 10.0, "Distance": 2722.0},
+                        "behavior": {"run_fraction": 0.99, "fall_fraction": 0.81, "jump_press_hz": 1.2}
+                    }
+                }
+            }));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut cli_args = vec![
+            "queue".to_owned(),
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+            "--last".to_owned(),
+            last.to_string(),
+        ];
+        if let Some(remote) = training_remote {
+            cli_args.push("--remote".into());
+            cli_args.push(remote.clone());
+        }
+        cli_args.push("--".into());
+        cli_args.push(run.to_owned());
+        Ok(run_cli_command(engine_agent, &cli_args, deadline, cancel).await)
+    }
+
+    async fn tool_training_brain_list(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if self.sim.is_some() {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "data": [
+                    {"slug": "clock-duck-v18", "organism": "duck-clock", "tier": "2d"},
+                    {"slug": "clock-crow-v4", "organism": "crow-clock", "tier": "1"},
+                    {"slug": "clock-tank-v3", "organism": "tank-clock", "tier": "1"}
+                ]
+            }));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut cli_args = vec![
+            "brain".to_owned(),
+            "list".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+        ];
+        if let Some(lib) = args.get("library").and_then(Value::as_str) {
+            cli_args.push("--library".into());
+            cli_args.push(lib.into());
+        }
+        let mut out = run_cli_command(engine_agent, &cli_args, deadline, cancel).await;
+        if let Some(obj) = out.as_object_mut()
+            && obj
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            && training_remote.is_some()
+        {
+            obj.insert(
+                "note".into(),
+                json!("Local workstation C3 brain library is empty; brains promoted on the remote trainer are stored on the remote host."),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn tool_training_analyze(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let targets: Vec<String> = args
+            .get("runs")
+            .or_else(|| args.get("directories"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "error": "training_analyze requires at least one run label/name or directory",
+            }));
+        }
+        let force_local = args.get("local").and_then(Value::as_bool) == Some(true);
+        if self.sim.is_some() {
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "runs": targets,
+                "mode": if force_local { "local" } else { "remote" },
+                "data": {
+                    "summary": "Simulated analysis report: champion clears held-out suite cleanly vs random baseline."
+                }
+            }));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut cli_args = vec![
+            "analyze".to_owned(),
+            "--format".to_owned(),
+            "table".to_owned(),
+        ];
+        let use_remote = !force_local && training_remote.is_some();
+        if let Some(remote) = training_remote.as_ref().filter(|_| use_remote) {
+            cli_args.push("--remote".into());
+            cli_args.push(remote.clone());
+        }
+        if let Some(suite) = args.get("suite").and_then(Value::as_str) {
+            cli_args.push("--suite".into());
+            cli_args.push(suite.into());
+        }
+        if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
+            cli_args.push("--pattern".into());
+            cli_args.push(pattern.into());
+        }
+        if let Some(seed) = args.get("seed").and_then(Value::as_u64) {
+            cli_args.push("--seed".into());
+            cli_args.push(seed.to_string());
+        }
+        if let Some(cases) = args.get("cases").and_then(Value::as_u64) {
+            cli_args.push("--cases".into());
+            cli_args.push(cases.to_string());
+        }
+        if let Some(pop) = args.get("population_sample").and_then(Value::as_u64) {
+            cli_args.push("--population-sample".into());
+            cli_args.push(pop.to_string());
+        }
+        if let Some(arch) = args.get("archive_points").and_then(Value::as_u64) {
+            cli_args.push("--archive-points".into());
+            cli_args.push(arch.to_string());
+        }
+        if let Some(untrained) = args.get("untrained").and_then(Value::as_u64) {
+            cli_args.push("--untrained".into());
+            cli_args.push(untrained.to_string());
+        }
+        if args.get("no_lesions").and_then(Value::as_bool) == Some(true) {
+            cli_args.push("--no-lesions".into());
+        }
+        if !use_remote && let Some(rom) = args.get("rom").and_then(Value::as_str) {
+            cli_args.push("--rom".into());
+            cli_args.push(rom.into());
+        }
+        cli_args.push("--".into());
+        cli_args.extend(targets);
+        let mut out = run_cli_command(engine_agent, &cli_args, deadline, cancel).await;
+        if let Some(obj) = out.as_object_mut()
+            && obj.get("timed_out") == Some(&Value::Bool(true))
+        {
+            obj.insert(
+                "hint".into(),
+                json!(
+                    "Remote analysis exceeded the tool time budget. For faster results (especially NES runs), retry with no_lesions=true, cases=2, population_sample=4, archive_points=2, untrained=2 — or use training_run_inspect for instant history and brain_contract details."
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn tool_training_mutation(
+        &mut self,
+        name: &str,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let (sub_args, summary) = build_training_mutation_cli(name, args)?;
+        let remote_display = match &self.target {
+            SpacewarsTarget::Live {
+                training_remote, ..
+            } => training_remote.clone(),
+            SpacewarsTarget::Simulated => Some("sim://framework:7878".into()),
+        };
+        if !self.allow_training_mutations {
+            let mut preview_args = sub_args.clone();
+            if let Some(ref remote) = remote_display {
+                // Display `--remote <addr>` right after `queue <subcmd>`
+                let insert_at = preview_args.len().min(2);
+                preview_args.insert(insert_at, remote.clone());
+                preview_args.insert(insert_at, "--remote".into());
+            }
+            return Ok(json!({
+                "ok": false,
+                "pending_confirmation": true,
+                "vetoed": true,
+                "category": "training_mutation",
+                "reason": "training_mutation_requires_confirmation",
+                "tool": name,
+                "summary": summary,
+                "cli_program": "engine-agent",
+                "cli_args": sub_args,
+                "training_remote": remote_display,
+                "display_command": format!("engine-agent {}", format_cli_preview(&preview_args)),
+                "args": args,
+            }));
+        }
+        if let Some(sim) = &mut self.sim {
+            return Ok(apply_sim_training_mutation(sim, name, args));
+        }
+        let SpacewarsTarget::Live {
+            training_remote,
+            engine_agent,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut full = sub_args;
+        if let Some(remote) = training_remote {
+            let insert_at = full.len().min(2);
+            full.insert(insert_at, remote.clone());
+            full.insert(insert_at, "--remote".into());
+        }
+        Ok(run_cli_command(engine_agent, &full, deadline, cancel).await)
+    }
+
+    fn tool_read_notes(&self) -> Value {
+        match fs::read_to_string(&self.notes_path) {
+            Ok(content) => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "exists": true,
+                "bytes": content.len(),
+                "content": content,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "exists": false,
+                "bytes": 0,
+                "content": "",
+            }),
+            Err(e) => json!({
+                "ok": false,
+                "error": format!("failed to read notes: {e}"),
+            }),
+        }
+    }
+
+    fn tool_update_notes(&self, args: &Value) -> Value {
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return json!({"ok": false, "error": "missing string field 'content'"});
+        };
+        if content.len() > MAX_NOTES_BYTES {
+            return json!({
+                "ok": false,
+                "error": format!("notes exceed {MAX_NOTES_BYTES} byte limit"),
+            });
+        }
+        if let Some(parent) = self.notes_path.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            return json!({"ok": false, "error": format!("failed to create notes dir: {e}")});
+        }
+        match write_atomic(&self.notes_path, content.as_bytes()) {
+            Ok(()) => json!({
+                "ok": true,
+                "path": self.notes_path,
+                "bytes_written": content.len(),
+            }),
+            Err(e) => json!({"ok": false, "error": format!("failed to write notes: {e}")}),
+        }
+    }
+
+    pub async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub struct SpacewarsEffects<M> {
+    pub inner: M,
+    pub workspace: Arc<Mutex<SpacewarsWorkspace>>,
+}
+
+#[async_trait::async_trait]
+impl<M: Effects> Effects for SpacewarsEffects<M> {
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        deadline: Instant,
+        cancel: CancellationToken,
+        chunks: mpsc::Sender<Value>,
+    ) -> Outcome {
+        match &effect.kind {
+            EffectKind::StartWorkspace => {
+                let mut ws = self.workspace.lock().await;
+                match ws.check_ready(deadline, cancel).await {
+                    Ok(()) => Outcome::WorkspaceStarted,
+                    Err(error) => Outcome::Failed(format!("spacewars setup failed: {error}")),
+                }
+            }
+            EffectKind::Tool(request) => {
+                let mut ws = self.workspace.lock().await;
+                ws.execute_tool(request, deadline, cancel).await
+            }
+            EffectKind::Cleanup => Outcome::Cleaned(self.cleanup(deadline).await),
+            _ => self.inner.execute(effect, deadline, cancel, chunks).await,
+        }
+    }
+
+    async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        let mut residuals = self.workspace.lock().await.cleanup(deadline).await;
+        residuals.extend(self.inner.cleanup(deadline).await);
+        residuals
+    }
+}
+
+fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, String)> {
+    match name {
+        "spacewars_ui_activate" => {
+            let control_id = args["control_id"]
+                .as_str()
+                .ok_or("missing control_id")?
+                .to_owned();
+            let mut cli = vec!["ui".into(), "activate".into(), "--json".into()];
+            if let Some(s) = args.get("expect_screen").and_then(Value::as_str) {
+                cli.push("--expect-screen".into());
+                cli.push(s.into());
+            }
+            if let Some(r) = args.get("expect_revision").and_then(Value::as_u64) {
+                cli.push("--expect-revision".into());
+                cli.push(r.to_string());
+            }
+            cli.push("--".into());
+            cli.push(control_id.clone());
+            Ok((cli, format!("Activate UI control `{control_id}`")))
+        }
+        "spacewars_ui_press" => {
+            let action = args["action"].as_str().ok_or("missing action")?.to_owned();
+            let mut cli = vec!["ui".into(), "press".into(), "--json".into()];
+            if let Some(s) = args.get("expect_screen").and_then(Value::as_str) {
+                cli.push("--expect-screen".into());
+                cli.push(s.into());
+            }
+            if let Some(r) = args.get("expect_revision").and_then(Value::as_u64) {
+                cli.push("--expect-revision".into());
+                cli.push(r.to_string());
+            }
+            cli.push(action.clone());
+            Ok((cli, format!("Send menu action `{action}`")))
+        }
+        "spacewars_clock_trigger" => {
+            let event = args["event"].as_str().ok_or("missing event")?.to_owned();
+            let mut cli = vec!["clock".into(), "trigger".into(), "--json".into()];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(e) = args.get("expect_event_id").and_then(Value::as_u64) {
+                cli.push("--expect-event-id".into());
+                cli.push(e.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push(event.clone());
+            Ok((cli, format!("Trigger Clock event `{event}`")))
+        }
+        "spacewars_clock_message" => {
+            let text = args["text"].as_str().ok_or("missing text")?.to_owned();
+            let mut cli = vec!["clock".into(), "message".into(), "--json".into()];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push("--".into());
+            cli.push(text.clone());
+            Ok((cli, format!("Set Clock marquee message \"{text}\"")))
+        }
+        "spacewars_clock_presents" => {
+            let action = args["action"].as_str().ok_or("missing action")?.to_owned();
+            let mut cli = vec!["clock".into(), "presents".into(), "--json".into()];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push(action.clone());
+            Ok((cli, format!("Clock presents action `{action}`")))
+        }
+        "spacewars_host_pause" => {
+            let mut cli = vec!["host".into(), "pause".into(), "--json".into()];
+            if let Some(r) = args.get("expect_revision").and_then(Value::as_u64) {
+                cli.push("--expect-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            Ok((cli, "Pause active Space Wars gameplay".into()))
+        }
+        "spacewars_input_press" => {
+            let button = args["button"].as_str().ok_or("missing button")?.to_owned();
+            let mut cli = vec!["input".into(), "press".into(), "--json".into()];
+            if let Some(p) = args.get("player").and_then(Value::as_u64) {
+                cli.push("--player".into());
+                cli.push(p.to_string());
+            }
+            if let Some(p) = args.get("profile").and_then(Value::as_str) {
+                cli.push("--profile".into());
+                cli.push(p.into());
+            }
+            if let Some(ms) = args.get("hold_ms").and_then(Value::as_u64) {
+                cli.push("--hold-ms".into());
+                cli.push(ms.to_string());
+            }
+            if let Some(s) = args.get("expect_screen").and_then(Value::as_str) {
+                cli.push("--expect-screen".into());
+                cli.push(s.into());
+            }
+            if let Some(r) = args.get("expect_revision").and_then(Value::as_u64) {
+                cli.push("--expect-revision".into());
+                cli.push(r.to_string());
+            }
+            cli.push("--".into());
+            cli.push(button.clone());
+            Ok((cli, format!("Press virtual button `{button}`")))
+        }
+        other => Err(format!("unknown app mutation tool: {other}").into()),
+    }
+}
+
+fn build_training_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, String)> {
+    match name {
+        "training_queue_enqueue" => {
+            let kind = args["kind"].as_str().ok_or("missing kind")?;
+            let target = args["recipe_or_run"]
+                .as_str()
+                .ok_or("missing recipe_or_run")?
+                .trim()
+                .to_owned();
+            let subcmd = if kind == "resume" {
+                "add-resume"
+            } else {
+                "add-train"
+            };
+            let mut cli = vec!["queue".into(), subcmd.into()];
+            if let Some(n) = args.get("name").and_then(Value::as_str) {
+                cli.push("--name".into());
+                cli.push(n.into());
+            }
+            if let Some(g) = args.get("generations").and_then(Value::as_u64) {
+                cli.push("--generations".into());
+                cli.push(g.to_string());
+            }
+            if kind == "resume"
+                && let Some(ag) = args.get("add_generations").and_then(Value::as_u64)
+            {
+                cli.push("--add-generations".into());
+                cli.push(ag.to_string());
+            }
+            if kind == "train"
+                && let Some(seed) = args.get("seed").and_then(Value::as_u64)
+            {
+                cli.push("--seed".into());
+                cli.push(seed.to_string());
+            }
+            if let Some(m) = args.get("max_minutes").and_then(Value::as_u64) {
+                cli.push("--max-minutes".into());
+                cli.push(m.to_string());
+            }
+            if let Some(s) = args.get("stagnation_limit").and_then(Value::as_u64) {
+                cli.push("--stagnation-limit".into());
+                cli.push(s.to_string());
+            }
+            if let Some(t) = args.get("target_tier").and_then(Value::as_u64) {
+                cli.push("--target-tier".into());
+                cli.push(t.to_string());
+            }
+            if kind == "train" {
+                if let Some(s) = args.get("start_from_run").and_then(Value::as_str) {
+                    cli.push("--start-from-run".into());
+                    cli.push(s.into());
+                }
+                if let Some(s) = args.get("start_from_champion").and_then(Value::as_str) {
+                    cli.push("--start-from-champion".into());
+                    cli.push(s.into());
+                }
+                if let Some(rom) = args.get("rom").and_then(Value::as_str) {
+                    cli.push("--rom".into());
+                    cli.push(rom.into());
+                }
+                if let Some(pop) = args.get("population").and_then(Value::as_u64) {
+                    cli.push("--population".into());
+                    cli.push(pop.to_string());
+                }
+                if let Some(isl) = args.get("islands").and_then(Value::as_u64) {
+                    cli.push("--islands".into());
+                    cli.push(isl.to_string());
+                }
+                if let Some(mix) = args.get("case_mix").and_then(Value::as_str) {
+                    cli.push("--case-mix".into());
+                    cli.push(mix.into());
+                }
+                if let Some(ac) = args.get("auto_curriculum").and_then(Value::as_bool) {
+                    cli.push("--auto-curriculum".into());
+                    cli.push(if ac { "true".into() } else { "false".into() });
+                }
+            }
+            if args.get("auto_analyze").and_then(Value::as_bool) == Some(true) {
+                cli.push("--auto-analyze".into());
+            }
+            cli.push("--".into());
+            cli.push(target.clone());
+            let label = match args.get("name").and_then(Value::as_str) {
+                Some(n) => format!("Enqueue {kind} `{target}` as `{n}`"),
+                None => format!("Enqueue {kind} `{target}`"),
+            };
+            Ok((cli, label))
+        }
+        "training_queue_move" => {
+            let id = args["id"].as_u64().ok_or("missing id")?;
+            let dir = args["direction"].as_str().ok_or("missing direction")?;
+            let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1);
+            let cli = vec![
+                "queue".into(),
+                "move".into(),
+                "--steps".into(),
+                steps.to_string(),
+                id.to_string(),
+                dir.into(),
+            ];
+            Ok((cli, format!("Move training job #{id} {dir} by {steps}")))
+        }
+        "training_queue_job_control" => {
+            let action = args["action"].as_str().ok_or("missing action")?;
+            let id = args["id"].as_u64().ok_or("missing id")?;
+            let cli = vec!["queue".into(), action.into(), id.to_string()];
+            Ok((cli, format!("{action} training job #{id}")))
+        }
+        "training_queue_flow" => {
+            let action = args["action"].as_str().ok_or("missing action")?;
+            let (cli, summary) = match action {
+                "skip" => (
+                    vec!["queue".into(), "skip".into()],
+                    "Skip active training job after current generation".into(),
+                ),
+                "switch-now" => (
+                    vec!["queue".into(), "switch-now".into()],
+                    "Abort active generation and switch immediately".into(),
+                ),
+                "cancel-switch" => (
+                    vec!["queue".into(), "cancel-switch".into()],
+                    "Cancel pending queue reorder switch".into(),
+                ),
+                "pause-after-on" => (
+                    vec!["queue".into(), "pause-after".into(), "on".into()],
+                    "Pause training queue after current job finishes".into(),
+                ),
+                "pause-after-off" => (
+                    vec!["queue".into(), "pause-after".into(), "off".into()],
+                    "Resume training queue auto-advancement".into(),
+                ),
+                "prune" => (
+                    vec!["queue".into(), "prune".into()],
+                    "Prune finished/stopped jobs from queue history".into(),
+                ),
+                "clear" => (
+                    vec!["queue".into(), "clear".into()],
+                    "Clear all pending queued training jobs".into(),
+                ),
+                other => return Err(format!("unknown queue flow action: {other}").into()),
+            };
+            Ok((cli, summary))
+        }
+        "training_queue_schedule" => {
+            let mut cli = vec!["queue".into(), "schedule".into()];
+            let mut parts = Vec::new();
+            if let Some(slots) = args.get("slots").and_then(Value::as_u64) {
+                cli.push("--slots".into());
+                cli.push(slots.to_string());
+                parts.push(format!("slots={slots}"));
+            }
+            if let Some(mins) = args.get("slice_minutes").and_then(Value::as_u64) {
+                cli.push("--slice-minutes".into());
+                cli.push(mins.to_string());
+                parts.push(format!("slice={mins}m"));
+            }
+            if let Some(secs) = args.get("slice_seconds").and_then(Value::as_u64) {
+                cli.push("--slice-seconds".into());
+                cli.push(secs.to_string());
+                parts.push(format!("slice={secs}s"));
+            }
+            if let Some(mode) = args.get("mode").and_then(Value::as_str) {
+                cli.push("--mode".into());
+                cli.push(mode.into());
+                parts.push(format!("mode={mode}"));
+            }
+            Ok((
+                cli,
+                format!("Update training schedule ({})", parts.join(", ")),
+            ))
+        }
+        other => Err(format!("unknown training mutation tool: {other}").into()),
+    }
+}
+
+fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> Value {
+    match name {
+        "spacewars_ui_activate" => {
+            let id = args["control_id"].as_str().unwrap_or("");
+            sim.ui_revision += 1;
+            if id == "pause.resume" {
+                sim.screen = "gameplay".into();
+            } else if id == "pause.exit" {
+                sim.screen = "launcher.main".into();
+            } else if id == "launcher.training" {
+                sim.screen = "launcher.training".into();
+            }
+            json!({"ok": true, "source": "simulated", "activated": id, "state": sim.ui_state_json()})
+        }
+        "spacewars_ui_press" => {
+            let action = args["action"].as_str().unwrap_or("");
+            sim.ui_revision += 1;
+            if action == "back" && sim.screen == "pause.main" {
+                sim.screen = "gameplay".into();
+            }
+            json!({"ok": true, "source": "simulated", "action": action, "state": sim.ui_state_json()})
+        }
+        "spacewars_clock_trigger" => {
+            let event = args["event"].as_str().unwrap_or("duck").to_owned();
+            sim.clock_event_id += 1;
+            sim.clock_lifecycle = "active".into();
+            sim.clock_event = Some(event.clone());
+            sim.clock_phase = Some("entering".into());
+            json!({"ok": true, "source": "simulated", "triggered": event, "state": sim.clock_state_json()})
+        }
+        "spacewars_clock_message" => {
+            let text = args["text"].as_str().unwrap_or("").to_ascii_uppercase();
+            sim.clock_message = text.clone();
+            json!({"ok": true, "source": "simulated", "saved_message": text, "state": sim.clock_state_json()})
+        }
+        "spacewars_clock_presents" => {
+            let action = args["action"].as_str().unwrap_or("seed").to_owned();
+            sim.presents_state = action.clone();
+            json!({"ok": true, "source": "simulated", "presents_action": action, "state": sim.clock_state_json()})
+        }
+        "spacewars_host_pause" => {
+            sim.ui_revision += 1;
+            sim.screen = "pause.main".into();
+            json!({"ok": true, "source": "simulated", "paused": true, "state": sim.ui_state_json()})
+        }
+        "spacewars_input_press" => {
+            let button = args["button"].as_str().unwrap_or("a");
+            json!({"ok": true, "source": "simulated", "pressed": button, "screen": sim.screen})
+        }
+        _ => json!({"ok": false, "error": "unsupported simulated app mutation"}),
+    }
+}
+
+fn apply_sim_training_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> Value {
+    match name {
+        "training_queue_enqueue" => {
+            let target = args["recipe_or_run"]
+                .as_str()
+                .unwrap_or("duck-clock")
+                .to_owned();
+            let id = sim.next_job_id;
+            sim.next_job_id += 1;
+            let job_name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{target}-{id}"));
+            let gens = args
+                .get("generations")
+                .or_else(|| args.get("add_generations"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2000);
+            sim.jobs.push(SimJob {
+                id,
+                name: job_name.clone(),
+                recipe: target,
+                status: "queued".into(),
+                generations_done: 0,
+                generations_target: gens,
+            });
+            json!({"ok": true, "source": "simulated", "enqueued_id": id, "name": job_name, "queue": sim.queue_list_json()})
+        }
+        "training_queue_move" => {
+            let id = args["id"].as_u64().unwrap_or(0);
+            let dir = args["direction"].as_str().unwrap_or("up");
+            let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+            if let Some(pos) = sim.jobs.iter().position(|j| j.id == id) {
+                let job = sim.jobs.remove(pos);
+                let new_pos = if dir == "up" {
+                    pos.saturating_sub(steps)
+                } else {
+                    (pos + steps).min(sim.jobs.len())
+                };
+                sim.jobs.insert(new_pos, job);
+                json!({"ok": true, "source": "simulated", "moved_id": id, "new_index": new_pos, "queue": sim.queue_list_json()})
+            } else {
+                json!({"ok": false, "source": "simulated", "error": format!("job #{id} not found")})
+            }
+        }
+        "training_queue_job_control" => {
+            let action = args["action"].as_str().unwrap_or("");
+            let id = args["id"].as_u64().unwrap_or(0);
+            match action {
+                "remove" => {
+                    let before = sim.jobs.len();
+                    sim.jobs.retain(|j| j.id != id);
+                    if sim.jobs.len() < before {
+                        json!({"ok": true, "source": "simulated", "removed_id": id, "queue": sim.queue_list_json()})
+                    } else {
+                        json!({"ok": false, "source": "simulated", "error": format!("job #{id} not found")})
+                    }
+                }
+                "pause" | "resume" => {
+                    if let Some(job) = sim.jobs.iter_mut().find(|j| j.id == id) {
+                        job.status = if action == "pause" {
+                            "paused".into()
+                        } else {
+                            "queued".into()
+                        };
+                        json!({"ok": true, "source": "simulated", "id": id, "status": job.status, "queue": sim.queue_list_json()})
+                    } else {
+                        json!({"ok": false, "source": "simulated", "error": format!("job #{id} not found")})
+                    }
+                }
+                _ => json!({"ok": false, "error": "invalid action"}),
+            }
+        }
+        "training_queue_flow" => {
+            let action = args["action"].as_str().unwrap_or("");
+            match action {
+                "pause-after-on" => sim.pause_after = true,
+                "pause-after-off" => sim.pause_after = false,
+                "clear" => sim.jobs.retain(|j| j.status == "running"),
+                "prune" => sim
+                    .jobs
+                    .retain(|j| matches!(j.status.as_str(), "running" | "queued" | "paused")),
+                "skip" => {
+                    if let Some(j) = sim.jobs.iter_mut().find(|j| j.status == "running") {
+                        j.status = "skipped".into();
+                    }
+                }
+                _ => {}
+            }
+            json!({"ok": true, "source": "simulated", "action": action, "queue": sim.queue_list_json()})
+        }
+        "training_queue_schedule" => {
+            if let Some(slots) = args.get("slots").and_then(Value::as_u64) {
+                sim.slots = slots;
+            }
+            if let Some(mins) = args.get("slice_minutes").and_then(Value::as_u64) {
+                sim.slice_seconds = mins * 60;
+            }
+            if let Some(secs) = args.get("slice_seconds").and_then(Value::as_u64) {
+                sim.slice_seconds = secs;
+            }
+            if let Some(mode) = args.get("mode").and_then(Value::as_str) {
+                sim.schedule_mode = mode.into();
+            }
+            json!({"ok": true, "source": "simulated", "queue": sim.queue_list_json()})
+        }
+        _ => json!({"ok": false, "error": "unsupported simulated training mutation"}),
+    }
+}
+
+async fn run_cli_command(
+    program: &Path,
+    args: &[String],
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Value {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "error": format!("failed to spawn {}: {err}", program.display()),
+            });
+        }
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout {
+            let _ = out
+                .take(MAX_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err
+                .take(MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf)
+                .await;
+        }
+        buf
+    });
+
+    // Leave a 10s safety margin before Playtime's hard command_seconds deadline so
+    // slow CLI invocations (such as heavy remote NES analysis) return a clean
+    // tool error instead of stopping the turn as infrastructure_failure.
+    let soft_deadline = deadline
+        .checked_sub(Duration::from_secs(10))
+        .filter(|d| *d > Instant::now() + Duration::from_secs(1))
+        .unwrap_or(deadline);
+    let mut timed_out = false;
+    let wait_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            Err("command cancelled".to_owned())
+        }
+        _ = tokio::time::sleep_until(soft_deadline) => {
+            let _ = child.kill().await;
+            timed_out = true;
+            Err("command timed out".to_owned())
+        }
+        status = child.wait() => status.map_err(|e| format!("wait failed: {e}")),
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+
+    match wait_res {
+        Err(err) => json!({
+            "ok": false,
+            "timed_out": timed_out,
+            "error": err,
+            "stderr": (!stderr_str.is_empty()).then_some(stderr_str),
+        }),
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
+            let parsed_json =
+                (!stdout_str.is_empty()).then(|| serde_json::from_str::<Value>(&stdout_str).ok());
+            if status.success() {
+                let mut obj = serde_json::Map::new();
+                obj.insert("ok".into(), json!(true));
+                obj.insert("exit_code".into(), json!(code));
+                if let Some(Some(parsed)) = parsed_json {
+                    obj.insert("data".into(), parsed);
+                } else if !stdout_str.is_empty() {
+                    obj.insert("stdout".into(), json!(stdout_str));
+                }
+                if !stderr_str.is_empty() {
+                    obj.insert("stderr".into(), json!(stderr_str));
+                }
+                Value::Object(obj)
+            } else {
+                let mut obj = serde_json::Map::new();
+                obj.insert("ok".into(), json!(false));
+                obj.insert("exit_code".into(), json!(code));
+                let parsed_err_json = parsed_json.flatten().or_else(|| {
+                    (!stderr_str.is_empty())
+                        .then(|| serde_json::from_str::<Value>(&stderr_str).ok())
+                        .flatten()
+                });
+                let structured_msg = parsed_err_json
+                    .as_ref()
+                    .and_then(extract_structured_cli_error);
+                if let Some(parsed) = parsed_err_json {
+                    obj.insert("data".into(), parsed);
+                } else if !stdout_str.is_empty() {
+                    obj.insert("stdout".into(), json!(stdout_str));
+                }
+                let raw_err = if let Some(msg) = structured_msg {
+                    msg
+                } else if !stderr_str.is_empty() {
+                    stderr_str.clone()
+                } else if !stdout_str.is_empty() {
+                    stdout_str.clone()
+                } else {
+                    format!("{} exited with status {code}", program.display())
+                };
+                let friendly_err = if raw_err.contains("control socket I/O failed")
+                    && (raw_err.contains("Connection refused")
+                        || raw_err.contains("No such file or directory"))
+                {
+                    format!("Space Wars app is not running ({raw_err})")
+                } else {
+                    raw_err
+                };
+                obj.insert("error".into(), json!(friendly_err));
+                if !stderr_str.is_empty() && obj.get("data").is_none() {
+                    obj.insert("stderr".into(), json!(stderr_str));
+                }
+                Value::Object(obj)
+            }
+        }
+    }
+}
+
+fn extract_structured_cli_error(val: &Value) -> Option<String> {
+    let msg = val.get("message").and_then(Value::as_str)?;
+    match val.get("code").and_then(Value::as_str) {
+        Some(code) if !code.is_empty() => Some(format!("{code}: {msg}")),
+        _ => Some(msg.to_owned()),
+    }
+}
+
+fn binary_resolvable(bin: &Path) -> bool {
+    if bin.components().count() > 1 {
+        return bin.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+fn format_cli_preview(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"') {
+                format!("{arg:?}")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime;
+    use playtime_core::{CommonLimits, RunMode, Sha256Digest, StopReason};
+    use playtime_engine::{
+        ModelResponse, ToolPolicy,
+        chat::ConversationConfig,
+        compaction::CompactionSettings,
+        execution::{ExecutionConfig, ToolProfile},
+    };
+    use playtime_harness::Session;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    struct ScriptedModel {
+        replies: VecDeque<ModelResponse>,
+    }
+
+    #[async_trait::async_trait]
+    impl Effects for ScriptedModel {
+        async fn execute(
+            &mut self,
+            effect: &Effect,
+            _deadline: Instant,
+            _cancel: CancellationToken,
+            _chunks: mpsc::Sender<Value>,
+        ) -> Outcome {
+            let EffectKind::Model(_) = &effect.kind else {
+                return Outcome::Failed("unexpected non-model effect".into());
+            };
+            let response = self.replies.pop_front().expect("scripted reply");
+            let finish = if response.message["tool_calls"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+            {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            Outcome::ModelCompleted {
+                response,
+                finish_reason: finish.into(),
+            }
+        }
+        async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn toggling_authority_flags_preserves_binding_and_fingerprint() {
+        let notes = PathBuf::from("/tmp/spacewars-test/spacewars-notes.md");
+        let target = SpacewarsTarget::Live {
+            socket: PathBuf::from("/tmp/spacewars-control.sock"),
+            training_remote: Some("framework.local:7878".into()),
+            spacewars_cli: PathBuf::from("spacewars-cli"),
+            engine_agent: PathBuf::from("engine-agent"),
+        };
+        let ws00 = SpacewarsWorkspace::open(target.clone(), false, false, notes.clone()).unwrap();
+        let ws10 = SpacewarsWorkspace::open(target.clone(), true, false, notes.clone()).unwrap();
+        let ws01 = SpacewarsWorkspace::open(target.clone(), false, true, notes.clone()).unwrap();
+        let ws11 = SpacewarsWorkspace::open(target, true, true, notes).unwrap();
+
+        for other in [&ws10, &ws01, &ws11] {
+            assert_eq!(ws00.binding(), other.binding());
+            assert_eq!(ws00.inventory(), other.inventory());
+        }
+    }
+
+    #[tokio::test]
+    async fn simulated_spacewars_gates_both_mutation_categories_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-unit-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("spacewars-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        // Both gates default OFF: both categories return pending_confirmation.
+        let mut ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, false, false, notes.clone())
+                .unwrap();
+
+        let Outcome::Tool(app_gated) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(app_gated["ok"], false);
+        assert_eq!(app_gated["pending_confirmation"], true);
+        assert_eq!(app_gated["category"], "app_control");
+        assert_eq!(app_gated["reason"], "app_control_disabled");
+        assert_eq!(app_gated["cli_program"], "spacewars-cli");
+
+        let Outcome::Tool(train_gated) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "training_queue_move".into(),
+                    arguments: json!({"id": 20, "direction": "up", "steps": 2}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(train_gated["ok"], false);
+        assert_eq!(train_gated["pending_confirmation"], true);
+        assert_eq!(train_gated["category"], "training_mutation");
+        assert_eq!(
+            train_gated["reason"],
+            "training_mutation_requires_confirmation"
+        );
+        assert_eq!(train_gated["cli_program"], "engine-agent");
+
+        // Capture screenshot before triggering an event.
+        let Outcome::ToolWithImages {
+            result: shot1_meta,
+            images: shot1_imgs,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_screenshot".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected screenshot ToolWithImages");
+        };
+        assert_eq!(shot1_meta["ok"], true);
+        assert_eq!(shot1_imgs.len(), 1);
+        assert!(
+            dir.join("tool-images")
+                .join(format!("{}.png", shot1_imgs[0].sha256))
+                .is_file()
+        );
+
+        // Enable ONLY app control: Clock trigger executes, training still gated.
+        let mut ws_app =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, true, false, notes.clone())
+                .unwrap();
+        let Outcome::Tool(trig) = ws_app
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(trig["ok"], true);
+        assert_eq!(trig["triggered"], "duck");
+
+        let Outcome::ToolWithImages {
+            images: shot2_imgs, ..
+        } = ws_app
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_screenshot".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected screenshot ToolWithImages");
+        };
+        assert_ne!(shot1_imgs[0].sha256, shot2_imgs[0].sha256);
+
+        let Outcome::Tool(still_gated) = ws_app
+            .execute_tool(
+                &ToolRequest {
+                    name: "training_queue_schedule".into(),
+                    arguments: json!({"slots": 3, "mode": "equal"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(still_gated["pending_confirmation"], true);
+
+        // Enable ONLY training mutations: queue schedule & enqueue execute, app stays gated.
+        let mut ws_train =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, false, true, notes.clone())
+                .unwrap();
+        let Outcome::Tool(enq) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "training_queue_enqueue".into(),
+                    arguments: json!({"kind": "train", "recipe_or_run": "duck-clock", "name": "duck-v20", "generations": 3000}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(enq["ok"], true);
+        assert_eq!(enq["name"], "duck-v20");
+
+        let Outcome::Tool(app_still_gated) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_host_pause".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(app_still_gated["pending_confirmation"], true);
+
+        // Notes round-trip & size cap
+        let Outcome::Tool(wr) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "update_notes".into(),
+                    arguments: json!({"content": "# Space Wars Notes\n- Contra running cleanly."}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(wr["ok"], true);
+        let Outcome::Tool(rd) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "read_notes".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(rd["ok"], true);
+        assert!(rd["content"].as_str().unwrap().contains("Contra"));
+
+        // New read-only remote run catalog, inspect, and analyze tools work in sim mode.
+        let Outcome::Tool(runs) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "training_runs_list".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(runs["ok"], true);
+        assert_eq!(runs["data"]["runs"].as_array().unwrap().len(), 5);
+
+        let Outcome::Tool(insp) = ws_train
+            .execute_tool(
+                &ToolRequest {
+                    name: "training_run_inspect".into(),
+                    arguments: json!({"run": "smb-v1", "last": 5}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(insp["ok"], true);
+        assert_eq!(insp["data"]["label"], "smb-v1");
+        assert_eq!(insp["data"]["current_case_mix"], json!(["smb-1-2"]));
+
+        assert_eq!(
+            extract_structured_cli_error(&json!({
+                "schema_version": 1,
+                "code": "control-unavailable",
+                "message": "Clock controls require an active Clock scenario"
+            }))
+            .as_deref(),
+            Some("control-unavailable: Clock controls require an active Clock scenario")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn full_harness_turn_runs_screenshot_and_queue_inspection() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-turn-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        playtime_local::PrivateDirectory::open(&dir, true).unwrap();
+        let session_dir = dir.join("session");
+        playtime_local::PrivateDirectory::open(&session_dir, true).unwrap();
+        let notes = dir.join("spacewars-notes.md");
+        let ws = SpacewarsWorkspace::open(SpacewarsTarget::Simulated, false, false, notes).unwrap();
+        let cfg = ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("0".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("1".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.spacewars_instructions(),
+            inventory: ws.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::SpacewarsV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 1042,
+                limits: CommonLimits {
+                    wall_seconds: 60.try_into().unwrap(),
+                    generated_tokens: 4096.try_into().unwrap(),
+                    tokens_per_call: 1024.try_into().unwrap(),
+                    context_tokens: 65536.try_into().unwrap(),
+                    model_seconds: 30.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 512.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        let session = Session::create(&session_dir, cfg).unwrap();
+        let model = ScriptedModel {
+            replies: VecDeque::from([
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "training_queue_list", "arguments": {}}},
+                            {"function": {"name": "spacewars_screenshot", "arguments": {}}}
+                        ]
+                    }),
+                    done: true,
+                    prompt_tokens: Some(400),
+                    generated_tokens: Some(32),
+                },
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "Clock is idle and 4 training jobs are queued in priority mode."
+                    }),
+                    done: true,
+                    prompt_tokens: Some(720),
+                    generated_tokens: Some(20),
+                },
+            ]),
+        };
+        let effects = Arc::new(Mutex::new(SpacewarsEffects {
+            inner: model,
+            workspace: Arc::new(Mutex::new(ws)),
+        }));
+        let (tx, mut rx) = runtime::events();
+        let done = runtime::run_turn(
+            session,
+            "Check training and look at the screen.".into(),
+            effects,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert_eq!(done.result.reason, StopReason::AgentFinished);
+        assert!(done.session.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

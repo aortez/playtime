@@ -1,0 +1,736 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_status",
+      "description": "Diagnostics from the running Space Wars app (screen, scenario, FPS, target paths, and current app_control / training_mutations toggle state).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_screenshot",
+      "description": "Capture a live PNG screenshot from the running Space Wars UI and attach it to the conversation so you can inspect the screen visually.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_ui_state",
+      "description": "Inspect the visible Space Wars UI: current screen, active/selected scenario, UI revision, accepted menu actions, and visible control IDs.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_ui_wait",
+      "description": "Poll the Space Wars UI until all supplied conditions match (at least one of screen, scenario, or revision_after is required).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "screen": {
+            "type": "string",
+            "description": "Wait for this screen ID (e.g. launcher.main, gameplay, pause.main, launcher.training)."
+          },
+          "scenario": {
+            "type": "string",
+            "description": "Wait for this active or selected scenario name (e.g. clock, spacewars)."
+          },
+          "revision_after": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Wait for UI revision to become strictly greater than this value."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "Maximum seconds to wait (default 10)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_state",
+      "description": "Inspect the active Clock's time, event lifecycle/phase, schedule, resource counts, and scenario revision.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_events",
+      "description": "List all named Clock events, their effects, automatic enablement, and cooldowns.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_wait",
+      "description": "Wait for matching Clock event state to synchronize choreography or screenshots (at least one of lifecycle, phase, event, or event_id is required).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "lifecycle": {
+            "type": "string",
+            "enum": ["idle", "active", "cooldown"],
+            "description": "Target Clock event lifecycle state."
+          },
+          "phase": {
+            "type": "string",
+            "description": "Target Clock event phase (e.g. entering, perched, hopping, flying, fighting, playing, leaving)."
+          },
+          "event": {
+            "type": "string",
+            "description": "Event ID to match (e.g. duck, crow, tanks, chess, marquee, rain, snow)."
+          },
+          "event_id": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Specific Clock admission or visit ID."
+          },
+          "min_phase_tick": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minimum ticks spent in the matched phase (default 0)."
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fail if the Clock scenario instance changes from this revision."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "Maximum seconds to wait (default 10)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_ui_activate",
+      "description": "Activate one visible Space Wars UI control by its stable control_id from spacewars_ui_state. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "control_id": {
+            "type": "string",
+            "description": "Stable control ID reported by spacewars_ui_state."
+          },
+          "expect_screen": {
+            "type": "string",
+            "description": "Optional screen guard (rejects if current screen differs)."
+          },
+          "expect_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional exact UI revision guard."
+          }
+        },
+        "required": ["control_id"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_ui_press",
+      "description": "Send one menu navigation action to the Space Wars UI. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right", "confirm", "back", "start", "controls"],
+            "description": "Menu navigation action."
+          },
+          "expect_screen": {
+            "type": "string",
+            "description": "Optional screen guard."
+          },
+          "expect_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional exact UI revision guard."
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_trigger",
+      "description": "Trigger a named Clock event preview from idle (e.g. duck, crow, tanks, chess, marquee, rain, snow, meltdown, falling). App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "falling", "color-cycle", "meltdown", "duck", "marquee", "digit-slide",
+              "rain", "crow", "explosion", "aquarium", "cell-swap", "grass",
+              "slot-machine", "spider", "coins", "tanks", "chess", "snow",
+              "evergreen", "cocoa", "life", "santa", "new-year", "counting-sheep",
+              "calendar", "night-sky"
+            ],
+            "description": "Clock event ID to trigger."
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional Clock scenario instance revision guard."
+          },
+          "expect_event_id": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional expected event ID guard."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "Maximum seconds to wait for admission (default 3)."
+          }
+        },
+        "required": ["event"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_message",
+      "description": "Save custom marquee text (1-32 ASCII chars; requires a paused Clock). App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "1-32 ASCII characters: letters, digits, spaces, and . , : - ! ? / '"
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_clock_presents",
+      "description": "On-demand preview control for Clock Christmas presents (seed, unwrap, decay). App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["seed", "unwrap", "decay"],
+            "description": "Presents lifecycle action."
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_host_pause",
+      "description": "Pause active Space Wars gameplay and wait for the pause menu. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "expect_revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_input_press",
+      "description": "Simulate one bounded virtual controller button press through application routing. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "button": {
+            "type": "string",
+            "description": "Named virtual button (e.g. a, b, up, down, left, right, start, select, thrust, fire)."
+          },
+          "player": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Player seat (default 1)."
+          },
+          "profile": {
+            "type": "string",
+            "enum": ["standard", "picade"],
+            "description": "Controller profile (default standard)."
+          },
+          "hold_ms": {
+            "type": "integer",
+            "minimum": 20,
+            "maximum": 2000,
+            "description": "Bounded hold duration in milliseconds (default 120)."
+          },
+          "expect_screen": {
+            "type": "string"
+          },
+          "expect_revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["button"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_list",
+      "description": "Inspect the remote trainer's active job, queued jobs, schedule (slots, slice length, equal/priority mode), and recent completed runs via engine-agent queue list. Note: spec.config shows each job's initial config; use training_run_inspect for current tier, case mix, behavior, and frontier history.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_runs_list",
+      "description": "List all discoverable runs in the remote trainer's catalog (active, managed, and archived) with live state, current curriculum tier, mix label, phase, champion generation, and exit/fall/run rates.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_run_inspect",
+      "description": "Fast read-only inspection of a remote training run over TCP (<1s): brain_contract (sensory inputs, observation layout, control channels, cadence, representation notes), current tier & active case_mix, tier transitions, promotion count, stagnation, task-labeled best/mean/champion terms, behavior rates, and compact recent generation tail.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "type": "string",
+            "description": "Queue label (e.g. smb-v1, ship-v2), numeric queue ID (e.g. 14), catalog run name, or server run path."
+          },
+          "last": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Number of most recent generations to include in the compact tail (default 5)."
+          }
+        },
+        "required": ["run"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_brain_list",
+      "description": "List saved C3 creature brains in the local workstation brain library via engine-agent brain list.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "library": {
+            "type": "string",
+            "description": "Optional override path to a local C3 brain library directory."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_analyze",
+      "description": "Run read-only engine-agent analyze for held-out qualification, untrained baselines, sensory reliance, and lesion knockouts. Runs remotely on the configured trainer by default (pass run labels/names like ['smb-v1']). For NES runs, pass no_lesions=true and cases=2 (with small population_sample/untrained) to finish in ~15-30s instead of risking timeout.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "minItems": 1,
+            "maxItems": 4,
+            "description": "Remote run labels/names/IDs (e.g. ['smb-v1']), or local run directory paths when local=true."
+          },
+          "local": {
+            "type": "boolean",
+            "description": "Analyze local directories on this workstation instead of running on --training-remote (default false)."
+          },
+          "suite": {
+            "type": "string",
+            "enum": [
+              "auto", "2d", "1d", "clock-crow", "clock-tank", "spaceling",
+              "spacewars-ship", "nes-falling", "nes-smb", "nes-contra", "nes-smb2",
+              "nes-bubble-bobble"
+            ],
+            "description": "Course suite preset (default auto)."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Optional single held-out course pattern filter."
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Independent qualification seed (default 1)."
+          },
+          "cases": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "Mirrored course pairs per evaluated pattern (default 4; use 1-2 for fast NES checks)."
+          },
+          "population_sample": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64,
+            "description": "Stratified sample size from breeding population (default 12; use 2-4 for fast NES checks)."
+          },
+          "archive_points": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20,
+            "description": "Number of archived champions to evaluate (default 5; use 1-2 for fast NES checks)."
+          },
+          "untrained": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "Independent untrained C3 baselines to pool (default 5; use 1-2 for fast NES checks)."
+          },
+          "no_lesions": {
+            "type": "boolean",
+            "description": "Skip whole-episode closed-loop champion lesion knockouts (strongly recommended for NES runs to keep runtime under 30s)."
+          },
+          "rom": {
+            "type": "string",
+            "description": "Optional local .nes ROM image path when local=true."
+          }
+        },
+        "required": ["runs"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_enqueue",
+      "description": "Append a new training run (kind=train) or resume/extension job (kind=resume) to the remote trainer queue. Training-mutation gated (queues Confirm & Run by default).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["train", "resume"],
+            "description": "Whether to start a fresh recipe (train) or extend an existing run (resume)."
+          },
+          "recipe_or_run": {
+            "type": "string",
+            "description": "For kind=train: recipe slug (duck-clock, crow-clock, tank-clock, spaceling, ship-spacewars, nes-falling, nes-smb, nes-contra, nes-smb2, nes-bubble-bobble). For kind=resume: catalog run name, queue label, or server run path."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional friendly slug/label for the queued job."
+          },
+          "generations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Target absolute generation count."
+          },
+          "add_generations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "For kind=resume only: relative extra generations to add."
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "For kind=train only: starting RNG seed."
+          },
+          "max_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10080,
+            "description": "Optional active wall-clock minute cap."
+          },
+          "stagnation_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "Optional early stop after N generations without promotion."
+          },
+          "target_tier": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16,
+            "description": "Optional early stop once curriculum reaches this tier."
+          },
+          "start_from_run": {
+            "type": "string",
+            "description": "For kind=train only: seed population from an existing run or earlier job label."
+          },
+          "start_from_champion": {
+            "type": "string",
+            "description": "For kind=train only: seed slot 0 from an existing run's champion."
+          },
+          "auto_analyze": {
+            "type": "boolean",
+            "description": "Run engine-agent analyze automatically when the job finishes."
+          },
+          "rom": {
+            "type": "string",
+            "description": "For kind=train NES recipes: ROM path on the remote trainer."
+          },
+          "population": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 2048,
+            "description": "For kind=train only: genomes kept each generation."
+          },
+          "islands": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "For kind=train only: number of island demes."
+          },
+          "case_mix": {
+            "type": "string",
+            "description": "For kind=train only: comma-separated course patterns."
+          },
+          "auto_curriculum": {
+            "type": "boolean",
+            "description": "For kind=train only: enable automatic curriculum graduation."
+          }
+        },
+        "required": ["kind", "recipe_or_run"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_move",
+      "description": "Reorder an active or queued training job earlier (up) or later (down) in the remote trainer queue. Training-mutation gated (queues Confirm & Run by default).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Numeric queue job ID from training_queue_list."
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["up", "down"],
+            "description": "Direction to move in queue order."
+          },
+          "steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "description": "Number of positions to move (default 1)."
+          }
+        },
+        "required": ["id", "direction"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_job_control",
+      "description": "Pause, resume, or remove an individual job by numeric queue ID. Training-mutation gated (queues Confirm & Run by default).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["pause", "resume", "remove"],
+            "description": "Job action: pause in place, resume into rotation, or remove pending job."
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Numeric queue job ID from training_queue_list."
+          }
+        },
+        "required": ["action", "id"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_flow",
+      "description": "Control active queue flow or cleanup: skip active job after current generation, switch-now, cancel-switch, pause-after-on/off, prune finished history, or clear pending queue. Training-mutation gated (queues Confirm & Run by default).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "skip", "switch-now", "cancel-switch",
+              "pause-after-on", "pause-after-off", "prune", "clear"
+            ],
+            "description": "Queue flow command."
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "training_queue_schedule",
+      "description": "Configure the remote trainer's top-N active window (slots), wall-clock slice length, and equal vs priority time sharing. Training-mutation gated (queues Confirm & Run by default).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "slots": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "Number of top queue jobs in active rotation (1 = strict FIFO, 2..=16 = time-slice)."
+          },
+          "slice_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 240,
+            "description": "Wall-clock slice length in minutes (mutually exclusive with slice_seconds)."
+          },
+          "slice_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 14400,
+            "description": "Wall-clock slice length in seconds (mutually exclusive with slice_minutes)."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["equal", "priority"],
+            "description": "equal round-robin or priority (75/25 for 2 slots, 50/25/rest for 3+)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_notes",
+      "description": "Read this session's persistent Markdown notes file (spacewars-notes.md).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_notes",
+      "description": "Replace this session's persistent Markdown notes file (max 16 KiB) to track training observations, queue plans, or Clock sequences.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Full Markdown content to write to spacewars-notes.md."
+          }
+        },
+        "required": ["content"],
+        "additionalProperties": false
+      }
+    }
+  }
+]

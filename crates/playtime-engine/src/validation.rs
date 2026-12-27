@@ -133,6 +133,108 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("set_display lines entries must be <= 20 characters".into());
             }
         }
+        "spacewars_ui_wait" => {
+            if !arguments.contains_key("screen")
+                && !arguments.contains_key("scenario")
+                && !arguments.contains_key("revision_after")
+            {
+                return Some(
+                    "spacewars_ui_wait requires at least one of screen, scenario, or revision_after"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_clock_wait" => {
+            if !arguments.contains_key("lifecycle")
+                && !arguments.contains_key("phase")
+                && !arguments.contains_key("event")
+                && !arguments.contains_key("event_id")
+            {
+                return Some(
+                    "spacewars_clock_wait requires at least one of lifecycle, phase, event, or event_id"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_clock_message" => {
+            let valid = arguments
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    (1..=32).contains(&s.len())
+                        && !s.bytes().all(|b| b == b' ')
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(
+                                    b,
+                                    b' ' | b'.' | b',' | b':' | b'-' | b'!' | b'?' | b'/' | b'\''
+                                )
+                        })
+                });
+            if !valid {
+                return Some(
+                    "spacewars_clock_message requires 1-32 valid ASCII characters and cannot be all spaces"
+                        .into(),
+                );
+            }
+        }
+        "training_queue_enqueue" => {
+            const RECIPES: &[&str] = &[
+                "duck-clock",
+                "crow-clock",
+                "tank-clock",
+                "spaceling",
+                "ship-spacewars",
+                "nes-falling",
+                "nes-smb",
+                "nes-contra",
+                "nes-smb2",
+                "nes-bubble-bobble",
+            ];
+            let target = arguments
+                .get("recipe_or_run")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                return Some("training_queue_enqueue requires non-empty recipe_or_run".into());
+            }
+            match arguments.get("kind").and_then(Value::as_str) {
+                Some("train") => {
+                    if !RECIPES.contains(&target) {
+                        return Some("Unknown Space Wars training recipe for kind=train".into());
+                    }
+                    if arguments.contains_key("add_generations") {
+                        return Some("add_generations is only valid when kind=resume".into());
+                    }
+                }
+                Some("resume") => {
+                    if arguments.contains_key("generations")
+                        && arguments.contains_key("add_generations")
+                    {
+                        return Some(
+                            "generations and add_generations are mutually exclusive".into(),
+                        );
+                    }
+                }
+                _ => return Some("Invalid training_queue_enqueue kind".into()),
+            }
+        }
+        "training_queue_schedule" => {
+            if !arguments.contains_key("slots")
+                && !arguments.contains_key("slice_minutes")
+                && !arguments.contains_key("slice_seconds")
+                && !arguments.contains_key("mode")
+            {
+                return Some(
+                    "training_queue_schedule requires at least one of slots, slice_minutes, slice_seconds, or mode"
+                        .into(),
+                );
+            }
+            if arguments.contains_key("slice_minutes") && arguments.contains_key("slice_seconds") {
+                return Some("slice_minutes and slice_seconds are mutually exclusive".into());
+            }
+        }
         _ => {}
     }
     None
@@ -379,5 +481,111 @@ mod tests {
         assert!(validate_call(&tools, "set_display", &json!({"mood":"clear"})).is_none());
         assert!(validate_call(&tools, "set_display", &json!({"mood":"angry"})).is_some());
         assert!(validate_call(&tools, "set_display", &json!({"led_head":300})).is_some());
+    }
+
+    #[test]
+    fn spacewars_tools_validate_live_and_training_contracts() {
+        let tools = ToolProfile::SpacewarsV1.tools(false);
+        assert_eq!(tools.len(), 26);
+        assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
+        assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
+        assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "training_run_inspect",
+                &json!({"run": "smb-v1", "last": 15})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_analyze",
+                &json!({"runs": ["smb-v1"], "no_lesions": true})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_ui_wait", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_ui_wait",
+                &json!({"screen": "gameplay", "timeout_secs": 5})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_clock_wait", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_wait",
+                &json!({"lifecycle": "idle", "event": "duck"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_clock_trigger", &json!({"event": "duck"})).is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "invalid-event"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_message",
+                &json!({"text": "HELLO SPACEWARS!"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_clock_message", &json!({"text": "   "})).is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "nes-contra", "name": "contra-v1", "generations": 8000})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "not-a-recipe"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "resume", "recipe_or_run": "smb-v1", "generations": 10000, "add_generations": 2000})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_schedule",
+                &json!({"slots": 4, "slice_minutes": 15, "mode": "priority"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_schedule",
+                &json!({"slice_minutes": 15, "slice_seconds": 900})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "training_queue_schedule", &json!({})).is_some());
     }
 }

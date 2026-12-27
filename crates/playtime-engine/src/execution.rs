@@ -22,6 +22,8 @@ pub enum ToolProfile {
     InPlaceLeadV1,
     /// Embodied Mouse tools for sensing, mapping, notes and supervised motion.
     MouseV1,
+    /// Space Wars runtime (`spacewars-cli`) and headless training (`engine-agent`) operator tools.
+    SpacewarsV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -45,6 +47,8 @@ impl ToolProfile {
             }
             Self::MouseV1 => serde_json::from_str(include_str!("mouse-tools-v1.json"))
                 .expect("embedded mouse tool contract"),
+            Self::SpacewarsV1 => serde_json::from_str(include_str!("spacewars-tools-v1.json"))
+                .expect("embedded spacewars tool contract"),
         }
     }
 }
@@ -76,7 +80,7 @@ impl ExecutionConfig {
         self.tool_policy.validate(&self.limits)?;
         if !matches!(
             self.tool_profile,
-            ToolProfile::HostV1 | ToolProfile::MouseV1
+            ToolProfile::HostV1 | ToolProfile::MouseV1 | ToolProfile::SpacewarsV1
         ) && self.workshop.is_none()
         {
             return Err(InvalidValue("workshop execution needs resource limits"));

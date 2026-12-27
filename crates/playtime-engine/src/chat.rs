@@ -98,7 +98,9 @@ impl ConversationConfig {
             || (self.schema_version == 2
                 && matches!(
                     self.execution.tool_profile,
-                    crate::execution::ToolProfile::HostV1 | crate::execution::ToolProfile::MouseV1
+                    crate::execution::ToolProfile::HostV1
+                        | crate::execution::ToolProfile::MouseV1
+                        | crate::execution::ToolProfile::SpacewarsV1
                 )
                 && self.execution.workshop.is_some())
             || self.instructions.trim().is_empty()
