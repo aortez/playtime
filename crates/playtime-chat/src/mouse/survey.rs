@@ -18,6 +18,9 @@ const DEFAULT_STOPS: usize = 6;
 const MIN_STOPS: usize = 2;
 const MAX_STOPS: usize = 8;
 const TOF_HFOV_DEG: f64 = 45.0;
+const SURVEY_HIGH_DRIFT_WARN_M: f64 = 0.10;
+const SURVEY_HIGH_EXCURSION_WARN_M: f64 = 0.12;
+const SURVEY_MAX_EXCURSION_ABORT_M: f64 = 0.20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DepthKind {
@@ -441,7 +444,7 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
             "step_up_ahead",
             Some(edge_m),
             format!(
-                "Floor rises {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with hardwood-to-carpet lip or threshold).",
+                "Floor rises {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with hardwood-to-carpet lip or threshold). Traversable floor-edge note — do NOT pin low_obstacle=true unless visibly impassable.",
                 r6_minus_r7,
                 r7_mean_y / 10.0,
                 r6_mean_y / 10.0,
@@ -1079,7 +1082,8 @@ impl MouseWorkspace {
                 _ => return Err("inconsistent mouse workspace state".into()),
             };
 
-            max_excursion_m = max_excursion_m.max(start_pose.position.distance(stop.pose.position));
+            let excursion_m = start_pose.position.distance(stop.pose.position);
+            max_excursion_m = max_excursion_m.max(excursion_m);
             recorded_world_headings.push(stop.pose.heading_deg);
             if self.oled_supported {
                 let rel_now =
@@ -1104,6 +1108,14 @@ impl MouseWorkspace {
             captured.push(stop);
 
             let is_last = idx + 1 == stops_requested;
+            // Guard against excessive skid-steer pivot drift walking the rover into nearby walls.
+            if !is_last && excursion_m >= SURVEY_MAX_EXCURSION_ABORT_M {
+                aborted_reason = Some(format!(
+                    "excessive_pivot_drift ({:.1}cm)",
+                    excursion_m * 100.0
+                ));
+                break;
+            }
             if is_sector {
                 if is_last && return_to_start {
                     let return_delta = shortest_angle_delta_deg(current_offset_deg, 0.0);
@@ -1325,6 +1337,15 @@ impl MouseWorkspace {
         }
         if let Some(vid) = view_id {
             result["view_id"] = json!(vid);
+        }
+        if net_drift_m >= SURVEY_HIGH_DRIFT_WARN_M
+            || max_excursion_m >= SURVEY_HIGH_EXCURSION_WARN_M
+        {
+            result["drift_warning"] = json!(format!(
+                "High pivot drift ({:.1} cm net, {:.1} cm max excursion) — in-place turns shifted the chassis; refresh get_map_image and check flank clearance before pivoting again.",
+                net_drift_m * 100.0,
+                max_excursion_m * 100.0
+            ));
         }
         self.publish_scratch_json("latest_survey.json", &result);
 
@@ -1760,6 +1781,131 @@ mod tests {
                 assert_eq!(hazards[0]["nearest_low_m"], 0.34);
             }
             other => panic!("expected partial ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_survey_aborts_and_warns_on_excessive_pivot_drift() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let mut jpeg_buf = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(64, 48, image::Rgb([60, 70, 80]));
+            let mut cursor = std::io::Cursor::new(&mut jpeg_buf);
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let steps_seen = Arc::new(AtomicU64::new(0));
+        let srv_steps = steps_seen.clone();
+        let srv_jpeg = jpeg_buf.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let step_no = srv_steps.load(Ordering::Relaxed);
+                let (ct, body) = if first_line.starts_with("GET /status ") {
+                    // Simulate 11 cm backward drift per pivot -> 22 cm by stop 2 (>= 20 cm abort).
+                    let drift = (step_no as f64) * 0.11;
+                    let j = json!({
+                        "hardware": {"camera": {"mount": "fixed"}},
+                        "power": {"tether_state": "disconnected", "state": "discharging", "v_volts": 11.9},
+                        "motion": {
+                            "mode": "idle",
+                            "motion_enabled": true,
+                            "lidar": {"forward_clearance_m": 0.90, "forward_coverage_ok": true, "reflex_veto": false}
+                        },
+                        "world": {"pose": {"x_m": -drift, "y_m": 0.0, "heading_deg": (step_no as f64) * 60.0}}
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /motion ") {
+                    let j = json!({
+                        "motion_enabled": true,
+                        "mode": "idle",
+                        "active_step_id": null,
+                        "last_step": {
+                            "step_id": step_no,
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 15.0,
+                            "gyro_deg": 59.0
+                        }
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /snapshot.jpg ") {
+                    ("image/jpeg", srv_jpeg.clone())
+                } else if first_line.starts_with("POST /step ") {
+                    let call = srv_steps.fetch_add(1, Ordering::Relaxed) + 1;
+                    let j = json!({"ok": true, "accepted": true, "step_id": call});
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else {
+                    ("application/json", b"{\"ok\":true}".to_vec())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-drift-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Live {
+                base_url: format!("http://{addr}"),
+            },
+            true,
+            dir.join("mouse-notes.md"),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"angles_deg": [-60, 0, 60], "include_depth": false}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, .. } => {
+                assert_eq!(result["stops_completed"], 2);
+                assert!(
+                    result["aborted_reason"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("excessive_pivot_drift"),
+                    "got: {result}"
+                );
+                assert!(
+                    result["drift_warning"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("High pivot drift"),
+                    "expected drift_warning, got: {result}"
+                );
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

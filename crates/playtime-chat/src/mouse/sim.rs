@@ -363,7 +363,35 @@ impl SimState {
     }
     pub(super) fn pivot(&mut self, deg: f64) -> Value {
         self.pose.heading_deg = (self.pose.heading_deg + deg).rem_euclid(360.);
-        self.finish(0., deg)
+        let mut res = self.finish(0., deg);
+        res["move"] = json!(format!("pivot:{deg:.1}"));
+        res
+    }
+    pub(super) fn reverse(&mut self, dist_m: f64) -> Value {
+        let target = self.pose.world(-dist_m, 0.);
+        if let Some(l) = self
+            .map()
+            .blocking_pin(&[target], CLEARANCE + KEEP_OUT_MARGIN)
+        {
+            return json!({"ok":false,"vetoed":true,"reason":"obstacle_veto","blocked_by":l.label});
+        }
+        let from = self.pose.position;
+        if samples(from, target).any(|q| self.solid(q, CLEARANCE)) {
+            return json!({"ok":false,"vetoed":true,"reason":"obstacle_veto"});
+        }
+        if samples(from, target).any(|q| {
+            let x = ((q.x_m - BOX.x_m).abs() - BOX_HALF).max(0.);
+            let y = ((q.y_m - BOX.y_m).abs() - BOX_HALF).max(0.);
+            x.hypot(y) <= CLEARANCE
+        }) {
+            return json!({"ok":false,"reason":"simulated_contact","settled":true});
+        }
+        self.pose.position = target;
+        self.trail.push(target);
+        self.trail.drain(..self.trail.len().saturating_sub(200));
+        let mut res = self.finish(dist_m, 0.);
+        res["move"] = json!(format!("reverse:{dist_m:.3}"));
+        res
     }
     pub(super) fn visual_check(&self, points: &[Point]) -> Option<Value> {
         let mut veto = self.inspection.veto(self.pose, points, &self.pins)?;

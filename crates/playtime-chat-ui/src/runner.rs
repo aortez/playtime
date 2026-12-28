@@ -1956,6 +1956,7 @@ impl TurnStreamReducer {
                     merge_mouse_telemetry(
                         self.turn.telemetry.get_or_insert_with(Default::default),
                         tool_name.as_deref(),
+                        tool_args.as_ref(),
                         val,
                         ok,
                     );
@@ -2175,7 +2176,13 @@ impl TurnStreamReducer {
     }
 }
 
-fn merge_mouse_telemetry(tel: &mut TurnTelemetry, tool_name: Option<&str>, val: &Value, ok: bool) {
+fn merge_mouse_telemetry(
+    tel: &mut TurnTelemetry,
+    tool_name: Option<&str>,
+    tool_args: Option<&Value>,
+    val: &Value,
+    ok: bool,
+) {
     if let Some(v) = val["battery_v"]
         .as_f64()
         .or_else(|| val["body"]["battery_v"].as_f64())
@@ -2236,10 +2243,21 @@ fn merge_mouse_telemetry(tel: &mut TurnTelemetry, tool_name: Option<&str>, val: 
     if val["reason"].as_str() == Some("tether_not_disconnected") {
         tel.tether_blocked = true;
     }
+    let is_pivot_step = tool_name == Some("step")
+        && (tool_args.and_then(|a| a["kind"].as_str()) == Some("pivot")
+            || val["move"]
+                .as_str()
+                .or_else(|| val["move_spec"].as_str())
+                .is_some_and(|m| m.starts_with("pivot:"))
+            || (val["travel_cm"].as_f64() == Some(0.0)
+                && val["gyro_deg"]
+                    .as_f64()
+                    .is_some_and(|g| g.is_finite() && g.abs() >= 1.0)));
     if matches!(
         tool_name,
         Some("goto" | "navigate_to_viewpoint" | "move_path" | "step" | "orbit_landmark")
     ) && ok
+        && !is_pivot_step
         && val["dry_run"] != true
         && val["ok"] == true
     {
@@ -2536,11 +2554,22 @@ fn summarize_tool_result(val: &Value) -> String {
         } else {
             "360°"
         };
-        if hazards > 0 {
-            parts.push(format!("{done}/{req} stops · {hazards} low hazard(s)"));
+        let mut s = if hazards > 0 {
+            format!("{done}/{req} stops · {hazards} low hazard(s)")
         } else {
-            parts.push(format!("{done}/{req} stops · {kind} pano + depth"));
+            format!("{done}/{req} stops · {kind} pano + depth")
+        };
+        if let Some(drift_m) = val["net_drift_m"].as_f64()
+            && (drift_m >= 0.10 || val["drift_warning"].is_string())
+        {
+            s.push_str(&format!(" · drift {:.0}cm", drift_m * 100.0));
         }
+        if let Some(abort) = val["aborted_reason"].as_str()
+            && !abort.is_empty()
+        {
+            s.push_str(&format!(" · {abort}"));
+        }
+        parts.push(s);
     }
     if let Some(vid) = val["linked_view_id"].as_str() {
         parts.push(format!("linked {vid}"));
@@ -2676,6 +2705,13 @@ pub fn build_mouse_motion_proposal(
                     format!("Step: pivot {deg:+.0}°"),
                     format!("{deg:+.1}°"),
                     format!("pivot:{deg:.1}"),
+                )
+            } else if kind == "reverse" {
+                let dist = args["distance_m"].as_f64().unwrap_or(0.10);
+                (
+                    format!("Step: reverse {dist:.2} m"),
+                    format!("{dist:.3} m"),
+                    format!("reverse:{dist:.3}"),
                 )
             } else {
                 let dist = args["distance_m"].as_f64().unwrap_or(0.10);

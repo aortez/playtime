@@ -144,7 +144,7 @@
     "type": "function",
     "function": {
       "name": "step",
-      "description": "Forward/pivot step (armed, untethered, idle). look_after attaches view.",
+      "description": "Forward/reverse/pivot step (armed, untethered, idle). look_after attaches view.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -152,6 +152,7 @@
             "type": "string",
             "enum": [
               "forward",
+              "reverse",
               "pivot"
             ]
           },

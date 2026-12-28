@@ -42,6 +42,7 @@ const TILT_MIN_DEG: f64 = -20.0;
 const TILT_MAX_DEG: f64 = 45.0;
 const STEP_DIST_MIN_M: f64 = 0.05;
 const STEP_DIST_MAX_M: f64 = 0.25;
+const STEP_REVERSE_MAX_M: f64 = 0.20;
 const STEP_ANGLE_MIN_DEG: f64 = -90.0;
 const STEP_ANGLE_MAX_DEG: f64 = 90.0;
 
@@ -404,16 +405,42 @@ impl MouseWorkspace {
         };
         let client = self.http.as_ref().ok_or("missing HTTP client")?;
         let url = format!("{base_url}{path}");
-        let fut = async {
-            let resp = client.get(&url).send().await?;
-            let status = resp.status();
-            let body = resp.bytes().await?;
-            if !status.is_success() {
-                return Err(format!("GET {path} returned HTTP {status}").into());
+        let mut attempt = 0u8;
+        loop {
+            let fut = async {
+                let resp = client.get(&url).send().await?;
+                let status = resp.status();
+                let body = resp.bytes().await?;
+                if !status.is_success() {
+                    return Err(format!("GET {path} returned HTTP {status}").into());
+                }
+                Ok::<Vec<u8>, crate::Error>(body.to_vec())
+            };
+            match bounded(deadline, &cancel, fut).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    // Retry idempotent GET once on transient transport/keep-alive reset errors
+                    // (never retry POST motion requests or timeouts/HTTP error statuses).
+                    let retryable = attempt == 0
+                        && !cancel.is_cancelled()
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(350)
+                        && err.downcast_ref::<reqwest::Error>().is_some_and(|re| {
+                            (re.is_connect() || re.is_request() || re.is_body()) && !re.is_timeout()
+                        });
+                    if retryable {
+                        attempt += 1;
+                        let _ = bounded(deadline, &cancel, async {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok(())
+                        })
+                        .await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            Ok::<Vec<u8>, crate::Error>(body.to_vec())
-        };
-        bounded(deadline, &cancel, fut).await
+        }
     }
 
     pub(super) async fn live_post_motion(
@@ -1662,6 +1689,18 @@ impl MouseWorkspace {
                 }
                 format!("forward:{dist:.3}")
             }
+            "reverse" => {
+                let Some(dist) = args.get("distance_m").and_then(Value::as_f64) else {
+                    return Ok(json!({"ok": false, "error": "reverse step requires distance_m"}));
+                };
+                if !dist.is_finite() || !(STEP_DIST_MIN_M..=STEP_REVERSE_MAX_M).contains(&dist) {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("reverse distance_m must be between {STEP_DIST_MIN_M} and {STEP_REVERSE_MAX_M}"),
+                    }));
+                }
+                format!("reverse:{dist:.3}")
+            }
             "pivot" => {
                 let Some(angle) = args.get("angle_deg").and_then(Value::as_f64) else {
                     return Ok(json!({"ok": false, "error": "pivot step requires angle_deg"}));
@@ -1678,7 +1717,9 @@ impl MouseWorkspace {
                 format!("pivot:{angle:.1}")
             }
             _ => {
-                return Ok(json!({"ok": false, "error": "kind must be 'forward' or 'pivot'"}));
+                return Ok(
+                    json!({"ok": false, "error": "kind must be 'forward', 'reverse', or 'pivot'"}),
+                );
             }
         };
 
@@ -1686,6 +1727,9 @@ impl MouseWorkspace {
         if let Some(sim) = self.sim.as_mut() {
             if kind == "pivot" {
                 return Ok(sim.pivot(args["angle_deg"].as_f64().unwrap()));
+            }
+            if kind == "reverse" {
+                return Ok(sim.reverse(args["distance_m"].as_f64().unwrap()));
             }
             return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
         }

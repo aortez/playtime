@@ -2954,3 +2954,119 @@ async fn oled_viz_pushes_survey_compass_and_route_progress_bitmaps_when_supporte
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_transient_drop() {
+    // 1. Live mode: reverse <= 0.20 dispatches POST /step reverse:0.150; > 0.20 rejected.
+    let (mut ws, server) = fixture(vec![
+        status(),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":33,"move":"reverse:0.150"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":33,"move_spec":"reverse:0.150","stop_reason":"target_reached","settled_at_rest":true,"travel_cm":15.0}}),
+        ),
+    ])
+    .await;
+
+    let too_far = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.25}),
+    )
+    .await;
+    assert_eq!(too_far["ok"], false, "{too_far}");
+
+    let ok = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    let bodies = server.await.unwrap();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b["move"].as_str() == Some("reverse:0.150")),
+        "expected reverse:0.150 in {bodies:?}"
+    );
+
+    // 2. Simulated mode: reverse moves backward along heading without rotating heading_deg.
+    let sim_dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-rev-sim-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        sim_dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let start_y = sim_ws.sim.as_ref().unwrap().pose.position.y_m;
+    let start_h = sim_ws.sim.as_ref().unwrap().pose.heading_deg;
+    let rev = call(
+        &mut sim_ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
+    assert_eq!(rev["ok"], true, "{rev}");
+    assert_eq!(rev["move"], "reverse:0.150");
+    let after = sim_ws.sim.as_ref().unwrap().pose;
+    assert!((after.position.y_m - (start_y - 0.15)).abs() < 1e-6);
+    assert!((after.heading_deg - start_h).abs() < 1e-6);
+    let _ = fs::remove_dir_all(&sim_dir);
+
+    // 3. Transient transport drop on an idempotent GET retries once and succeeds.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // First connection: accept, read request, drop immediately without response (simulating keep-alive EOF).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s1.read(&mut buf).await;
+        drop(s1);
+        // Second connection: return valid 200 JSON.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        let body = r#"{"sectors":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s2.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-get-retry-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let retry_ws = MouseWorkspace::open(
+        MouseTarget::Live {
+            base_url: format!("http://{addr}"),
+        },
+        true,
+        dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let got = retry_ws
+        .live_get_json(
+            "/lidar/sectors",
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("transient GET drop should retry once and succeed");
+    assert_eq!(got["sectors"], json!([]));
+    srv.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
