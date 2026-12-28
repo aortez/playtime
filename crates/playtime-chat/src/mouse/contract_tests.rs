@@ -3069,4 +3069,85 @@ async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_
     assert_eq!(got["sectors"], json!([]));
     srv.await.unwrap();
     let _ = fs::remove_dir_all(&dir);
+
+    // 4. dispatch_motion survives transient GET /motion transport drops without wedging
+    //    `previous_motion_unconfirmed`.
+    let m_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let m_srv = tokio::spawn(async move {
+        let mut motion_polls = 0u8;
+        for _ in 0..8 {
+            let Ok((mut s, _)) = m_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /motion ") {
+                motion_polls += 1;
+                if motion_polls <= 3 {
+                    // Drop the first 3 /motion TCP attempts (exhausting 1 live_get_bytes call
+                    // + triggering dispatch_motion's poll-loop retry!).
+                    drop(s);
+                    continue;
+                }
+                let body = r#"{"mode":"idle","last_step":{"step_id":77,"move_spec":"pivot:30.0","stop_reason":"target_reached","settled_at_rest":true,"travel_cm":0.0,"gyro_deg":29.5}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                break;
+            }
+            let (code, body) = if first.starts_with("GET /status ") {
+                (
+                    "200 OK",
+                    r#"{"hardware":{"camera":{"mount":"fixed"}},"power":{"tether_state":"disconnected","state":"discharging","v_volts":11.9},"motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.9,"forward_coverage_ok":true,"reflex_veto":false}}}"#,
+                )
+            } else if first.starts_with("POST /step ") {
+                (
+                    "202 Accepted",
+                    r#"{"ok":true,"step_id":77,"move":"pivot:30.0"}"#,
+                )
+            } else {
+                ("200 OK", r#"{"ok":true}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+    let m_dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-motion-poll-retry-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let mut m_ws = MouseWorkspace::open(
+        MouseTarget::Live {
+            base_url: format!("http://{m_addr}"),
+        },
+        true,
+        m_dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let step_res = call(
+        &mut m_ws,
+        "step",
+        json!({"kind": "pivot", "angle_deg": 30.0}),
+    )
+    .await;
+    assert_eq!(step_res["ok"], true, "{step_res}");
+    assert!(
+        !m_ws.motion_dispatched,
+        "recovered /motion poll must clear motion_dispatched"
+    );
+    m_srv.await.unwrap();
+    let _ = fs::remove_dir_all(&m_dir);
 }

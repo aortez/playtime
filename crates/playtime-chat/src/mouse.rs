@@ -167,12 +167,7 @@ impl MouseWorkspace {
         let (target, http, sim) = match target {
             MouseTarget::Live { base_url } => {
                 let normalized = normalize_rover_url(&base_url)?;
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .http1_only()
-                    .connect_timeout(Duration::from_secs(5))
-                    .build()?;
+                let client = build_rover_http_client(&normalized)?;
                 (
                     MouseTarget::Live {
                         base_url: normalized,
@@ -419,14 +414,14 @@ impl MouseWorkspace {
             match bounded(deadline, &cancel, fut).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) => {
-                    // Retry idempotent GET once on transient transport/keep-alive reset errors
-                    // (never retry POST motion requests or timeouts/HTTP error statuses).
-                    let retryable = attempt == 0
+                    // Retry idempotent GET up to twice on transient transport/connect/timeout errors
+                    // (never retry POST motion requests or HTTP 4xx/5xx error statuses).
+                    let retryable = attempt < 2
                         && !cancel.is_cancelled()
                         && deadline.saturating_duration_since(Instant::now())
                             > Duration::from_millis(350)
                         && err.downcast_ref::<reqwest::Error>().is_some_and(|re| {
-                            (re.is_connect() || re.is_request() || re.is_body()) && !re.is_timeout()
+                            re.is_connect() || re.is_request() || re.is_body() || re.is_timeout()
                         });
                     if retryable {
                         attempt += 1;
@@ -2162,6 +2157,42 @@ fn normalize_rover_url(raw: &str) -> Result<String> {
         return Err("mouse URL must be a plain http://host:port address".into());
     }
     Ok(with_scheme)
+}
+
+/// Build the HTTP/1.1 client for `moused`.
+///
+/// `moused` replies with `Connection: close`, so disable idle keep-alive pooling and
+/// resolve DNS hostnames (such as `.local` mDNS names) once up front preferring IPv4
+/// so per-request `AF_UNSPEC` / IPv6 `AAAA` lookups cannot intermittently stall `GET /motion` polls.
+fn build_rover_http_client(normalized_url: &str) -> Result<reqwest::Client> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_millis(2500));
+    if let Ok(parsed) = reqwest::Url::parse(normalized_url)
+        && let Some(host) = parsed.host_str()
+        && host.parse::<IpAddr>().is_err()
+        && let Some(port) = parsed.port_or_known_default()
+        && let Ok(addrs) = (host, port).to_socket_addrs()
+    {
+        let mut chosen: Option<SocketAddr> = None;
+        for addr in addrs {
+            if addr.is_ipv4() {
+                chosen = Some(addr);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(addr);
+            }
+        }
+        if let Some(addr) = chosen {
+            builder = builder.resolve(host, addr);
+        }
+    }
+    Ok(builder.build()?)
 }
 
 fn round1(v: f64) -> f64 {

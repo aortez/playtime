@@ -789,15 +789,33 @@ impl MouseWorkspace {
         }
         let mut id = initial_id;
         let mut replanned = false;
+        let mut poll_transport_errors = 0u8;
         loop {
             bounded(deadline, &cancel, async {
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 Ok(())
             })
             .await?;
-            let status = self
+            let status = match self
                 .live_get_json("/motion", deadline, cancel.clone())
-                .await?;
+                .await
+            {
+                Ok(status) => {
+                    poll_transport_errors = 0;
+                    status
+                }
+                Err(err)
+                    if poll_transport_errors < 2
+                        && !cancel.is_cancelled()
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(400)
+                        && err.downcast_ref::<reqwest::Error>().is_some() =>
+                {
+                    poll_transport_errors += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if let Some((ref pts, total_len)) = oled_route
                 && last_oled_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
                 && consistent_active_step_id(&status) == Some(id)
