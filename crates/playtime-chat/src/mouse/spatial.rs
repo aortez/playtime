@@ -65,24 +65,57 @@ struct PiMap {
     grid: PiGrid,
     landmarks: Vec<PiPin>,
     #[serde(default)]
-    tracked_low_obstacles: Vec<PiTrackedLow>,
+    tracked_low_obstacles: Vec<Value>,
 }
-#[derive(Deserialize)]
-struct PiTrackedLow {
-    id: u64,
-    x_m: f64,
-    y_m: f64,
-    #[serde(default)]
-    z_m: f64,
-    #[serde(default = "default_tracked_radius_m")]
-    radius_m: f64,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    hits: u32,
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars().filter(|c| !c.is_control()) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
-fn default_tracked_radius_m() -> f64 {
-    0.09
+fn parse_pi_tracked_low(v: &Value) -> Option<TrackedLowObstacle> {
+    let obj = v.as_object()?;
+    let id = obj.get("id")?.as_u64()?;
+    let x_m = obj.get("x_m")?.as_f64()?;
+    let y_m = obj.get("y_m")?.as_f64()?;
+    let z_m = match obj.get("z_m") {
+        None => 0.0,
+        Some(v) => v.as_f64()?,
+    };
+    let radius_m = match obj.get("radius_m") {
+        None => 0.09,
+        Some(v) => v.as_f64()?,
+    };
+    let state_raw = match obj.get("state") {
+        None => "",
+        Some(v) => v.as_str()?,
+    };
+    let hits = match obj.get("hits") {
+        None => 0,
+        Some(v) => u32::try_from(v.as_u64()?).ok()?,
+    };
+    let pos = Point::new(x_m, y_m);
+    if !pos.finite()
+        || x_m.abs() > 100.0
+        || y_m.abs() > 100.0
+        || !z_m.is_finite()
+        || z_m.abs() > 2.0
+        || !radius_m.is_finite()
+    {
+        return None;
+    }
+    Some(TrackedLowObstacle {
+        id,
+        position: pos,
+        z_m,
+        radius_m: radius_m.clamp(0.03, 2.0),
+        state: truncate_utf8_bytes(state_raw, 32),
+        hits,
+    })
 }
 #[derive(Deserialize)]
 struct PiPin {
@@ -136,6 +169,15 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         trail.push(Point::new(tp.x_m, tp.y_m));
         trail_headings_deg.push(tp.heading_deg.filter(|h| h.is_finite()));
     }
+    let mut tracked_low_obstacles = Vec::new();
+    let mut invalid_tracked_low_obstacles = 0usize;
+    for raw in m.tracked_low_obstacles.iter().take(128) {
+        if let Some(track) = parse_pi_tracked_low(raw) {
+            tracked_low_obstacles.push(track);
+        } else {
+            invalid_tracked_low_obstacles += 1;
+        }
+    }
     let map = SpatialMap {
         revision: m.revision,
         pose: m.pose,
@@ -163,31 +205,8 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
                 visual_only: p.low_obstacle || p.kind == "visual",
             })
             .collect(),
-        tracked_low_obstacles: m
-            .tracked_low_obstacles
-            .into_iter()
-            .take(128)
-            .filter_map(|t| {
-                let pos = Point::new(t.x_m, t.y_m);
-                if !pos.finite() || !t.z_m.is_finite() || !t.radius_m.is_finite() {
-                    return None;
-                }
-                let state: String = t
-                    .state
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(32)
-                    .collect();
-                Some(TrackedLowObstacle {
-                    id: t.id,
-                    position: pos,
-                    z_m: t.z_m,
-                    radius_m: t.radius_m.clamp(0.03, 2.0),
-                    state,
-                    hits: t.hits,
-                })
-            })
-            .collect(),
+        tracked_low_obstacles,
+        invalid_tracked_low_obstacles,
         viewpoints: v
             .viewpoints
             .into_iter()
@@ -661,7 +680,58 @@ fn compact_space(m: &SpatialMap) -> Value {
             out["more_tracked_low_obstacles"] = json!(m.tracked_low_obstacles.len() - shown_tracks);
         }
     }
+    if m.invalid_tracked_low_obstacles > 0 {
+        out["invalid_tracked_low_obstacles"] = json!(m.invalid_tracked_low_obstacles);
+    }
     out
+}
+
+/// Progressively shorten optional list tails so `get_map_image`'s structured JSON stays
+/// safely under the engine's per-call tool-result quota (including 2-tool batches at 8 KiB)
+/// without losing essential navigation fields (`revision`, `pose`, `viewpoints`, `fusion`).
+fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
+    let encoded_len = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
+    if encoded_len(result) <= max_bytes {
+        return;
+    }
+    for (parent_ptr, list_key, more_key) in [
+        (
+            "/space",
+            "tracked_low_obstacles",
+            "more_tracked_low_obstacles",
+        ),
+        ("", "experience", "experience_omitted"),
+        ("/body", "recent_steps", "recent_steps_omitted"),
+        ("/space", "landmarks", "more_landmarks"),
+    ] {
+        loop {
+            if encoded_len(result) <= max_bytes {
+                return;
+            }
+            let parent = if parent_ptr.is_empty() {
+                Some(&mut *result)
+            } else {
+                result.pointer_mut(parent_ptr)
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            let Some(arr) = parent.get_mut(list_key).and_then(Value::as_array_mut) else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            arr.pop();
+            let prev = parent.get(more_key).and_then(Value::as_u64).unwrap_or(0);
+            parent[more_key] = json!(prev + 1);
+        }
+    }
+    if encoded_len(result) > max_bytes
+        && let Some(space) = result.get_mut("space").and_then(Value::as_object_mut)
+    {
+        space.remove("sectors_deg_min_m_masked");
+    }
 }
 
 impl MouseWorkspace {
@@ -777,19 +847,24 @@ impl MouseWorkspace {
         })
         .await?;
         let png = png?;
+        let caption = if map.tracked_low_obstacles.is_empty() {
+            format!("Mouse map rev {rev}, forward up, red pins are keep-outs")
+        } else {
+            format!(
+                "Mouse map rev {rev}, forward up, red pins are keep-outs, amber T-badges are ToF low obstacles"
+            )
+        };
         let img = ImageAttachment::from_bytes(
             "image/png",
             &png,
             Some(draw::WIDTH),
             Some(draw::HEIGHT),
-            Some(format!(
-                "Mouse map rev {rev}, forward up, red pins are keep-outs"
-            )),
+            Some(caption),
         )
         .map_err(|e| e.0)?;
         self.save_tool_image(&img.sha256, "png", &png);
         self.offered = Some(map);
-        let result = json!({
+        let mut result = json!({
             "ok": true,
             "image_sha256": img.sha256,
             "body": body,
@@ -797,6 +872,7 @@ impl MouseWorkspace {
             "experience": self.recent,
             "purpose": {"mission": self.mission}
         });
+        fit_map_result_budget(&mut result, 7_600);
         self.publish_scratch_bytes("latest_map.png", &png);
         self.publish_scratch_json("map_state.json", &result);
         Ok(Outcome::ToolWithImages {

@@ -83,7 +83,10 @@ pub struct TrackedLowObstacle {
 impl TrackedLowObstacle {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !self.position.finite()
+            || self.position.x_m.abs() > 100.0
+            || self.position.y_m.abs() > 100.0
             || !self.z_m.is_finite()
+            || self.z_m.abs() > 2.0
             || !(0.0..=2.0).contains(&self.radius_m)
             || self.state.len() > 32
             || self.state.chars().any(char::is_control)
@@ -172,6 +175,11 @@ pub struct SpatialMap {
     pub landmarks: Vec<Landmark>,
     #[serde(default)]
     pub tracked_low_obstacles: Vec<TrackedLowObstacle>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub invalid_tracked_low_obstacles: usize,
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 impl SpatialMap {
     pub fn validate(&self) -> Result<(), &'static str> {
