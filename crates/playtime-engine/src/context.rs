@@ -184,6 +184,15 @@ pub struct ContextWindow {
 }
 
 impl ContextWindow {
+    /// Start a window seeded with a validated server byte-density calibration
+    /// carried across turns for the same frozen model.
+    pub fn with_calibration(calibration: Option<Calibration>) -> Self {
+        Self {
+            calibration: calibration.filter(|c| c.tokens > 0 && c.bytes > 0),
+            ..Self::default()
+        }
+    }
+
     /// Anchor the window on a request and its response. A server prompt
     /// measurement anchors the exact input. Without one, a request that
     /// extended an anchor keeps it, so its tail stays counted in bytes, and a

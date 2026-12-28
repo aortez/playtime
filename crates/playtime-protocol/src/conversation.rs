@@ -31,6 +31,15 @@ pub struct History {
     pub long_work: Option<crate::long_work::LongWorkState>,
 }
 
+/// Server-measured text byte-to-token density persisted across completed chat
+/// turns for the same frozen model configuration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCalibration {
+    pub tokens: u64,
+    pub bytes: u64,
+}
+
 /// The controller exports this only after a successful turn and confirmed cleanup.
 /// Sequence and request ordinals continue across turns, keeping retained failure
 /// references distinct. Time and token allocations start afresh for each turn.
@@ -43,4 +52,6 @@ pub struct ConversationCheckpoint {
     pub next_sequence: u64,
     pub next_request: u64,
     pub history: History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<ContextCalibration>,
 }
