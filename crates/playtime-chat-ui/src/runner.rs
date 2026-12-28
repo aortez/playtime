@@ -222,6 +222,11 @@ enum WorkerMsg {
         card: ProposalCard,
     },
     EmergencyStopResult(Result<String, String>),
+    ConfirmUnpluggedResult {
+        result: Result<String, String>,
+        confirmed: bool,
+    },
+    ClearPinsResult(Result<String, String>),
 }
 
 /// Local `playtime-chat --json` backend implementing [`ChatBackend`].
@@ -1171,6 +1176,93 @@ impl PlaytimeRunner {
             ctx.request_repaint();
         });
     }
+
+    fn trigger_confirm_unplugged(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Confirming tether unplugged…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let payload = json!({"state": "disconnected"});
+            let (result, confirmed) = match http_post_json(
+                &base_url,
+                "/tether",
+                Some(&payload),
+                Duration::from_secs(3),
+            ) {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    let state = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["tether_state"].as_str().map(str::to_owned));
+                    let ok_unplugged = state.as_deref().is_none_or(|s| s == "disconnected");
+                    if ok_unplugged {
+                        (
+                            Ok("Tether confirmed unplugged — ready to drive".into()),
+                            true,
+                        )
+                    } else {
+                        (
+                            Err(format!(
+                                "rover still reports tether '{}'",
+                                state.unwrap_or_default()
+                            )),
+                            false,
+                        )
+                    }
+                }
+                Ok((code, body)) => {
+                    let detail = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    (Err(detail), false)
+                }
+                Err(err) => (Err(err), false),
+            };
+            let _ = tx.send(WorkerMsg::ConfirmUnpluggedResult { result, confirmed });
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_clear_pins(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Clearing rover landmark pins…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = match http_delete_json(&base_url, "/landmarks?all=1", Duration::from_secs(3))
+            {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    let removed = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["removed"].as_u64());
+                    match removed {
+                        Some(0) => Ok("No rover landmark pins to clear".into()),
+                        Some(n) => Ok(format!("Cleared {n} rover landmark pin(s)")),
+                        None => Ok(format!("Cleared rover landmark pins (HTTP {code})")),
+                    }
+                }
+                Ok((code, body)) => {
+                    let detail = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    Err(detail)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(WorkerMsg::ClearPinsResult(res));
+            ctx.request_repaint();
+        });
+    }
 }
 
 impl Drop for PlaytimeRunner {
@@ -1313,6 +1405,53 @@ impl ChatBackend for PlaytimeRunner {
                             .push(ChatEvent::Error(Some(format!("POST /stop failed: {err}"))));
                     }
                 },
+                WorkerMsg::ConfirmUnpluggedResult { result, confirmed } => match result {
+                    Ok(msg) => {
+                        if confirmed {
+                            self.pending_events
+                                .push(ChatEvent::RoverTetherState(Some("disconnected".into())));
+                            if let Some(sid) = self.selected_session.clone() {
+                                let jdir = self.session_journal_dir(&sid);
+                                if let Some(mut mission) = MissionState::load(&jdir)
+                                    && mission.status == MissionStatus::Paused
+                                {
+                                    mission.last_tether_state = Some("disconnected".into());
+                                    mission.last_motion_armed = None;
+                                    if mission.last_note.as_deref().is_some_and(|n| {
+                                        n.contains("Confirm Unplugged") || n.contains("tether")
+                                    }) {
+                                        mission.last_note = Some(
+                                            "Tether confirmed unplugged — click Resume".into(),
+                                        );
+                                    }
+                                    let _ = mission.save(&jdir);
+                                    self.push_mission_event(&sid);
+                                }
+                            }
+                        }
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Confirm Unplugged failed: {err}"
+                        ))));
+                    }
+                },
+                WorkerMsg::ClearPinsResult(res) => match res {
+                    Ok(msg) => {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("Clear Pins failed: {err}"))));
+                    }
+                },
             }
         }
         std::mem::take(&mut self.pending_events)
@@ -1396,6 +1535,12 @@ impl ChatBackend for PlaytimeRunner {
                     self.stop_active_mission_if_any(&sid, "Halted via STOP Rover");
                 }
                 self.trigger_emergency_stop(ctx);
+            }
+            ChatCommand::ConfirmRoverUnplugged => {
+                self.trigger_confirm_unplugged(ctx);
+            }
+            ChatCommand::ClearRoverPins => {
+                self.trigger_clear_pins(ctx);
             }
             ChatCommand::SaveNotes {
                 session_id,
@@ -3882,11 +4027,20 @@ fn http_request_raw(
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
     let (host_hdr, addr_str) = parse_http_host_port(base_url)?;
-    let sock = addr_str
+    let mut addrs = addr_str
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {addr_str}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {addr_str}"))?;
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?;
+    let mut sock = None;
+    for a in &mut addrs {
+        if a.is_ipv4() {
+            sock = Some(a);
+            break;
+        }
+        if sock.is_none() {
+            sock = Some(a);
+        }
+    }
+    let sock = sock.ok_or_else(|| format!("no address for {addr_str}"))?;
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
         .map_err(|e| format!("connect {addr_str}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -3938,6 +4092,15 @@ fn http_post_json(
 ) -> Result<(u16, String), String> {
     let encoded = body.map(|v| serde_json::to_vec(v).unwrap_or_default());
     let (status, raw) = http_request_raw(base_url, "POST", path, encoded.as_deref(), timeout)?;
+    Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn http_delete_json(
+    base_url: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let (status, raw) = http_request_raw(base_url, "DELETE", path, None, timeout)?;
     Ok((status, String::from_utf8_lossy(&raw).into_owned()))
 }
 
@@ -5239,6 +5402,131 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             ChatEvent::JournalUpdated(j) if j.entries.is_empty()
         )));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn confirm_unplugged_and_clear_pins_dispatch_http_requests_and_update_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let mut tether_calls = 0u8;
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("POST /tether ") {
+                    tether_calls += 1;
+                    if tether_calls == 1 {
+                        (
+                            "409 Conflict",
+                            r#"{"error":"charger detected; unplug AC cord first"}"#,
+                        )
+                    } else {
+                        assert!(
+                            req.contains("\"disconnected\""),
+                            "expected disconnected body: {req}"
+                        );
+                        ("200 OK", r#"{"ok":true,"tether_state":"disconnected"}"#)
+                    }
+                } else if first.starts_with("DELETE /landmarks?all=1 ") {
+                    ("200 OK", r#"{"ok":true,"removed":3,"landmarks":[]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"unexpected"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-tether-pins-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        // 1. 409 Conflict surfaces safety error and does NOT emit RoverTetherState("disconnected").
+        runner.dispatch(&ctx, ChatCommand::ConfirmRoverUnplugged);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_err = false;
+        let mut saw_unplugged = false;
+        while Instant::now() < deadline && !saw_err {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::Error(Some(e)) if e.contains("unplug AC cord") => saw_err = true,
+                    ChatEvent::RoverTetherState(Some(s)) if s == "disconnected" => {
+                        saw_unplugged = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_err, "expected 409 safety refusal error");
+        assert!(!saw_unplugged, "409 must not mark tether disconnected");
+
+        // 2. 200 OK updates RoverTetherState("disconnected") and shows status banner.
+        runner.dispatch(&ctx, ChatCommand::ConfirmRoverUnplugged);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_banner = false;
+        while Instant::now() < deadline && (!saw_unplugged || !saw_banner) {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::RoverTetherState(Some(s)) if s == "disconnected" => {
+                        saw_unplugged = true;
+                    }
+                    ChatEvent::StatusBanner(Some(b)) if b.contains("confirmed unplugged") => {
+                        saw_banner = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_unplugged && saw_banner);
+
+        // 3. Clear Pins sends DELETE /landmarks?all=1 and reports count.
+        runner.dispatch(&ctx, ChatCommand::ClearRoverPins);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_cleared = false;
+        while Instant::now() < deadline && !saw_cleared {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::StatusBanner(Some(b)) = ev
+                    && b.contains("Cleared 3 rover landmark pin(s)")
+                {
+                    saw_cleared = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_cleared);
+
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
