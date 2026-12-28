@@ -93,6 +93,13 @@ impl Canvas {
                 .stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
         }
     }
+    pub(super) fn text_width(&self, size: f32, label: &str) -> f32 {
+        let font = self.font.as_scaled(PxScale::from(size));
+        label
+            .chars()
+            .map(|ch| font.h_advance(font.glyph_id(ch)))
+            .sum()
+    }
     pub(super) fn text(&mut self, mut x: f32, y: f32, size: f32, label: &str, c: Color) {
         let scale = PxScale::from(size);
         let font = self.font.as_scaled(scale);

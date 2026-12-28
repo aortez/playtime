@@ -721,6 +721,91 @@ fn render_survey_panorama(
     Ok((jpeg, width, height))
 }
 
+fn format_spoke_label(deg: f64, sector_mode: bool) -> String {
+    if sector_mode {
+        let rounded = deg.round() as i32;
+        match rounded {
+            0 => "0°".to_owned(),
+            180 | -180 => "±180°".to_owned(),
+            n if n > 0 => format!("+{n}°"),
+            n => format!("{n}°"),
+        }
+    } else {
+        let norm = deg.rem_euclid(360.0).round() as i32 % 360;
+        if norm == 0 {
+            "0°".to_owned()
+        } else {
+            format!("+{norm}°")
+        }
+    }
+}
+
+/// Choose radial spoke bearings and labels matching the survey's actual stop
+/// geometry (e.g. 4x90° cardinal spokes for wide-lens surveys, 6x60° for
+/// narrow-lens surveys, signed stop bearings for sector surveys).
+fn depth_ring_spokes(stops: &[SurveyStop], sector_mode: bool) -> Vec<(f64, String)> {
+    if sector_mode {
+        let mut spokes: Vec<(f64, String)> = Vec::new();
+        let mut has_zero = false;
+        for stop in stops {
+            let deg = stop.nominal_bearing_deg;
+            if shortest_angle_delta_deg(0.0, deg).abs() < 1.0 {
+                has_zero = true;
+            }
+            if !spokes
+                .iter()
+                .any(|(existing, _)| shortest_angle_delta_deg(*existing, deg).abs() < 1.0)
+            {
+                spokes.push((deg, format_spoke_label(deg, true)));
+            }
+        }
+        if !has_zero {
+            spokes.insert(0, (0.0, "0°".to_owned()));
+        }
+        return spokes;
+    }
+
+    if stops.len() >= 2 {
+        let delta = (stops[1].nominal_bearing_deg - stops[0].nominal_bearing_deg).rem_euclid(360.0);
+        let step = delta.min(360.0 - delta);
+        if step >= 10.0 {
+            let n = (360.0 / step).round() as usize;
+            if n == 2 {
+                return [0.0, 90.0, 180.0, 270.0]
+                    .into_iter()
+                    .map(|d| (d, format_spoke_label(d, false)))
+                    .collect();
+            }
+            if (3..=12).contains(&n) && (360.0 / n as f64 - step).abs() < 2.0 {
+                let even_step = 360.0 / n as f64;
+                return (0..n)
+                    .map(|k| {
+                        let d = k as f64 * even_step;
+                        (d, format_spoke_label(d, false))
+                    })
+                    .collect();
+            }
+        }
+
+        let mut spokes: Vec<(f64, String)> = vec![(0.0, "0°".to_owned())];
+        for stop in stops {
+            let d = stop.nominal_bearing_deg.rem_euclid(360.0);
+            if !spokes
+                .iter()
+                .any(|(existing, _)| shortest_angle_delta_deg(*existing, d).abs() < 1.0)
+            {
+                spokes.push((d, format_spoke_label(d, false)));
+            }
+        }
+        return spokes;
+    }
+
+    [0.0, 90.0, 180.0, 270.0]
+        .into_iter()
+        .map(|d| (d, format_spoke_label(d, false)))
+        .collect()
+}
+
 /// Render a polar radar plot combining ToF 8x8 depth cells and LiDAR
 /// forward clearances around the surveyed headings (forward = start heading up).
 fn render_survey_depth_ring(
@@ -733,6 +818,8 @@ fn render_survey_depth_ring(
     const MAX_R_M: f64 = 2.2;
     const MAX_R_PX: f32 = 215.0;
     const PPM: f32 = MAX_R_PX / MAX_R_M as f32;
+    const SPOKE_END_R: f32 = MAX_R_PX + 8.0;
+    const LABEL_SIZE: f32 = 11.5;
 
     let mut c = Canvas::new(SIZE, SIZE);
     c.rect(0.0, 0.0, SIZE as f32, SIZE as f32, [13, 22, 32, 255]);
@@ -771,20 +858,42 @@ fn render_survey_depth_ring(
         );
     }
 
-    // Radial spokes every 60° (or matching stops)
-    for deg in (0..360).step_by(60) {
-        let rad = (deg as f32).to_radians();
-        let ex = CX + rad.sin() * (MAX_R_PX + 8.0);
-        let ey = CY - rad.cos() * (MAX_R_PX + 8.0);
-        c.line((CX, CY), (ex, ey), 1.0, [30, 46, 62, 255]);
-        let lx = CX + rad.sin() * (MAX_R_PX + 22.0) - 14.0;
-        let ly = CY - rad.cos() * (MAX_R_PX + 22.0) + 4.0;
-        let lbl = if deg == 0 {
-            "0°".to_owned()
-        } else {
-            format!("+{deg}°")
-        };
-        c.text(lx, ly, 11.5, &lbl, [160, 184, 204, 255]);
+    // Radial spokes aligned to the survey's actual stop geometry.
+    let spokes = depth_ring_spokes(stops, sector_mode);
+    if sector_mode {
+        // Faint cardinal reference crosshairs behind sector spokes for orientation.
+        for deg in [0.0_f64, 90.0, 180.0, 270.0] {
+            if spokes
+                .iter()
+                .any(|(s, _)| shortest_angle_delta_deg(*s, deg).abs() < 5.0)
+            {
+                continue;
+            }
+            let rad = (deg as f32).to_radians();
+            let ex = CX + rad.sin() * MAX_R_PX;
+            let ey = CY - rad.cos() * MAX_R_PX;
+            c.line((CX, CY), (ex, ey), 1.0, [22, 34, 46, 255]);
+        }
+    }
+    let spoke_col = if sector_mode {
+        [40, 62, 82, 255]
+    } else {
+        [30, 46, 62, 255]
+    };
+    for (deg, lbl) in &spokes {
+        let rad = (*deg as f32).to_radians();
+        let dx = rad.sin();
+        let dy = -rad.cos();
+        let ex = CX + dx * SPOKE_END_R;
+        let ey = CY + dy * SPOKE_END_R;
+        c.line((CX, CY), (ex, ey), 1.0, spoke_col);
+
+        let label_w = c.text_width(LABEL_SIZE, lbl);
+        let cx = CX + dx * (SPOKE_END_R + 8.0 + 0.5 * label_w * dx.abs());
+        let cy = CY + dy * (SPOKE_END_R + 8.0 + 0.5 * LABEL_SIZE * dy.abs());
+        let lx = (cx - 0.5 * label_w).clamp(4.0, SIZE as f32 - label_w - 4.0);
+        let ly = (cy + 4.0).clamp(52.0, SIZE as f32 - 6.0);
+        c.text(lx, ly, LABEL_SIZE, lbl, [160, 184, 204, 255]);
     }
 
     // Plot each stop's ToF depth cells and LiDAR forward clearance arc
@@ -2007,6 +2116,76 @@ mod tests {
         // 4:3 (640x480) -> 320x240 tile + 26px header + 8px vertical gaps = 274px tall
         let (_, w43, h43) = render_survey_panorama(&[make_stop(640, 480)], false).unwrap();
         assert_eq!((w43, h43), (328, 274));
+    }
+
+    #[test]
+    fn depth_ring_spokes_match_survey_stop_geometry() {
+        let stop_at = |idx: usize, bearing: f64| SurveyStop {
+            index: idx,
+            nominal_bearing_deg: bearing,
+            pose: MapPose::default(),
+            forward_clearance_m: Some(0.9),
+            forward_zones_m: None,
+            reflex_veto: false,
+            frame_bytes: Vec::new(),
+            depth: None,
+        };
+
+        // 4-stop wide-lens 360° survey -> cardinal 90° spokes
+        let wide_stops: Vec<_> = [0.0, 90.0, 180.0, 270.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| stop_at(i + 1, b))
+            .collect();
+        let wide_spokes = depth_ring_spokes(&wide_stops, false);
+        assert_eq!(
+            wide_spokes,
+            vec![
+                (0.0, "0°".into()),
+                (90.0, "+90°".into()),
+                (180.0, "+180°".into()),
+                (270.0, "+270°".into()),
+            ]
+        );
+        let (png4, w4, h4) = render_survey_depth_ring(&wide_stops, false).unwrap();
+        assert_eq!((w4, h4), (560, 560));
+        assert!(png4.starts_with(b"\x89PNG"));
+
+        // 4-stop aborted after 2 stops (or CCW) still recovers all 4 cardinal spokes
+        let aborted_ccw = vec![stop_at(1, 0.0), stop_at(2, 270.0)];
+        assert_eq!(depth_ring_spokes(&aborted_ccw, false), wide_spokes);
+
+        // 6-stop standard 360° survey -> 60° spokes
+        let six_stops: Vec<_> = (0..6).map(|i| stop_at(i + 1, (i * 60) as f64)).collect();
+        let six_spokes = depth_ring_spokes(&six_stops, false);
+        assert_eq!(
+            six_spokes,
+            vec![
+                (0.0, "0°".into()),
+                (60.0, "+60°".into()),
+                (120.0, "+120°".into()),
+                (180.0, "+180°".into()),
+                (240.0, "+240°".into()),
+                (300.0, "+300°".into()),
+            ]
+        );
+        let (png6, w6, h6) = render_survey_depth_ring(&six_stops, false).unwrap();
+        assert_eq!((w6, h6), (560, 560));
+        assert!(png6.starts_with(b"\x89PNG"));
+
+        // Sector survey -> signed stop bearings + guaranteed 0° reference
+        let sector_stops = vec![stop_at(1, -45.0), stop_at(2, 45.0)];
+        assert_eq!(
+            depth_ring_spokes(&sector_stops, true),
+            vec![
+                (0.0, "0°".into()),
+                (-45.0, "-45°".into()),
+                (45.0, "+45°".into()),
+            ]
+        );
+        let (png_sec, ws, hs) = render_survey_depth_ring(&sector_stops, true).unwrap();
+        assert_eq!((ws, hs), (560, 560));
+        assert!(png_sec.starts_with(b"\x89PNG"));
     }
 
     #[test]
