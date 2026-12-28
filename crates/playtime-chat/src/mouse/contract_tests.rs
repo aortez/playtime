@@ -3411,3 +3411,160 @@ async fn power_off_tool_is_always_confirm_gated_and_refused_in_sim() {
     assert_eq!(sim_res["ok"], false, "{sim_res}");
     assert_eq!(sim_res["reason"], "simulated_rover");
 }
+
+#[tokio::test]
+async fn map_and_vitals_surface_tracked_low_obstacles_while_keeping_fusion_compact() {
+    let status_reply = || {
+        reply(
+            "GET /status",
+            json!({
+                "world": {
+                    "revision": 3,
+                    "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+                    "fusion": {
+                        "live_tof_available": true,
+                        "live_tof_tilt_applied": false,
+                        "live_tof_low_points": 2,
+                        "live_tof_drop_points": 1,
+                        "nearest_tof_low_m": 0.42,
+                        "nearest_tof_drop_m": 0.28,
+                        "tracked_low_obstacles": 3,
+                        "low_points_body_m": [[0.02, 0.42, 0.058], [-0.03, 0.44, 0.061]],
+                        "drop_points_body_m": [[0.0, 0.28, -0.14]]
+                    }
+                },
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 1.16}}
+            }),
+        )
+    };
+    let map_reply = || {
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": 3,
+                "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+                "trail": [{"x_m": 0.0, "y_m": 0.0}],
+                "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": "................"},
+                "landmarks": [],
+                "tracked_low_obstacles": [
+                    {"id": 1, "x_m": 0.04, "y_m": 0.42, "z_m": 0.058, "radius_m": 0.126, "state": "observed", "hits": 14},
+                    {"id": 2, "x_m": null, "y_m": 0.20, "z_m": 0.05, "radius_m": 0.1, "state": "observed", "hits": 2},
+                    {"id": 3, "x_m": -0.35, "y_m": 0.55, "z_m": 0.052, "radius_m": 0.10, "state": "remembered", "hits": 8},
+                    {"id": 4, "x_m": 0.30, "y_m": 0.60, "z_m": 0.048, "radius_m": 0.09, "state": "éééééééééééééééééééé", "hits": 4},
+                    {"id": 5, "x_m": 1e100, "y_m": 0.0, "z_m": 0.05, "radius_m": 0.1, "state": "recheck", "hits": 1}
+                ]
+            }),
+        )
+    };
+    let views_reply = || {
+        reply(
+            "GET /viewpoints",
+            json!({"revision": 3, "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0}, "viewpoints": []}),
+        )
+    };
+
+    // Also verify a dense 24-pin + 26-track map stays under the 7,600 B result budget.
+    let dense_landmarks: Vec<Value> = (1..=24)
+        .map(|i| {
+            json!({
+                "name": format!("landmark_item_{i:02}"),
+                "x_m": (i as f64) * 0.03,
+                "y_m": 0.4 + (i as f64) * 0.02,
+                "radius_m": 0.08,
+                "low_obstacle": i % 2 == 0,
+                "kind": "object"
+            })
+        })
+        .collect();
+    let dense_tracks: Vec<Value> = (1..=26)
+        .map(|i| {
+            json!({
+                "id": i,
+                "x_m": -(i as f64) * 0.02,
+                "y_m": 0.3 + (i as f64) * 0.02,
+                "z_m": 0.055,
+                "radius_m": 0.11,
+                "state": if i % 3 == 0 { "recheck" } else { "observed" },
+                "hits": i + 2
+            })
+        })
+        .collect();
+    let dense_map_reply = reply(
+        "GET /map?cells=1",
+        json!({
+            "revision": 4,
+            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+            "trail": [{"x_m": 0.0, "y_m": 0.0}],
+            "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": "................"},
+            "landmarks": dense_landmarks,
+            "tracked_low_obstacles": dense_tracks
+        }),
+    );
+    let dense_views_reply = reply(
+        "GET /viewpoints",
+        json!({"revision": 4, "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0}, "viewpoints": []}),
+    );
+
+    let (mut ws, server) = fixture(vec![
+        // 1) get_vitals
+        status_reply(),
+        // 2) get_map_state
+        status_reply(),
+        // 3) get_map_image (with malformed entries + UTF-8 state)
+        status_reply(),
+        map_reply(),
+        views_reply(),
+        reply("GET /lidar/sectors", json!({"sectors": []})),
+        // 4) get_map_image (dense 24 pins + 26 tracks budget fit)
+        status_reply(),
+        dense_map_reply,
+        dense_views_reply,
+        reply("GET /lidar/sectors", json!({"sectors": []})),
+    ])
+    .await;
+
+    let expected_fusion = json!({
+        "live_tof_available": true,
+        "live_tof_tilt_applied": false,
+        "live_tof_low_points": 2,
+        "live_tof_drop_points": 1,
+        "nearest_tof_low_m": 0.42,
+        "nearest_tof_drop_m": 0.28,
+        "tracked_low_obstacles": 3
+    });
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["world"]["fusion"], expected_fusion);
+
+    let state = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(state["world"]["fusion"], expected_fusion);
+
+    let img_json = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(img_json["body"]["world"]["fusion"], expected_fusion);
+    let tracks = img_json["space"]["tracked_low_obstacles"]
+        .as_array()
+        .expect("tracked_low_obstacles in get_map_image space");
+    assert_eq!(tracks.len(), 3, "valid tracks only: {tracks:?}");
+    assert_eq!(tracks[0]["id"], 1);
+    assert_eq!(tracks[0]["state"], "observed");
+    assert_eq!(tracks[1]["id"], 3);
+    assert_eq!(tracks[1]["state"], "remembered");
+    assert!(tracks[2]["state"].as_str().unwrap().len() <= 32);
+    assert_eq!(img_json["space"]["invalid_tracked_low_obstacles"], 2);
+
+    let dense_img = call(&mut ws, "get_map_image", json!({})).await;
+    let encoded_len = serde_json::to_vec(&dense_img).unwrap().len();
+    assert!(
+        encoded_len <= 7_600,
+        "dense map JSON must fit 2-tool 8 KiB budget, got {encoded_len} bytes"
+    );
+    assert_eq!(dense_img["space"]["revision"], 4);
+    assert_eq!(dense_img["body"]["world"]["fusion"], expected_fusion);
+    assert!(
+        dense_img["space"]["more_tracked_low_obstacles"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    server.await.unwrap();
+}

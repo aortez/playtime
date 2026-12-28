@@ -1,7 +1,7 @@
 //! CPU-only rasterizer. Also used by Playtime's standalone Mouse adapter.
 use super::landmarks::{FREE, OCCUPIED, Point, SpatialMap};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 pub const WIDTH: u32 = 1024;
 pub const HEIGHT: u32 = 800;
@@ -48,6 +48,12 @@ impl Canvas {
                 .fill_rect(r, &paint(c), Transform::identity(), None);
         }
     }
+    pub(super) fn rect_clipped(&mut self, x: f32, y: f32, w: f32, h: f32, c: Color, mask: &Mask) {
+        if let Some(r) = Rect::from_xywh(x, y, w, h) {
+            self.pix
+                .fill_rect(r, &paint(c), Transform::identity(), Some(mask));
+        }
+    }
     pub(super) fn disk(&mut self, (x, y): XY, r: f32, c: Color) {
         if let Some(path) = PathBuilder::from_circle(x, y, r) {
             self.pix.fill_path(
@@ -56,6 +62,17 @@ impl Canvas {
                 FillRule::Winding,
                 Transform::identity(),
                 None,
+            );
+        }
+    }
+    pub(super) fn disk_clipped(&mut self, (x, y): XY, r: f32, c: Color, mask: &Mask) {
+        if let Some(path) = PathBuilder::from_circle(x, y, r) {
+            self.pix.fill_path(
+                &path,
+                &paint(c),
+                FillRule::Winding,
+                Transform::identity(),
+                Some(mask),
             );
         }
     }
@@ -91,6 +108,20 @@ impl Canvas {
             };
             self.pix
                 .stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
+        }
+    }
+    pub(super) fn line_clipped(&mut self, a: XY, b: XY, width: f32, c: Color, mask: &Mask) {
+        let mut p = PathBuilder::new();
+        p.move_to(a.0, a.1);
+        p.line_to(b.0, b.1);
+        if let Some(path) = p.finish() {
+            let stroke = Stroke {
+                width,
+                line_cap: tiny_skia::LineCap::Round,
+                ..Default::default()
+            };
+            self.pix
+                .stroke_path(&path, &paint(c), &stroke, Transform::identity(), Some(mask));
         }
     }
     pub(super) fn text_width(&self, size: f32, label: &str) -> f32 {
@@ -136,6 +167,23 @@ impl Canvas {
             };
             self.pix
                 .stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
+        }
+    }
+    pub(super) fn circle_stroke_clipped(
+        &mut self,
+        (x, y): XY,
+        r: f32,
+        width: f32,
+        c: Color,
+        mask: &Mask,
+    ) {
+        if let Some(path) = PathBuilder::from_circle(x, y, r) {
+            let stroke = Stroke {
+                width,
+                ..Default::default()
+            };
+            self.pix
+                .stroke_path(&path, &paint(c), &stroke, Transform::identity(), Some(mask));
         }
     }
     pub(super) fn blit_rgb(&mut self, dx: u32, dy: u32, sw: u32, sh: u32, rgb: &[u8]) {
@@ -224,8 +272,19 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         let (f, r) = map.pose.local(pt);
         extent = extent.max(f.abs()).max(r.abs());
     }
+    for track in &map.tracked_low_obstacles {
+        let (f, r) = map.pose.local(track.position);
+        let pad = track.radius_m + 0.08;
+        extent = extent.max(f.abs() + pad).max(r.abs() + pad);
+    }
     let ppm = (326. / (extent + map.cell_m)) as f32;
     let xy = |p| project(map, p, ppm);
+    let mut map_mask = Mask::new(WIDTH, HEIGHT).expect("fixed mask size");
+    if let Some(panel) = Rect::from_xywh(22., 60., 720., 720.)
+        && let Some(path) = PathBuilder::from_rect(panel).into()
+    {
+        map_mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+    }
     let (sin, cos) = map.pose.heading_deg.to_radians().sin_cos();
     let pixels = c.pix.data_mut();
     for y in 60..780 {
@@ -334,16 +393,53 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             FLOOR,
         );
     }
+    // Draw ToF obstacle footprints first (clipped to the map panel); non-overlapping
+    // labels with leader lines are placed on top after landmarks and the rover body.
+    const TOF_RING: [u8; 4] = [217, 119, 6, 255];
+    const TOF_FILL: [u8; 4] = [254, 215, 145, 220];
+    for track in &map.tracked_low_obstacles {
+        let p = xy(track.position);
+        let r = (track.radius_m as f32 * ppm).max(12.);
+        c.disk_clipped(p, r, TOF_FILL, &map_mask);
+        c.circle_stroke_clipped(p, r + 1.0, 2.5, TOF_RING, &map_mask);
+    }
+    let mut occupied_boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    // Reserve rover body, viewpoint targets, and landmark discs so track badges stay legible.
+    occupied_boxes.push((
+        CENTER.0 - 26.,
+        CENTER.1 - 26.,
+        CENTER.0 + 26.,
+        CENTER.1 + 26.,
+    ));
+    for v in &map.viewpoints {
+        let p = xy(v.pose.position);
+        let rel = (v.pose.heading_deg - map.pose.heading_deg) as f32;
+        let target = if (p.0 - CENTER.0).hypot(p.1 - CENTER.1) < 38. {
+            offset(CENTER, rel, 64.)
+        } else {
+            p
+        };
+        occupied_boxes.push((
+            target.0 - 20.,
+            target.1 - 20.,
+            target.0 + 20.,
+            target.1 + 20.,
+        ));
+    }
     for (i, lm) in map.landmarks.iter().enumerate() {
         let p = xy(lm.position);
         let ink = if lm.keep_out { RED } else { INK };
-        if lm.keep_out {
+        let occ_r = if lm.keep_out {
             let r = (lm.radius_m as f32 * ppm).max(12.);
-            c.disk(p, r + 2., RED);
-            c.disk(p, r, [255, 211, 193, 255]);
-        }
-        c.disk(p, 14., FLOOR);
-        c.disk(p, 12., ink);
+            c.disk_clipped(p, r + 2., RED, &map_mask);
+            c.disk_clipped(p, r, [255, 211, 193, 255], &map_mask);
+            r.max(15.) + 3.
+        } else {
+            16.
+        };
+        occupied_boxes.push((p.0 - occ_r, p.1 - occ_r, p.0 + occ_r, p.1 + occ_r));
+        c.disk_clipped(p, 14., FLOOR, &map_mask);
+        c.disk_clipped(p, 12., ink, &map_mask);
         c.text(p.0 - 5., p.1 + 5., 17., &(i + 1).to_string(), FLOOR);
     }
     // Body and optical axis.
@@ -355,6 +451,57 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
     );
     if let Some(pan) = map.pan_deg {
         c.disk(offset(CENTER, pan as f32, 22.), 6., AMBER);
+    }
+    // Place dynamic-width amber `T#` badges on top with leader lines whenever a track sits
+    // beneath the rover, a keep-out pin, a viewpoint, or another track badge.
+    for track in &map.tracked_low_obstacles {
+        let p = xy(track.position);
+        let badge = format!("T{}", track.id);
+        let bw = (c.text_width(13., &badge) + 10.).max(24.);
+        let bh = 18.0_f32;
+        let half_w = bw * 0.5;
+        let half_h = bh * 0.5;
+        let clamp_center = |(cx, cy): XY| -> XY {
+            (
+                cx.clamp(26. + half_w, 738. - half_w),
+                cy.clamp(64. + half_h, 776. - half_h),
+            )
+        };
+        let r = (track.radius_m as f32 * ppm).max(12.);
+        let dist = r + half_w + 8.;
+        let mut candidates = vec![clamp_center(p)];
+        for ring in [dist, dist + 24., dist + 48.] {
+            for deg in [45.0_f32, -45., 135., -135., 0., 90., -90., 180.] {
+                candidates.push(clamp_center(offset(p, deg, ring)));
+            }
+        }
+        let overlaps = |cx: f32, cy: f32, boxes: &[(f32, f32, f32, f32)]| -> bool {
+            let (l, t, rr, b) = (
+                cx - half_w - 2.,
+                cy - half_h - 2.,
+                cx + half_w + 2.,
+                cy + half_h + 2.,
+            );
+            boxes
+                .iter()
+                .any(|&(ol, ot, orr, ob)| l < orr && rr > ol && t < ob && b > ot)
+        };
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|&(cx, cy)| !overlaps(cx, cy, &occupied_boxes))
+            .unwrap_or_else(|| clamp_center(offset(p, 45., dist)));
+        if (chosen.0 - p.0).hypot(chosen.1 - p.1) > 4.0 {
+            c.line_clipped(p, chosen, 2.0, TOF_RING, &map_mask);
+            c.disk_clipped(p, 3.5, TOF_RING, &map_mask);
+        }
+        let bx = chosen.0 - half_w;
+        let by = chosen.1 - half_h;
+        c.rect_clipped(bx - 1.5, by - 1.5, bw + 3., bh + 3., FLOOR, &map_mask);
+        c.rect_clipped(bx, by, bw, bh, TOF_RING, &map_mask);
+        let tw = c.text_width(13., &badge);
+        c.text(chosen.0 - tw * 0.5, chosen.1 + 4.5, 13., &badge, FLOOR);
+        occupied_boxes.push((bx - 2., by - 2., bx + bw + 2., by + bh + 2.));
     }
     c.text(22., 39., 27., "MOUSE   /   LOCAL MAP", INK);
     c.text(517., 37., 17., "FORWARD IS UP", DIM);
@@ -435,12 +582,18 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         c.text(766., 342., 17., "No current candidates", DIM);
     }
     c.line((766., 491.), (1000., 491.), 1., HAZE);
-    c.text(766., 525., 20., "LANDMARKS", INK);
-    if map.landmarks.is_empty() {
+    let side_title = if map.tracked_low_obstacles.is_empty() {
+        "LANDMARKS"
+    } else {
+        "LANDMARKS / TOF"
+    };
+    c.text(766., 525., 20., side_title, INK);
+    if map.landmarks.is_empty() && map.tracked_low_obstacles.is_empty() {
         c.text(766., 557., 17., "No pins yet", DIM);
     }
+    let mut row_idx = 0usize;
     for (i, pin) in map.landmarks.iter().take(6).enumerate() {
-        let y = 557. + i as f32 * 29.;
+        let y = 557. + row_idx as f32 * 29.;
         let ink = if pin.keep_out { RED } else { INK };
         c.disk((778., y - 6.), 11., ink);
         c.text(774., y, 16., &(i + 1).to_string(), FLOOR);
@@ -451,15 +604,40 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             &pin.label.chars().take(21).collect::<String>(),
             ink,
         );
+        row_idx += 1;
     }
-    if map.landmarks.len() > 6 {
-        c.text(
-            766.,
-            727.,
-            16.,
-            &format!("+ {} more", map.landmarks.len() - 6),
-            DIM,
-        );
+    let mut tracks_shown = 0usize;
+    for track in &map.tracked_low_obstacles {
+        if row_idx >= 6 {
+            break;
+        }
+        let y = 557. + row_idx as f32 * 29.;
+        let badge = format!("T{}", track.id);
+        let bw = c.text_width(13., &badge);
+        let pill_w = (bw + 10.).max(24.);
+        c.rect(766., y - 16., pill_w, 20., TOF_RING);
+        c.text(766. + (pill_w - bw) * 0.5, y - 1., 13., &badge, FLOOR);
+        let cm = (track.z_m * 100.0).round();
+        let label = if track.state == "recheck" {
+            format!("ToF low {cm:.0}cm ?")
+        } else {
+            format!("ToF low {cm:.0}cm")
+        };
+        c.text(766. + pill_w + 8., y, 17., &label, TOF_RING);
+        row_idx += 1;
+        tracks_shown += 1;
+    }
+    let more_pins = map.landmarks.len().saturating_sub(6);
+    let more_tracks = map.tracked_low_obstacles.len().saturating_sub(tracks_shown);
+    if more_pins > 0 || more_tracks > 0 {
+        let mut parts = Vec::new();
+        if more_pins > 0 {
+            parts.push(format!("+ {more_pins} pins"));
+        }
+        if more_tracks > 0 {
+            parts.push(format!("+ {more_tracks} ToF"));
+        }
+        c.text(766., 727., 16., &parts.join(" · "), DIM);
     }
     let bar = if ppm > 201. { 0.5 } else { 1.0 };
     c.line((766., 746.), (766. + bar * ppm, 746.), 3., INK);
@@ -495,6 +673,8 @@ mod projection_tests {
             trail_saved_to_disk: false,
             sightings: vec![],
             landmarks: vec![],
+            tracked_low_obstacles: vec![],
+            invalid_tracked_low_obstacles: 0,
             viewpoints: vec![],
         };
         assert_eq!(
@@ -504,6 +684,112 @@ mod projection_tests {
         assert_eq!(
             project(&map, Point::new(0., -1.), 100.),
             (CENTER.0 + 100., CENTER.1)
+        );
+    }
+
+    #[test]
+    fn render_png_draws_tracked_low_obstacles_including_overlapping_and_near_rover() {
+        use super::super::landmarks::{Landmark, TrackedLowObstacle};
+        let base_map = |landmarks: Vec<Landmark>, tracks: Vec<TrackedLowObstacle>| SpatialMap {
+            revision: 7,
+            pose: MapPose::default(),
+            min_x_m: -1.,
+            min_y_m: -1.,
+            cell_m: 0.1,
+            cols: 20,
+            rows: 20,
+            cells: vec![FREE; 400],
+            pan_deg: None,
+            camera_fov_deg: None,
+            camera_fov_calibrated: false,
+            trail: vec![],
+            trail_headings_deg: vec![],
+            trail_saved_to_disk: false,
+            sightings: vec![],
+            landmarks,
+            tracked_low_obstacles: tracks,
+            invalid_tracked_low_obstacles: 0,
+            viewpoints: vec![],
+        };
+        let count_tof_ring_in_viewport = |png: &[u8]| -> usize {
+            let img = image::load_from_memory(png).unwrap().to_rgba8();
+            let mut n = 0usize;
+            for y in 60..780 {
+                for x in 22..742 {
+                    let p = img.get_pixel(x, y);
+                    if p[0] == 217 && p[1] == 119 && p[2] == 6 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Negative control: empty map has ZERO exact TOF_RING pixels in the map viewport.
+        let empty_png = render_png(&base_map(vec![], vec![])).unwrap();
+        assert_eq!(count_tof_ring_in_viewport(&empty_png), 0);
+
+        // 2. Single track at (0, 0.5) renders exact TOF_RING pixels right near its projected location.
+        let tr = TrackedLowObstacle {
+            id: 128,
+            position: Point::new(0.0, 0.5),
+            z_m: 0.06,
+            radius_m: 0.12,
+            state: "observed".into(),
+            hits: 10,
+        };
+        let single_png = render_png(&base_map(vec![], vec![tr.clone()])).unwrap();
+        assert!(count_tof_ring_in_viewport(&single_png) > 100);
+
+        // 3. Concentric with a larger red keep-out pin -> amber badge + leader stays clearly visible!
+        let pin = Landmark {
+            label: "box".into(),
+            position: Point::new(0.0, 0.5),
+            radius_m: 0.15,
+            keep_out: true,
+            visual_only: true,
+        };
+        let pin_only_png = render_png(&base_map(vec![pin.clone()], vec![])).unwrap();
+        let pin_plus_track_png = render_png(&base_map(vec![pin], vec![tr])).unwrap();
+        assert_ne!(pin_only_png, pin_plus_track_png);
+        assert!(
+            count_tof_ring_in_viewport(&pin_plus_track_png) > 100,
+            "overlapping track badge must remain visible beside keep-out pin"
+        );
+
+        // 4. Close track 0.22 m ahead of rover on a wide 8 m map -> badge remains visible outside rover body!
+        let wide_near = SpatialMap {
+            revision: 8,
+            pose: MapPose::default(),
+            min_x_m: -4.,
+            min_y_m: -4.,
+            cell_m: 0.2,
+            cols: 40,
+            rows: 40,
+            cells: vec![FREE; 1600],
+            pan_deg: None,
+            camera_fov_deg: None,
+            camera_fov_calibrated: false,
+            trail: vec![],
+            trail_headings_deg: vec![],
+            trail_saved_to_disk: false,
+            sightings: vec![],
+            landmarks: vec![],
+            tracked_low_obstacles: vec![TrackedLowObstacle {
+                id: 3,
+                position: Point::new(0.0, 0.22),
+                z_m: 0.05,
+                radius_m: 0.06,
+                state: "recheck".into(),
+                hits: 4,
+            }],
+            invalid_tracked_low_obstacles: 0,
+            viewpoints: vec![],
+        };
+        let wide_png = render_png(&wide_near).unwrap();
+        assert!(
+            count_tof_ring_in_viewport(&wide_png) > 100,
+            "near-rover track badge on 8 m map must not disappear under rover marker"
         );
     }
 }
