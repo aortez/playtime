@@ -2,7 +2,7 @@
 //! still owns inference, tool admission, compaction, deadlines and cleanup.
 
 use playtime_core::{InvalidValue, RunMode, Sha256Digest};
-pub use playtime_protocol::conversation::ConversationCheckpoint;
+pub use playtime_protocol::conversation::{ContextCalibration, ConversationCheckpoint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -65,6 +65,7 @@ pub(crate) struct Boundary {
     pub configuration: Sha256Digest,
     pub next_sequence: u64,
     pub request_offset: u64,
+    pub calibration: Option<crate::context::Calibration>,
 }
 
 impl ConversationConfig {
@@ -141,6 +142,9 @@ impl ConversationConfig {
             || saved.next_sequence == 0
             || saved.next_request == 0
             || saved.next_request > saved.next_sequence
+            || saved
+                .calibration
+                .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
             || saved.history.compactions >= saved.next_sequence
             || saved
                 .next_sequence
@@ -217,6 +221,12 @@ impl ConversationConfig {
                 configuration: self.fingerprint()?,
                 next_sequence: saved.map_or(1, |s| s.next_sequence),
                 request_offset: saved.map_or(0, |s| s.next_request - 1),
+                calibration: saved.and_then(|s| s.calibration).map(|c| {
+                    crate::context::Calibration {
+                        tokens: c.tokens,
+                        bytes: c.bytes,
+                    }
+                }),
             }),
         })
     }

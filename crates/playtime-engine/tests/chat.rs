@@ -1296,3 +1296,116 @@ fn multimodal_user_and_tool_images_survive_resume_and_compact_to_markers() {
     assert!(summary_user.contains("[image: image/jpeg 640x480 sha256="));
     assert!(!summary_user.contains(&img.data_base64));
 }
+
+#[test]
+fn persisted_calibration_survives_multimodal_resume_and_avoids_premature_compaction() {
+    let mut cfg = config();
+    cfg.execution.limits.context_tokens = 16_384.try_into().unwrap();
+    cfg.execution.limits.tokens_per_call = 512.try_into().unwrap();
+    cfg.execution.limits.output_bytes = 2_048.try_into().unwrap();
+    cfg.compaction.trigger_percent = 75;
+    cfg.compaction.recent_exchanges = 1;
+    cfg.compaction.summary_tokens = 512.try_into().unwrap();
+
+    let img = ImageAttachment::from_bytes(
+        "image/jpeg",
+        &vec![0xABu8; 4_000],
+        Some(768),
+        Some(432),
+        Some("front".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        img.token_budget,
+        playtime_engine::media::DEFAULT_IMAGE_TOKEN_BUDGET
+    );
+
+    // Turn 1 starts text-only so Call 1 acquires a server calibration (~4 bytes/token).
+    let mut turn1 = Chat::new(cfg.clone(), None, "Start patrolling the room.", 0);
+    let call1_bytes = turn1.request().context_input_bound;
+    assert_eq!(turn1.request().context_basis, "input_bytes");
+    turn1.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "snap.jpg"}}}]
+            }),
+            done: true,
+            generated_tokens: Some(40),
+            prompt_tokens: Some((call1_bytes / 4).max(1)),
+        },
+        finish_reason: "tool_calls".into(),
+    });
+    // Tool result attaches a 768x432 image plus substantial text payload.
+    turn1.complete(Outcome::ToolWithImages {
+        result: json!({"ok": true, "notes": "detailed status ".repeat(120)}),
+        images: vec![img.clone()],
+    });
+    turn1.complete(Outcome::ModelCompleted {
+        response: ModelResponse {
+            message: json!({"role": "assistant", "content": "Survey complete. ".repeat(140)}),
+            done: true,
+            generated_tokens: Some(120),
+            prompt_tokens: Some(3_000),
+        },
+        finish_reason: "stop".into(),
+    });
+    turn1.complete(Outcome::Cleaned(Vec::new()));
+    let saved = turn1.controller.conversation_checkpoint().unwrap();
+    let cal = saved
+        .calibration
+        .expect("checkpoint should persist text calibration");
+    assert_eq!(cal.tokens, (call1_bytes / 4).max(1));
+    assert!(cal.bytes >= call1_bytes);
+    cfg.validate_checkpoint(&saved).unwrap();
+
+    // Turn 2 resumes with images already in history and a large follow-up payload:
+    // raw bytes would exceed the work reserve (~11.5K), but persisted calibration
+    // estimates ~4.5K + 1024 image tokens and proceeds directly to Work without
+    // premature compaction.
+    let followup = "check next corridor ".repeat(320);
+    let turn2 = Chat::new(cfg.clone(), Some(saved.clone()), &followup, 10_000);
+    assert_eq!(turn2.request().purpose, RequestPurpose::Work);
+    assert_eq!(turn2.request().context_basis, "calibrated_bytes");
+
+    // Without persisted calibration on the exact same checkpoint, uncalibrated
+    // byte counting trips Compaction immediately.
+    let mut uncalibrated = saved;
+    uncalibrated.calibration = None;
+    let uncalibrated_turn2 = Chat::new(cfg, Some(uncalibrated), &followup, 20_000);
+    assert_eq!(
+        uncalibrated_turn2.request().purpose,
+        RequestPurpose::Compaction
+    );
+}
+
+#[test]
+fn checkpoint_calibration_is_backward_compatible_and_validates_nonzero() {
+    let cfg = config();
+    let mut first = Chat::new(cfg.clone(), None, "Check status.", 0);
+    let saved = first.final_reply("All clear.");
+    assert!(saved.calibration.is_none());
+
+    // Legacy checkpoint JSON lacking the optional `calibration` field deserializes cleanly.
+    let mut legacy_val = serde_json::to_value(&saved).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("calibration");
+    let legacy: ConversationCheckpoint = serde_json::from_value(legacy_val).unwrap();
+    assert!(legacy.calibration.is_none());
+    cfg.validate_checkpoint(&legacy).unwrap();
+
+    // Zero tokens or zero bytes must be rejected by validate_checkpoint.
+    let mut bad_tokens = saved.clone();
+    bad_tokens.calibration = Some(ContextCalibration {
+        tokens: 0,
+        bytes: 1000,
+    });
+    assert!(cfg.validate_checkpoint(&bad_tokens).is_err());
+
+    let mut bad_bytes = saved;
+    bad_bytes.calibration = Some(ContextCalibration {
+        tokens: 250,
+        bytes: 0,
+    });
+    assert!(cfg.validate_checkpoint(&bad_bytes).is_err());
+}

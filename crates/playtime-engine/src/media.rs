@@ -16,6 +16,10 @@ pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
 /// Conservative default prompt token allowance per attached image when the
 /// caller does not supply an explicit model-calibrated bound.
 pub const DEFAULT_IMAGE_TOKEN_BUDGET: u64 = 1024;
+/// Maximum pixel area covered by [`DEFAULT_IMAGE_TOKEN_BUDGET`]. Includes both
+/// 4:3 VGA (`640x480`), 16:9 wide frames (`768x432`), and `560x560` plots while
+/// reserving the higher tier for larger high-resolution map sheets.
+const STANDARD_IMAGE_MAX_PIXELS: u64 = 768 * 480;
 /// Upper bound on any single image's declared token budget.
 pub const MAX_IMAGE_TOKEN_BUDGET: u64 = 16384;
 /// Maximum UTF-8 byte length of an optional human-readable image label.
@@ -69,7 +73,9 @@ impl ImageAttachment {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let token_budget = match (width, height) {
-            (Some(w), Some(h)) if w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 640 * 480 => {
+            (Some(w), Some(h))
+                if w > 0 && h > 0 && u64::from(w) * u64::from(h) <= STANDARD_IMAGE_MAX_PIXELS =>
+            {
                 DEFAULT_IMAGE_TOKEN_BUDGET
             }
             (Some(w), Some(h)) if w > 0 && h > 0 => 2116,
@@ -421,6 +427,36 @@ mod tests {
         assert!(rendered.contains("[image: image/jpeg 640x480 sha256="));
         assert!(rendered.contains("label=\"pan=+0deg\""));
         assert!(!rendered.contains(&img.data_base64));
+
+        // 16:9 wide frames and 560x560 depth rings stay in the 1024-token tier;
+        // larger map sheets use the higher 2116-token tier.
+        let wide = ImageAttachment::from_bytes(
+            "image/jpeg",
+            b"\xff\xd8\xff\xe0wide",
+            Some(768),
+            Some(432),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wide.token_budget, DEFAULT_IMAGE_TOKEN_BUDGET);
+        let ring = ImageAttachment::from_bytes(
+            "image/png",
+            b"\x89PNG\r\n\x1a\nring",
+            Some(560),
+            Some(560),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ring.token_budget, DEFAULT_IMAGE_TOKEN_BUDGET);
+        let map = ImageAttachment::from_bytes(
+            "image/png",
+            b"\x89PNG\r\n\x1a\nmap",
+            Some(1024),
+            Some(800),
+            None,
+        )
+        .unwrap();
+        assert_eq!(map.token_budget, 2116);
     }
 
     #[test]

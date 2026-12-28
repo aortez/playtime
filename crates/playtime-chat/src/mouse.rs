@@ -2925,12 +2925,14 @@ fn compact_step_summary(step: &serde_json::Map<String, Value>) -> Option<Value> 
     Some(summary)
 }
 
+const MAX_COMPACT_RECENT_STEPS: usize = 6;
+
 fn compact_recent_steps(motion: &Value) -> Option<Value> {
     let arr = motion.get("recent_steps")?.as_array()?;
     if arr.is_empty() {
         return None;
     }
-    let skip = arr.len().saturating_sub(32);
+    let skip = arr.len().saturating_sub(MAX_COMPACT_RECENT_STEPS);
     let items: Vec<Value> = arr
         .iter()
         .skip(skip)
@@ -3698,5 +3700,25 @@ mod tests {
         assert_eq!(ws2.lock().await.sim.as_ref().unwrap().steps_executed, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_recent_steps_caps_to_latest_six_entries() {
+        let steps: Vec<Value> = (1..=20)
+            .map(|id| {
+                json!({
+                    "step_id": id,
+                    "move_spec": format!("forward:0.{id:02}"),
+                    "stop_reason": "target_reached",
+                    "travel_cm": id as f64,
+                })
+            })
+            .collect();
+        let compact = compact_recent_steps(&json!({"recent_steps": steps}))
+            .expect("expected compacted recent_steps");
+        let arr = compact.as_array().unwrap();
+        assert_eq!(arr.len(), MAX_COMPACT_RECENT_STEPS);
+        assert_eq!(arr.first().unwrap()["step_id"], 15);
+        assert_eq!(arr.last().unwrap()["step_id"], 20);
     }
 }
