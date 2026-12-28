@@ -1,6 +1,6 @@
 //! Spatial tools for the Mouse profile. Candidates belong to the snapshot presented to the model.
 use super::*;
-use landmarks::{FREE, OCCUPIED, UNKNOWN, Viewpoint};
+use landmarks::{FREE, OCCUPIED, TrackedLowObstacle, UNKNOWN, Viewpoint};
 use serde::{Deserialize, Serialize};
 
 pub(super) const CLEARANCE: f64 = 0.145 + 0.022;
@@ -64,6 +64,25 @@ struct PiMap {
     trail_saved_to_disk: Option<bool>,
     grid: PiGrid,
     landmarks: Vec<PiPin>,
+    #[serde(default)]
+    tracked_low_obstacles: Vec<PiTrackedLow>,
+}
+#[derive(Deserialize)]
+struct PiTrackedLow {
+    id: u64,
+    x_m: f64,
+    y_m: f64,
+    #[serde(default)]
+    z_m: f64,
+    #[serde(default = "default_tracked_radius_m")]
+    radius_m: f64,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    hits: u32,
+}
+fn default_tracked_radius_m() -> f64 {
+    0.09
 }
 #[derive(Deserialize)]
 struct PiPin {
@@ -142,6 +161,31 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
                 radius_m: p.radius_m,
                 keep_out: p.low_obstacle,
                 visual_only: p.low_obstacle || p.kind == "visual",
+            })
+            .collect(),
+        tracked_low_obstacles: m
+            .tracked_low_obstacles
+            .into_iter()
+            .take(128)
+            .filter_map(|t| {
+                let pos = Point::new(t.x_m, t.y_m);
+                if !pos.finite() || !t.z_m.is_finite() || !t.radius_m.is_finite() {
+                    return None;
+                }
+                let state: String = t
+                    .state
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(32)
+                    .collect();
+                Some(TrackedLowObstacle {
+                    id: t.id,
+                    position: pos,
+                    z_m: t.z_m,
+                    radius_m: t.radius_m.clamp(0.03, 2.0),
+                    state,
+                    hits: t.hits,
+                })
             })
             .collect(),
         viewpoints: v
@@ -602,14 +646,22 @@ fn compact_space(m: &SpatialMap) -> Value {
     // Keep the text side of each frame bounded even on a fully pinned map.
     // Every pin remains in the raster and participates in route checks.
     let shown = m.landmarks.len().min(24);
-    json!({
+    let shown_tracks = m.tracked_low_obstacles.len().min(24);
+    let mut out = json!({
         "revision":m.revision,"pose":m.pose,"cell_m":m.cell_m,
         "camera_pan_deg":m.pan_deg,"approx_horizontal_fov_deg":m.camera_fov_deg,
         "viewpoints":views,"landmarks":&m.landmarks[..shown],"more_landmarks":m.landmarks.len()-shown,
         "trail_points":m.trail.len(),
         "trail_summary":summarize_trail(&m.trail, &m.trail_headings_deg, m.trail_saved_to_disk),
         "orientation":"Image up is forward. World +X right, +Y forward at 0 deg. Clockwise positive."
-    })
+    });
+    if !m.tracked_low_obstacles.is_empty() {
+        out["tracked_low_obstacles"] = json!(&m.tracked_low_obstacles[..shown_tracks]);
+        if m.tracked_low_obstacles.len() > shown_tracks {
+            out["more_tracked_low_obstacles"] = json!(m.tracked_low_obstacles.len() - shown_tracks);
+        }
+    }
+    out
 }
 
 impl MouseWorkspace {

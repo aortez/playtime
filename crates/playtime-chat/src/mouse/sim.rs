@@ -360,6 +360,7 @@ impl SimState {
             sightings: Vec::new(),
             viewpoints,
             landmarks: self.pins.clone(),
+            tracked_low_obstacles: Vec::new(),
         }
     }
     pub(super) fn pivot(&mut self, deg: f64) -> Value {

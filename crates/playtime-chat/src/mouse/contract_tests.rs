@@ -3411,3 +3411,94 @@ async fn power_off_tool_is_always_confirm_gated_and_refused_in_sim() {
     assert_eq!(sim_res["ok"], false, "{sim_res}");
     assert_eq!(sim_res["reason"], "simulated_rover");
 }
+
+#[tokio::test]
+async fn map_and_vitals_surface_tracked_low_obstacles_while_keeping_fusion_compact() {
+    let status_reply = || {
+        reply(
+            "GET /status",
+            json!({
+                "world": {
+                    "revision": 3,
+                    "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+                    "fusion": {
+                        "live_tof_available": true,
+                        "live_tof_tilt_applied": true,
+                        "live_tof_low_points": 4,
+                        "live_tof_drop_points": 0,
+                        "nearest_tof_low_m": 0.42,
+                        "nearest_tof_drop_m": null,
+                        "tracked_low_obstacles": 1,
+                        "low_points_body_m": [[0.02, 0.42, 0.058], [-0.03, 0.44, 0.061]],
+                        "drop_points_body_m": []
+                    }
+                },
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 1.16}}
+            }),
+        )
+    };
+    let map_reply = || {
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": 3,
+                "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+                "trail": [{"x_m": 0.0, "y_m": 0.0}],
+                "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": "................"},
+                "landmarks": [],
+                "tracked_low_obstacles": [
+                    {"id": 1, "x_m": 0.04, "y_m": 0.42, "z_m": 0.058, "radius_m": 0.126, "state": "confirmed", "hits": 14}
+                ]
+            }),
+        )
+    };
+    let views_reply = || {
+        reply(
+            "GET /viewpoints",
+            json!({"revision": 3, "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0}, "viewpoints": []}),
+        )
+    };
+
+    let (mut ws, server) = fixture(vec![
+        // 1) get_vitals
+        status_reply(),
+        // 2) get_map_state
+        status_reply(),
+        // 3) get_map_image
+        status_reply(),
+        map_reply(),
+        views_reply(),
+        reply("GET /lidar/sectors", json!({"sectors": []})),
+    ])
+    .await;
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["world"]["fusion"]["live_tof_low_points"], 4);
+    assert_eq!(vitals["world"]["fusion"]["tracked_low_obstacles"], 1);
+    assert!(
+        vitals["world"]["fusion"].get("low_points_body_m").is_none(),
+        "get_vitals should strip verbose body-point arrays: {vitals}"
+    );
+    assert!(
+        vitals["world"]["fusion"]
+            .get("drop_points_body_m")
+            .is_none(),
+        "get_vitals should strip verbose drop-point arrays: {vitals}"
+    );
+
+    let state = call(&mut ws, "get_map_state", json!({})).await;
+    assert_eq!(state["world"]["fusion"]["tracked_low_obstacles"], 1);
+    assert!(
+        state["world"]["fusion"].get("low_points_body_m").is_none(),
+        "get_map_state should strip verbose body-point arrays: {state}"
+    );
+
+    let img_json = call(&mut ws, "get_map_image", json!({})).await;
+    let tracks = img_json["space"]["tracked_low_obstacles"]
+        .as_array()
+        .expect("tracked_low_obstacles in get_map_image space");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["id"], 1);
+    assert_eq!(tracks[0]["state"], "confirmed");
+    server.await.unwrap();
+}

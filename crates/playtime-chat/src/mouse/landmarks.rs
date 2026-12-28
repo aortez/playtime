@@ -66,6 +66,33 @@ pub struct Landmark {
     pub keep_out: bool,
     pub visual_only: bool,
 }
+
+/// Persistent world-frame low obstacle tracked by `moused` front ToF fusion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackedLowObstacle {
+    pub id: u64,
+    #[serde(flatten)]
+    pub position: Point,
+    pub z_m: f64,
+    pub radius_m: f64,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub hits: u32,
+}
+impl TrackedLowObstacle {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.position.finite()
+            || !self.z_m.is_finite()
+            || !(0.0..=2.0).contains(&self.radius_m)
+            || self.state.len() > 32
+            || self.state.chars().any(char::is_control)
+        {
+            return Err("invalid tracked low obstacle");
+        }
+        Ok(())
+    }
+}
 impl Landmark {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.label.trim().is_empty()
@@ -143,6 +170,8 @@ pub struct SpatialMap {
     pub sightings: Vec<MapPose>,
     pub viewpoints: Vec<Viewpoint>,
     pub landmarks: Vec<Landmark>,
+    #[serde(default)]
+    pub tracked_low_obstacles: Vec<TrackedLowObstacle>,
 }
 impl SpatialMap {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -163,6 +192,7 @@ impl SpatialMap {
             return Err("invalid map geometry or rover pose");
         }
         if self.landmarks.len() > 128
+            || self.tracked_low_obstacles.len() > 128
             || self.viewpoints.len() > 32
             || self.trail.len() > 4096
             || self.trail.iter().any(|p| !p.finite())
@@ -182,6 +212,9 @@ impl SpatialMap {
         }
         for pin in &self.landmarks {
             pin.validate()?;
+        }
+        for track in &self.tracked_low_obstacles {
+            track.validate()?;
         }
         for (i, v) in self.viewpoints.iter().enumerate() {
             if v.id.is_empty()

@@ -669,7 +669,7 @@ impl MouseWorkspace {
                     out["recent_steps"] = recent_steps;
                 }
                 if let Some(world) = status.get("world").filter(|v| v.is_object()) {
-                    out["world"] = world.clone();
+                    out["world"] = compact_world_summary(world);
                 }
                 if let Some(roam) = status["motion"]["roam"].as_object() {
                     let mut summary = json!({
@@ -1585,7 +1585,7 @@ impl MouseWorkspace {
                     out["recent_steps"] = recent_steps;
                 }
                 if let Some(world) = status.get("world").filter(|v| v.is_object()) {
-                    out["world"] = world.clone();
+                    out["world"] = compact_world_summary(world);
                 }
                 self.publish_scratch_json("map_state.json", &out);
                 Ok(out)
@@ -2926,6 +2926,18 @@ fn compact_step_summary(step: &serde_json::Map<String, Value>) -> Option<Value> 
 }
 
 const MAX_COMPACT_RECENT_STEPS: usize = 6;
+
+fn compact_world_summary(world: &Value) -> Value {
+    let mut compact_world = world.clone();
+    if let Some(fusion) = compact_world
+        .get_mut("fusion")
+        .and_then(Value::as_object_mut)
+    {
+        fusion.remove("low_points_body_m");
+        fusion.remove("drop_points_body_m");
+    }
+    compact_world
+}
 
 fn compact_recent_steps(motion: &Value) -> Option<Value> {
     let arr = motion.get("recent_steps")?.as_array()?;

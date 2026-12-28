@@ -218,6 +218,7 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         .landmarks
         .iter()
         .map(|p| p.position)
+        .chain(map.tracked_low_obstacles.iter().map(|t| t.position))
         .chain(map.viewpoints.iter().map(|v| v.pose.position))
         .chain(map.trail.iter().copied())
     {
@@ -334,6 +335,17 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             FLOOR,
         );
     }
+    const TOF_RING: [u8; 4] = [217, 119, 6, 255];
+    const TOF_FILL: [u8; 4] = [254, 215, 145, 255];
+    for track in &map.tracked_low_obstacles {
+        let p = xy(track.position);
+        let r = (track.radius_m as f32 * ppm).max(12.);
+        c.disk(p, r + 2., TOF_RING);
+        c.disk(p, r, TOF_FILL);
+        let badge = format!("T{}", track.id);
+        let w = c.text_width(14., &badge);
+        c.text(p.0 - w * 0.5, p.1 + 5., 14., &badge, INK);
+    }
     for (i, lm) in map.landmarks.iter().enumerate() {
         let p = xy(lm.position);
         let ink = if lm.keep_out { RED } else { INK };
@@ -435,12 +447,18 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         c.text(766., 342., 17., "No current candidates", DIM);
     }
     c.line((766., 491.), (1000., 491.), 1., HAZE);
-    c.text(766., 525., 20., "LANDMARKS", INK);
-    if map.landmarks.is_empty() {
+    let side_title = if map.tracked_low_obstacles.is_empty() {
+        "LANDMARKS"
+    } else {
+        "LANDMARKS / TOF"
+    };
+    c.text(766., 525., 20., side_title, INK);
+    if map.landmarks.is_empty() && map.tracked_low_obstacles.is_empty() {
         c.text(766., 557., 17., "No pins yet", DIM);
     }
+    let mut row_idx = 0usize;
     for (i, pin) in map.landmarks.iter().take(6).enumerate() {
-        let y = 557. + i as f32 * 29.;
+        let y = 557. + row_idx as f32 * 29.;
         let ink = if pin.keep_out { RED } else { INK };
         c.disk((778., y - 6.), 11., ink);
         c.text(774., y, 16., &(i + 1).to_string(), FLOOR);
@@ -451,15 +469,39 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             &pin.label.chars().take(21).collect::<String>(),
             ink,
         );
+        row_idx += 1;
     }
-    if map.landmarks.len() > 6 {
-        c.text(
-            766.,
-            727.,
-            16.,
-            &format!("+ {} more", map.landmarks.len() - 6),
-            DIM,
-        );
+    let mut tracks_shown = 0usize;
+    for track in &map.tracked_low_obstacles {
+        if row_idx >= 6 {
+            break;
+        }
+        let y = 557. + row_idx as f32 * 29.;
+        c.disk((778., y - 6.), 11., TOF_RING);
+        let badge = format!("T{}", track.id);
+        let bw = c.text_width(13., &badge);
+        c.text(778. - bw * 0.5, y - 1., 13., &badge, FLOOR);
+        let cm = (track.z_m * 100.0).round();
+        let label = if track.state == "recheck" {
+            format!("ToF low {cm:.0}cm ?")
+        } else {
+            format!("ToF low {cm:.0}cm")
+        };
+        c.text(800., y, 17., &label, TOF_RING);
+        row_idx += 1;
+        tracks_shown += 1;
+    }
+    let more_pins = map.landmarks.len().saturating_sub(6);
+    let more_tracks = map.tracked_low_obstacles.len().saturating_sub(tracks_shown);
+    if more_pins > 0 || more_tracks > 0 {
+        let mut parts = Vec::new();
+        if more_pins > 0 {
+            parts.push(format!("+ {more_pins} pins"));
+        }
+        if more_tracks > 0 {
+            parts.push(format!("+ {more_tracks} ToF"));
+        }
+        c.text(766., 727., 16., &parts.join(" · "), DIM);
     }
     let bar = if ppm > 201. { 0.5 } else { 1.0 };
     c.line((766., 746.), (766. + bar * ppm, 746.), 3., INK);
@@ -495,6 +537,7 @@ mod projection_tests {
             trail_saved_to_disk: false,
             sightings: vec![],
             landmarks: vec![],
+            tracked_low_obstacles: vec![],
             viewpoints: vec![],
         };
         assert_eq!(
@@ -505,5 +548,42 @@ mod projection_tests {
             project(&map, Point::new(0., -1.), 100.),
             (CENTER.0 + 100., CENTER.1)
         );
+    }
+
+    #[test]
+    fn render_png_draws_tracked_low_obstacles() {
+        use super::super::landmarks::TrackedLowObstacle;
+        let map = SpatialMap {
+            revision: 7,
+            pose: MapPose::default(),
+            min_x_m: -1.,
+            min_y_m: -1.,
+            cell_m: 0.1,
+            cols: 20,
+            rows: 20,
+            cells: vec![FREE; 400],
+            pan_deg: None,
+            camera_fov_deg: None,
+            camera_fov_calibrated: false,
+            trail: vec![],
+            trail_headings_deg: vec![],
+            trail_saved_to_disk: false,
+            sightings: vec![],
+            landmarks: vec![],
+            tracked_low_obstacles: vec![TrackedLowObstacle {
+                id: 1,
+                position: Point::new(0.0, 0.5),
+                z_m: 0.06,
+                radius_m: 0.12,
+                state: "confirmed".into(),
+                hits: 10,
+            }],
+            viewpoints: vec![],
+        };
+        let png = render_png(&map).expect("map with tracked low obstacle renders");
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        // Verify amber fill/ring pixels appear ahead of the rover (above CENTER.1).
+        let has_amber = img.pixels().any(|p| p[0] > 200 && p[1] > 110 && p[2] < 160);
+        assert!(has_amber, "expected amber ToF track pixels in rendered map");
     }
 }
