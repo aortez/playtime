@@ -624,6 +624,9 @@ impl MouseWorkspace {
                 {
                     out["horizontal_fov_deg"] = json!(fov);
                 }
+                if let Some(cam_profile) = compact_camera_profile(&status) {
+                    out["camera_profile"] = cam_profile;
+                }
                 if let Some(identity) = compact_hardware_identity(&status, mount) {
                     out["identity"] = identity;
                 }
@@ -2757,6 +2760,52 @@ fn compact_acoustic_telemetry(status: &Value) -> Option<Value> {
         }
     }
     (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+fn compact_camera_profile(status: &Value) -> Option<Value> {
+    let cam = status
+        .get("hardware")
+        .and_then(|h| h.get("camera"))
+        .and_then(Value::as_object)?;
+    let hfov = cam
+        .get("horizontal_fov_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+    let vfov = cam
+        .get("vertical_fov_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+    let label = cam
+        .get("profile_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let pitch = cam
+        .get("pose")
+        .and_then(|p| p.get("pitch_deg"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    if hfov.is_none() && vfov.is_none() && label.is_none() && pitch.is_none() {
+        return None;
+    }
+    let calibrated = cam
+        .get("projection_calibrated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut obj = serde_json::Map::new();
+    if let Some(l) = label {
+        obj.insert("label".into(), json!(l));
+    }
+    if let Some(h) = hfov {
+        obj.insert("horizontal_fov_deg".into(), json!(h));
+    }
+    if let Some(v) = vfov {
+        obj.insert("vertical_fov_deg".into(), json!(v));
+    }
+    if let Some(p) = pitch {
+        obj.insert("pitch_deg".into(), json!(p));
+    }
+    obj.insert("projection_calibrated".into(), json!(calibrated));
+    Some(Value::Object(obj))
 }
 
 fn compact_front_depth_capability(status: &Value) -> Option<Value> {

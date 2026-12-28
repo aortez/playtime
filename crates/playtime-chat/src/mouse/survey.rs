@@ -15,9 +15,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_STOPS: usize = 6;
+const WIDE_FOV_DEFAULT_STOPS: usize = 4;
+const WIDE_FOV_THRESHOLD_DEG: f64 = 95.0;
 const MIN_STOPS: usize = 2;
 const MAX_STOPS: usize = 8;
-const TOF_HFOV_DEG: f64 = 45.0;
+const TOF_HFOV_DEG: f64 = 60.0;
 const SURVEY_HIGH_DRIFT_WARN_M: f64 = 0.10;
 const SURVEY_HIGH_EXCURSION_WARN_M: f64 = 0.12;
 const SURVEY_MAX_EXCURSION_ABORT_M: f64 = 0.20;
@@ -189,7 +191,14 @@ impl SurveyDepth {
             .map(ToOwned::to_owned);
         let nearest_low_mm = summary
             .get("nearest_low_mm")
-            .and_then(Value::as_f64)
+            .and_then(|val| {
+                val.as_f64().or_else(|| {
+                    let arr = val.as_array()?;
+                    let x = arr.first()?.as_f64()?;
+                    let y = arr.get(1)?.as_f64()?;
+                    Some(x.hypot(y))
+                })
+            })
             .filter(|x| x.is_finite() && *x > 0.0)
             .map(|x| x.round().clamp(1.0, f64::from(u16::MAX)) as u16);
         let mut depth = Self::from_grid(raw_mm, kinds, finding, nearest_low_mm);
@@ -402,13 +411,33 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
     let r5_vals: Vec<(f64, f64)> = r5.into_iter().flatten().collect();
     let r5_mean_z = (!r5_vals.is_empty()).then(|| mean_z(&r5_vals));
     let r5_below_cols = r5_vals.iter().filter(|(_, z)| *z <= -20.0).count();
+    let r5_far_min_mm: u64 = match (
+        terrain
+            .pointer("/depth/mount/height_mm")
+            .and_then(Value::as_f64),
+        terrain
+            .pointer("/depth/mount/pitch_down_deg")
+            .and_then(Value::as_f64),
+    ) {
+        (Some(h), Some(p)) if h.is_finite() && h > 10.0 && p.is_finite() => {
+            // Row 5 center sits 1.5 * 7.5° = 11.25° below the ToF optical axis.
+            let (sp, cp) = p.to_radians().sin_cos();
+            let denom = sp + cp * (11.25_f64).to_radians().tan();
+            if denom > 0.05 {
+                ((h / denom).round() as u64 + 50).clamp(340, 600)
+            } else {
+                460
+            }
+        }
+        _ => 460,
+    };
     let r5_far_raw_cols = terrain
         .pointer("/depth/raw_mm/5")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_u64)
-                .filter(|&mm| (460..3900).contains(&mm))
+                .filter(|&mm| (r5_far_min_mm..3900).contains(&mm))
                 .count()
         })
         .unwrap_or(0);
@@ -456,16 +485,26 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
         && r5_mean_z.is_none_or(|z| z <= 5.0)
         && (r5_below_cols >= 2 || (r5_vals.len() <= 4 && r5_far_raw_cols >= 2))
     {
+        let est_edge_m = round2((r6_mean_y / 1000.0 + 0.06).clamp(0.24, 0.45));
         (
             "far_drop_or_specular",
-            Some(0.36),
-            "Near floor (~21-30 cm) is level, but far row (~40-50 cm) shows drop/specular scatter (possible carpet-to-hardwood edge ~34-40 cm ahead).".to_owned(),
+            Some(est_edge_m),
+            format!(
+                "Near floor (~{:.0}-{:.0} cm) is level, but far row shows drop/specular scatter (possible carpet-to-hardwood edge ~{:.0} cm ahead).",
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0,
+                est_edge_m * 100.0
+            ),
         )
     } else {
         (
             "level",
             None,
-            "Near floor rows (~21-30 cm ahead) are level.".to_owned(),
+            format!(
+                "Near floor rows (~{:.0}-{:.0} cm ahead) are level.",
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0
+            ),
         )
     };
 
@@ -920,11 +959,11 @@ impl MouseWorkspace {
         };
         let is_sector = sector_angles.is_some();
 
-        let stops_requested = if let Some(ref angles) = sector_angles {
-            angles.len()
+        let explicit_stops = if sector_angles.is_some() {
+            None
         } else {
             match args.get("stops") {
-                None => DEFAULT_STOPS,
+                None => None,
                 Some(v) => {
                     let Some(n) = v.as_u64() else {
                         return Ok(Outcome::Tool(
@@ -937,7 +976,7 @@ impl MouseWorkspace {
                             json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
                         ));
                     }
-                    n
+                    Some(n)
                 }
             }
         };
@@ -961,6 +1000,20 @@ impl MouseWorkspace {
         if let Some(v) = self.motion_veto(&initial_vitals) {
             return Ok(Outcome::Tool(v));
         }
+
+        let reported_hfov_deg = initial_vitals["horizontal_fov_deg"]
+            .as_f64()
+            .or_else(|| initial_vitals["camera_profile"]["horizontal_fov_deg"].as_f64())
+            .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+        let stops_requested = if let Some(ref angles) = sector_angles {
+            angles.len()
+        } else if let Some(n) = explicit_stops {
+            n
+        } else if reported_hfov_deg.is_some_and(|fov| fov >= WIDE_FOV_THRESHOLD_DEG) {
+            WIDE_FOV_DEFAULT_STOPS
+        } else {
+            DEFAULT_STOPS
+        };
 
         self.offered = None;
         let step_angle_deg = if is_sector {
@@ -1954,5 +2007,220 @@ mod tests {
         // 4:3 (640x480) -> 320x240 tile + 26px header + 8px vertical gaps = 274px tall
         let (_, w43, h43) = render_survey_panorama(&[make_stop(640, 480)], false).unwrap();
         assert_eq!((w43, h43), (328, 274));
+    }
+
+    #[test]
+    fn live_terrain_parses_xyz_nearest_low_and_r06_far_row_threshold() {
+        let terrain = json!({
+            "summary": {
+                "finding": "level",
+                "tilt": {"pitch_deg": 0.0, "roll_deg": -0.1},
+                "nearest_low_mm": [30.0, 240.0, 35.0],
+                "low": 1,
+                "raised": 0,
+                "supported": 20
+            },
+            "depth": {
+                "mount": {"forward_mm": 101.5, "height_mm": 107.0, "pitch_down_deg": 8.5},
+                "raw_mm": [
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [390, 410, 420, 4000, 4000, 4000, 4000, 4000],
+                    [230, 230, 230, 230, 230, 230, 230, 230],
+                    [170, 170, 170, 170, 170, 170, 170, 170]
+                ]
+            },
+            "observation": {
+                "estimate": {
+                    "cells": [
+                        [null, null, null, null, null, null, null, null],
+                        [
+                            {"xyz_mm": [-120.0, 315.0, -2.0]},
+                            {"xyz_mm": [-85.0, 315.0, -2.0]},
+                            {"xyz_mm": [-50.0, 315.0, -2.0]},
+                            {"xyz_mm": [-15.0, 315.0, -2.0]},
+                            {"xyz_mm": [15.0, 315.0, -2.0]},
+                            {"xyz_mm": [50.0, 315.0, -2.0]},
+                            {"xyz_mm": [85.0, 315.0, -2.0]},
+                            {"xyz_mm": [120.0, 315.0, -2.0]}
+                        ],
+                        [
+                            {"xyz_mm": [-100.0, 255.0, -1.0]},
+                            {"xyz_mm": [-70.0, 255.0, -1.0]},
+                            {"xyz_mm": [-40.0, 255.0, -1.0]},
+                            {"xyz_mm": [-12.0, 255.0, -1.0]},
+                            {"xyz_mm": [12.0, 255.0, -1.0]},
+                            {"xyz_mm": [40.0, 255.0, -1.0]},
+                            {"xyz_mm": [70.0, 255.0, -1.0]},
+                            {"xyz_mm": [100.0, 255.0, -1.0]}
+                        ]
+                    ]
+                }
+            }
+        });
+        let depth = SurveyDepth::from_live_terrain(&terrain);
+        assert_eq!(depth.nearest_low_mm, Some(242));
+        let ft = depth.floor_transition.expect("expected floor transition");
+        assert_eq!(ft["status"], "far_drop_or_specular");
+        assert_eq!(ft["tilt_untrusted"], false);
+        assert!(
+            ft["note"].as_str().unwrap().contains("15-21 cm"),
+            "expected actual r06 near-row cm in note, got: {}",
+            ft["note"]
+        );
+    }
+
+    #[tokio::test]
+    async fn wide_camera_profile_defaults_survey_from_here_to_4_stops_90_deg() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let img = image::RgbImage::from_pixel(64, 36, image::Rgb([30, 60, 90]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let jpeg = std::sync::Arc::new(jpeg);
+
+        tokio::spawn(async move {
+            let mut heading = 0.0_f64;
+            let mut step_id = 0_u64;
+            let mut seq = 1_u64;
+            for _ in 0..80 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /status ") {
+                    let body = json!({
+                        "hardware": {
+                            "camera": {
+                                "mount": "fixed",
+                                "profile_label": "r06-wide-25",
+                                "horizontal_fov_deg": 102.0,
+                                "vertical_fov_deg": 67.0,
+                                "pose": {"forward_mm": 98.9, "right_mm": 0.0, "height_mm": 124.6, "pitch_deg": -25.0},
+                                "projection_calibrated": false
+                            },
+                            "front_depth": {"enabled": false}
+                        },
+                        "power": {"tether_state": "disconnected", "charging_estimate": "discharging", "v_volts": 11.8},
+                        "world": {"pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": heading}},
+                        "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 0.85, "forward_coverage_ok": true, "reflex_veto": false}}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /snapshot.jpg") {
+                    seq += 1;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nX-Frame-Seq: {seq}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        jpeg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&jpeg).await;
+                } else if first_line.starts_with("GET /lidar/sectors") {
+                    let body = json!({"sectors": []}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("POST /step ") {
+                    step_id += 1;
+                    heading = (heading + 90.0).rem_euclid(360.0);
+                    let body = json!({"ok": true, "step_id": step_id}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /motion ") {
+                    let body = json!({
+                        "mode": "idle",
+                        "last_step": {
+                            "step_id": step_id,
+                            "move_spec": "pivot:90.0",
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 90.0
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = json!({"ok": true}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-wide-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Live {
+                base_url: format!("http://{addr}"),
+            },
+            true,
+            dir.join("mouse-notes.md"),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"include_depth": false, "return_to_start": false}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, .. } => {
+                assert_eq!(
+                    result["stops_requested"], 4,
+                    "wide 102° camera should default to 4x90° stops: {result}"
+                );
+                assert_eq!(result["stops_completed"], 4);
+                assert_eq!(result["step_angle_deg"], 90.0);
+                assert_eq!(result["completed_full_circle"], true);
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

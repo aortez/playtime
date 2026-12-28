@@ -122,6 +122,7 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         pose: m.pose,
         pan_deg: None,
         camera_fov_deg: None,
+        camera_fov_calibrated: false,
         min_x_m: g.min_x_m,
         min_y_m: g.min_y_m,
         cell_m: g.cell_m,
@@ -640,8 +641,9 @@ impl MouseWorkspace {
         let mut map = self.get_scene(deadline, cancel.clone()).await?;
         map.sightings = self.views.map_sightlines(32);
         if self.sim.is_none() {
-            // The live map is valid independently of gimbal telemetry. Only show
-            // reported optics when explicitly calibrated, never invent a lens cone.
+            // The live map is valid independently of gimbal telemetry. Only draw a
+            // lens cone when `moused` explicitly reports an optical FOV (marking it
+            // approximate unless `projection_calibrated` is true); never invent one.
             map.pan_deg = body["gimbal_pan_deg"].as_f64();
             if body["projection_calibrated"] == true
                 && let Some(fov) = body["horizontal_fov_deg"]
@@ -649,6 +651,16 @@ impl MouseWorkspace {
                     .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
             {
                 map.camera_fov_deg = Some(fov);
+                map.camera_fov_calibrated = true;
+                if map.pan_deg.is_none() {
+                    map.pan_deg = Some(0.0);
+                }
+            } else if let Some(fov) = body["camera_profile"]["horizontal_fov_deg"]
+                .as_f64()
+                .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+            {
+                map.camera_fov_deg = Some(fov);
+                map.camera_fov_calibrated = false;
                 if map.pan_deg.is_none() {
                     map.pan_deg = Some(0.0);
                 }
