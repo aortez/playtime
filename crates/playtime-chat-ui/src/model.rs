@@ -35,6 +35,12 @@ pub struct ChatConfigView {
     pub motion_mode: Option<MotionMode>,
     pub spacewars_authority: Option<SpacewarsAuthority>,
     pub emergency_stop_available: bool,
+    pub emergency_stop_label: String,
+    pub emergency_stop_tooltip: String,
+    pub armed_mode_label: String,
+    pub armed_mode_tooltip: String,
+    pub readonly_mode_tooltip: String,
+    pub rover_hardware_controls_available: bool,
     pub notes_available: bool,
     pub notes_filename: Option<String>,
     pub memory_available: bool,
@@ -59,6 +65,16 @@ impl Default for ChatConfigView {
             motion_mode: None,
             spacewars_authority: None,
             emergency_stop_available: false,
+            emergency_stop_label: "STOP Rover".into(),
+            emergency_stop_tooltip: "Immediately send POST /stop to Mouse".into(),
+            armed_mode_label: "Motion armed".into(),
+            armed_mode_tooltip:
+                "Autonomous bounded motion is armed for this chat. Click to disarm back to Read-only."
+                    .into(),
+            readonly_mode_tooltip:
+                "Click to arm autonomous bounded motion for the next turn in this chat (--allow-motion)."
+                    .into(),
+            rover_hardware_controls_available: false,
             notes_available: false,
             notes_filename: None,
             memory_available: false,
