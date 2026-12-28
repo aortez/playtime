@@ -51,6 +51,8 @@ pub enum ChatCommand {
         card_id: String,
     },
     EmergencyStopRover,
+    ConfirmRoverUnplugged,
+    ClearRoverPins,
     SaveNotes {
         session_id: String,
         content: String,
@@ -155,6 +157,7 @@ pub enum ChatEvent {
     MemoryUpdated(MemorySnapshot),
     JournalUpdated(JournalSnapshot),
     MissionUpdated(MissionSnapshot),
+    RoverTetherState(Option<String>),
     Error(Option<String>),
 }
 
@@ -206,6 +209,7 @@ pub struct ChatPanel {
     behavior_max_stops: u32,
     behavior_return_home: bool,
     mission: MissionSnapshot,
+    rover_tether_state: Option<String>,
 }
 
 impl Default for ChatPanel {
@@ -259,6 +263,7 @@ impl ChatPanel {
             behavior_max_stops: 4,
             behavior_return_home: true,
             mission: MissionSnapshot::default(),
+            rover_tether_state: None,
         }
     }
 
@@ -341,6 +346,14 @@ impl ChatPanel {
                     self.journal_open = false;
                     self.journal = JournalSnapshot::default();
                     self.mission = MissionSnapshot::default();
+                    self.rover_tether_state = None;
+                }
+                if let Some(tether) = turns
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.telemetry.as_ref()?.tether_state.as_ref())
+                {
+                    self.rover_tether_state = Some(tether.clone());
                 }
                 self.selected_session = Some(session_id);
                 self.turns = turns;
@@ -370,6 +383,13 @@ impl ChatPanel {
                 if let Some(ctx) = context {
                     self.context = Some(ctx);
                 }
+                if let Some(tether) = turn
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.tether_state.as_ref())
+                {
+                    self.rover_tether_state = Some(tether.clone());
+                }
                 upsert_turn(&mut self.turns, turn);
             }
             ChatEvent::TurnFinished {
@@ -385,6 +405,13 @@ impl ChatPanel {
                     self.needs_recovery = turn.needs_recovery;
                     if let Some(ctx) = context {
                         self.context = Some(ctx);
+                    }
+                    if let Some(tether) = turn
+                        .telemetry
+                        .as_ref()
+                        .and_then(|t| t.tether_state.as_ref())
+                    {
+                        self.rover_tether_state = Some(tether.clone());
                     }
                     upsert_turn(&mut self.turns, turn);
                 }
@@ -443,6 +470,9 @@ impl ChatPanel {
                 {
                     self.mission = snapshot;
                 }
+            }
+            ChatEvent::RoverTetherState(state) => {
+                self.rover_tether_state = state;
             }
             ChatEvent::Error(err) => {
                 self.error = err;
@@ -680,14 +710,59 @@ impl ChatPanel {
                 let b_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
                     .fill(bg)
                     .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                    if ui
+                        .add(b_btn)
+                        .on_hover_text(
+                            "Launch triggered autonomous behaviors (Explorer, Return Home)",
+                        )
+                        .clicked()
+                    {
+                        self.behaviors_open = !self.behaviors_open;
+                    }
+            }
+            if self.config.emergency_stop_available {
+                let unplugged = self.rover_tether_state.as_deref() == Some("disconnected");
+                let (t_label, t_fg, t_bg, t_tip) = if unplugged {
+                    (
+                        "Unplugged",
+                        theme.emerald,
+                        theme.tint_emerald,
+                        "Mouse tether is confirmed disconnected. Click to re-confirm via POST /tether.",
+                    )
+                } else {
+                    (
+                        "Confirm Unplugged",
+                        theme.amber,
+                        theme.tint_amber,
+                        "Confirm AC power cord is unplugged (sends POST /tether {\"state\":\"disconnected\"} to Mouse).",
+                    )
+                };
+                let tether_btn = egui::Button::new(RichText::new(t_label).small().strong().color(t_fg))
+                    .fill(t_bg)
+                    .stroke(Stroke::new(1.0, t_fg.linear_multiply(0.6)));
                 if ui
-                    .add(b_btn)
+                    .add_enabled(controls, tether_btn)
+                    .on_hover_text(t_tip)
+                    .clicked()
+                {
+                    commands.push(ChatCommand::ConfirmRoverUnplugged);
+                }
+                let clear_btn = egui::Button::new(
+                    RichText::new("Clear Pins")
+                        .small()
+                        .strong()
+                        .color(theme.ink_secondary),
+                )
+                .fill(theme.tint_neutral)
+                .stroke(Stroke::new(1.0, theme.ink_secondary.linear_multiply(0.45)));
+                if ui
+                    .add_enabled(controls && self.active_turn.is_none(), clear_btn)
                     .on_hover_text(
-                        "Launch triggered autonomous behaviors (Explorer, Return Home)",
+                        "Clear all saved landmark and keep-out pins on Mouse (DELETE /landmarks?all=1).",
                     )
                     .clicked()
                 {
-                    self.behaviors_open = !self.behaviors_open;
+                    commands.push(ChatCommand::ClearRoverPins);
                 }
             }
             let media_count: usize = self.turns.iter().map(|t| t.images.len()).sum();
@@ -1181,6 +1256,26 @@ impl ChatPanel {
                                     commands.push(ChatCommand::ResumeBehavior {
                                         session_id: sid.to_owned(),
                                     });
+                                }
+                                if self.config.emergency_stop_available
+                                    && self.rover_tether_state.as_deref() != Some("disconnected")
+                                    && self.mission.last_note.as_deref().is_some_and(|n| {
+                                        n.contains("Confirm Unplugged") || n.contains("tether")
+                                    })
+                                    && ui
+                                        .add_enabled(
+                                            controls,
+                                            egui::Button::new(
+                                                RichText::new("Unplug OK").color(theme.amber),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(
+                                            "Confirm AC cord is unplugged (POST /tether disconnected)",
+                                        )
+                                        .clicked()
+                                {
+                                    commands.push(ChatCommand::ConfirmRoverUnplugged);
                                 }
                             }
                             MissionStatus::Completed
@@ -2720,6 +2815,49 @@ mod tests {
                 .dispatched
                 .contains(&ChatCommand::EmergencyStopRover)
         );
+    }
+
+    #[test]
+    fn panel_mouse_controls_dispatch_confirm_unplugged_and_clear_pins() {
+        let mut panel = ChatPanel::new(ChatConfigView {
+            title: "Mouse Chat".into(),
+            motion_mode: Some(MotionMode::Armed),
+            emergency_stop_available: true,
+            ..Default::default()
+        });
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(640.0, 480.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+
+        assert!(harness.query_by_label("Confirm Unplugged").is_some());
+        assert!(harness.query_by_label("Clear Pins").is_some());
+        harness.get_by_label("Confirm Unplugged").click();
+        harness.run();
+        harness.get_by_label("Clear Pins").click();
+        harness.run();
+        drop(harness);
+
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::ConfirmRoverUnplugged)
+        );
+        assert!(backend.dispatched.contains(&ChatCommand::ClearRoverPins));
+
+        // Once backend reports tether disconnected, button transitions to "Unplugged".
+        panel.apply_event(ChatEvent::RoverTetherState(Some("disconnected".into())));
+        let mut harness2 = Harness::builder()
+            .with_size(egui::vec2(640.0, 480.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness2.run();
+        assert!(harness2.query_by_label("Unplugged").is_some());
+        assert!(harness2.query_by_label("Confirm Unplugged").is_none());
     }
 
     #[test]
