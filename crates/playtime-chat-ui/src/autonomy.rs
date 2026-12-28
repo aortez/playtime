@@ -461,7 +461,7 @@ impl MissionState {
                     "[Autonomous Explorer · {stop_id} ({stop_index}/{}) · Phase 1/3: Observe & Map]\n\
                      1. Call `get_map_image` to check vitals, pose, and viewpoints.\n\
                      2. {motion_hint}\n\
-                     3. Pin notable objects with `record_landmark(view_id=\"latest\", low_obstacle=false)` so they stay recallable. ONLY set `low_obstacle=true` for real below-LiDAR obstacles or cliff drops—never for traversable carpet/floor transitions or ToF `step_up_ahead` lips.\n\
+                     3. Pin notable objects with `record_landmark(view_id=\"latest\", low_obstacle=false)` (pass map-frame `world_heading_deg`+`range_m` from a survey stop's `heading_deg`, or body-relative `bearing_deg`+`range_m`) so they stay recallable. ONLY set `low_obstacle=true` for real below-LiDAR obstacles or cliff drops—never for traversable carpet/floor transitions or ToF `step_up_ahead` lips.\n\
                      4. Reply concisely with your pose, what you observed in each direction, hazards/floor edges, and 1–3 promising unvisited directions to explore next. Do not draw diagrams yet (that's the next phase).",
                     self.config.max_stops
                 )

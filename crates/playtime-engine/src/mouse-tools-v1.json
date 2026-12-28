@@ -194,7 +194,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), or (bearing_deg,range_m); low_obstacle=keep-out.",
+      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), body-relative (bearing_deg,range_m), or map-frame (world_heading_deg,range_m); low_obstacle=keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -237,6 +237,11 @@
             "type": "number",
             "minimum": -180,
             "maximum": 180
+          },
+          "world_heading_deg": {
+            "type": "number",
+            "minimum": -360,
+            "maximum": 360
           },
           "range_m": {
             "type": "number",
@@ -297,7 +302,7 @@
     "type": "function",
     "function": {
       "name": "navigate_to_viewpoint",
-      "description": "Drive to viewpoint by id+revision from get_map_image.",
+      "description": "Drive to viewpoint by id+revision from get_map_image (routes >1.2m step a safe prefix with truncated=true).",
       "parameters": {
         "type": "object",
         "properties": {

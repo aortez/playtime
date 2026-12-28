@@ -2224,6 +2224,7 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
 
     // Dry-run preview of target="start" + custom landmark kind + live retrace with leg-2 obstacle veto.
     let mid_pose = json!({"x_m": 0.15, "y_m": 1.50, "heading_deg": 270.0});
+    let veto_pose = json!({"x_m": 0.0, "y_m": 1.35, "heading_deg": 180.0});
     let (mut ws, server) = fixture(vec![
         // 1) goto {target: "start", dry_run: true}
         map_reply(end_pose.clone()),
@@ -2232,7 +2233,7 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
         map_reply(end_pose.clone()),
         views_reply(end_pose.clone()),
         reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "green_totoro", "kind": "plushie"}})),
-        // 3) live goto {target: "start"}: initial scene, leg 1 vitals+scene+path+motion+after_scene, leg 2 vitals+scene+path+veto
+        // 3) live goto {target: "start"}: initial scene, leg 1 vitals+scene+path+motion+after_scene, leg 2 vitals+scene+path+veto+after_scene
         map_reply(end_pose.clone()),
         views_reply(end_pose.clone()),
         status(),
@@ -2247,6 +2248,8 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
         views_reply(mid_pose.clone()),
         reply("POST /path", json!({"ok": true, "step_id": 52})),
         reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 52, "stop_reason": "obstacle_veto", "settled_at_rest": true, "travel_cm": 15.0}})),
+        map_reply(veto_pose.clone()),
+        views_reply(veto_pose.clone()),
     ])
     .await;
 
@@ -2274,6 +2277,15 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
     assert_eq!(exec["arrived"], false);
     assert_eq!(exec["legs_completed"], 1);
     assert_eq!(exec["aborted_reason"], "obstacle_veto");
+    assert!(
+        (exec["pose"]["x_m"].as_f64().unwrap() - 0.0).abs() < 1e-6
+            && (exec["pose"]["y_m"].as_f64().unwrap() - 1.35).abs() < 1e-6,
+        "aborted retrace must refresh pose after leg 2 veto: {exec}"
+    );
+    assert!(
+        (exec["remaining_m"].as_f64().unwrap() - 1.35).abs() < 0.01,
+        "remaining_m must reflect post-abort pose: {exec}"
+    );
 
     let posted = server.await.unwrap();
     assert_eq!(posted[0]["kind"], "plushie");
@@ -3150,4 +3162,197 @@ async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_
     );
     m_srv.await.unwrap();
     let _ = fs::remove_dir_all(&m_dir);
+}
+
+#[tokio::test]
+async fn retrace_loop_pruning_world_heading_landmarks_and_far_viewpoint_truncation() {
+    // 1. Out-and-back loop trail returning close to start:
+    //    (0,0) -> (-0.50, 0.15) -> (-1.00, 0.30) -> (-0.70, 0.36) -> (-0.37, 0.28)
+    let loop_trail = json!([
+        {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+        {"x_m": -0.20, "y_m": 0.06, "heading_deg": 280.0},
+        {"x_m": -0.45, "y_m": 0.13, "heading_deg": 280.0},
+        {"x_m": -0.75, "y_m": 0.22, "heading_deg": 280.0},
+        {"x_m": -1.00, "y_m": 0.30, "heading_deg": 247.0},
+        {"x_m": -0.80, "y_m": 0.35, "heading_deg": 67.0},
+        {"x_m": -0.55, "y_m": 0.35, "heading_deg": 67.0},
+        {"x_m": -0.37, "y_m": 0.34, "heading_deg": 45.0}
+    ]);
+    // 40x40 grid at 0.10 m covering [-2.0, 2.0) x [-2.0, 2.0)
+    let free_cells = ".".repeat(40 * 40);
+    // Add an occupied wall across y in [0.18..0.28], x in [-0.70..0.10] blocking direct return
+    // (including a tight 0.17 m gap between (-0.37, 0.28) and (-0.45, 0.13) across the wall).
+    let mut walled_bytes = vec![b'.'; 40 * 40];
+    for c in 13..=21 {
+        walled_bytes[22 * 40 + c] = b'#';
+    }
+    let walled_cells = String::from_utf8(walled_bytes).unwrap();
+    let end_pose = json!({"x_m": -0.37, "y_m": 0.34, "heading_deg": 45.0});
+    let stop2_pose = json!({"x_m": -1.012, "y_m": 0.299, "heading_deg": 247.4});
+    let origin_pose = json!({"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0});
+    let far_vp = json!({
+        "id": "A",
+        "pose": {"x_m": 0.0, "y_m": 1.45, "heading_deg": 0.0},
+        "path_world": [[0.0, 0.0], [0.0, 0.02], [0.0, 0.60], [0.0, 1.45]],
+        "predicted_unknown_m2": 1.25
+    });
+
+    let make_map = |rev: u64, pose: Value, cells: &str, trail: Value| {
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": rev,
+                "pose": pose,
+                "trail": trail,
+                "grid": {"cols": 40, "rows": 40, "min_x_m": -2.0, "min_y_m": -2.0, "cell_m": 0.1, "cells": cells},
+                "landmarks": []
+            }),
+        )
+    };
+    let make_views = |rev: u64, pose: Value, vps: Value| {
+        reply(
+            "GET /viewpoints",
+            json!({"revision": rev, "pose": pose, "viewpoints": vps}),
+        )
+    };
+
+    let (mut ws, server) = fixture(vec![
+        // (1) Free-space loop shortcut preview -> 1 short leg directly to (0,0)
+        make_map(10, end_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(10, end_pose.clone(), json!([])),
+        // (2) Walled loop preview -> refuses to cut through '#' wall, stays longer than direct 0.46 m
+        make_map(11, end_pose.clone(), &walled_cells, loop_trail.clone()),
+        make_views(11, end_pose.clone(), json!([])),
+        // (3) record_landmark via world_heading_deg vs bearing_deg at heading 247.4°
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "rear_world"}})),
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "rear_rel"}})),
+        // Validation errors (fetch map first)
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        // (4) Far viewpoint (> 1.2 m) offered as truncated=true, route_available=true, then executed
+        status(),
+        make_map(20, origin_pose.clone(), &free_cells, json!([])),
+        make_views(20, origin_pose.clone(), json!([far_vp.clone()])),
+        reply("GET /lidar/sectors", json!({"scan_age_ms": 15, "sectors": [{"bearing_deg": 0, "min_m": 2.0, "masked": false}]})),
+        make_map(20, origin_pose.clone(), &free_cells, json!([])),
+        make_views(20, origin_pose.clone(), json!([far_vp])),
+        status(),
+        reply("POST /path", json!({"ok": true, "step_id": 88})),
+        reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 88, "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 118.0}})),
+    ])
+    .await;
+
+    // 1a) Free-space loop shortcut collapses ~2.0 m out-and-back down to ~0.46 m in 1 leg.
+    let free_preview = call(&mut ws, "goto", json!({"target": "start", "dry_run": true})).await;
+    assert_eq!(free_preview["ok"], true, "{free_preview}");
+    assert_eq!(free_preview["legs_planned"], 1, "{free_preview}");
+    assert!(
+        free_preview["total_length_m"].as_f64().unwrap() < 0.55,
+        "expected free-space loop shortcut to avoid out-and-back detour: {free_preview}"
+    );
+
+    // 1b) Wall separating current pose from start prevents cutting through the wall.
+    let wall_preview = call(&mut ws, "goto", json!({"target": "start", "dry_run": true})).await;
+    assert_eq!(wall_preview["ok"], true, "{wall_preview}");
+    assert!(
+        wall_preview["total_length_m"].as_f64().unwrap() > 0.90,
+        "occupied wall must prevent straight shortcut across the wall: {wall_preview}"
+    );
+
+    // 2) world_heading_deg=67.4 at pose heading=247.4° matches bearing_deg=180.0° (+180° rear).
+    let pin_world = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "rear_world", "world_heading_deg": 67.4, "range_m": 0.8, "radius_m": 0.2, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(pin_world["ok"], true, "{pin_world}");
+    assert!(
+        (pin_world["resolved_from_pose"]["world_heading_deg"]
+            .as_f64()
+            .unwrap()
+            - 67.4)
+            .abs()
+            < 0.2,
+        "{pin_world}"
+    );
+    assert!(
+        pin_world["resolved_from_pose"]["bearing_deg"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 179.5,
+        "{pin_world}"
+    );
+
+    let pin_rel = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "rear_rel", "bearing_deg": 180.0, "range_m": 0.8, "radius_m": 0.2, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(pin_rel["ok"], true, "{pin_rel}");
+
+    // Conflicting heading + bearing and range_m-only must fail cleanly.
+    let bad_both = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "bad1", "bearing_deg": 0.0, "world_heading_deg": 90.0, "range_m": 0.5, "radius_m": 0.1, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(bad_both["ok"], false, "{bad_both}");
+    let bad_range = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "bad2", "range_m": 0.5, "radius_m": 0.1, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(bad_range["ok"], false, "{bad_range}");
+
+    // 3) Far viewpoint (1.45 m) is offered as route_available=true with truncated=true and drives a <= 1.18 m prefix.
+    let map_res = call(&mut ws, "get_map_image", json!({})).await;
+    let vp_a = &map_res["space"]["viewpoints"][0];
+    assert_eq!(vp_a["id"], "A", "{vp_a}");
+    assert_eq!(vp_a["route_available"], true, "{vp_a}");
+    assert_eq!(vp_a["truncated"], true, "{vp_a}");
+    assert!(vp_a["route_error"].is_null(), "{vp_a}");
+
+    let nav_res = call(
+        &mut ws,
+        "navigate_to_viewpoint",
+        json!({"id": "A", "revision": 20}),
+    )
+    .await;
+    assert_eq!(nav_res["ok"], true, "{nav_res}");
+    assert_eq!(nav_res["truncated"], true, "{nav_res}");
+    assert_eq!(nav_res["partial_segment"], true, "{nav_res}");
+    assert_eq!(nav_res["destination_reached"], false, "{nav_res}");
+
+    let posted = server.await.unwrap();
+    // posted[0] = rear_world, posted[1] = rear_rel, posted[2] = /path waypoints
+    assert!(
+        (posted[0]["x_m"].as_f64().unwrap() - posted[1]["x_m"].as_f64().unwrap()).abs() < 1e-6
+            && (posted[0]["y_m"].as_f64().unwrap() - posted[1]["y_m"].as_f64().unwrap()).abs()
+                < 1e-6,
+        "world_heading_deg=67.4 and bearing_deg=180 at heading 247.4 must match: {} vs {}",
+        posted[0],
+        posted[1]
+    );
+    let wps = posted[2]["waypoints"].as_array().unwrap();
+    assert!(!wps.is_empty(), "{posted:?}");
+    let last_wp = wps.last().unwrap();
+    let rad = last_wp["dx_m"]
+        .as_f64()
+        .unwrap()
+        .hypot(last_wp["dy_m"].as_f64().unwrap());
+    assert!(
+        (1.15..=1.20).contains(&rad),
+        "truncated viewpoint path should step ~1.18 m toward 1.45 m goal, got {rad}: {wps:?}"
+    );
 }
