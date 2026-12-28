@@ -2972,14 +2972,26 @@ async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_
     ])
     .await;
 
-    let too_far = call(&mut ws, "step", json!({"kind": "reverse", "distance_m": 0.25})).await;
+    let too_far = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.25}),
+    )
+    .await;
     assert_eq!(too_far["ok"], false, "{too_far}");
 
-    let ok = call(&mut ws, "step", json!({"kind": "reverse", "distance_m": 0.15})).await;
+    let ok = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
     assert_eq!(ok["ok"], true, "{ok}");
     let bodies = server.await.unwrap();
     assert!(
-        bodies.iter().any(|b| b["move"].as_str() == Some("reverse:0.150")),
+        bodies
+            .iter()
+            .any(|b| b["move"].as_str() == Some("reverse:0.150")),
         "expected reverse:0.150 in {bodies:?}"
     );
 
@@ -3000,7 +3012,12 @@ async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_
     .unwrap();
     let start_y = sim_ws.sim.as_ref().unwrap().pose.position.y_m;
     let start_h = sim_ws.sim.as_ref().unwrap().pose.heading_deg;
-    let rev = call(&mut sim_ws, "step", json!({"kind": "reverse", "distance_m": 0.15})).await;
+    let rev = call(
+        &mut sim_ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
     assert_eq!(rev["ok"], true, "{rev}");
     assert_eq!(rev["move"], "reverse:0.150");
     let after = sim_ws.sim.as_ref().unwrap().pose;

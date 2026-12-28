@@ -1717,7 +1717,9 @@ impl MouseWorkspace {
                 format!("pivot:{angle:.1}")
             }
             _ => {
-                return Ok(json!({"ok": false, "error": "kind must be 'forward', 'reverse', or 'pivot'"}));
+                return Ok(
+                    json!({"ok": false, "error": "kind must be 'forward', 'reverse', or 'pivot'"}),
+                );
             }
         };
 

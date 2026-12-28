@@ -1338,7 +1338,8 @@ impl MouseWorkspace {
         if let Some(vid) = view_id {
             result["view_id"] = json!(vid);
         }
-        if net_drift_m >= SURVEY_HIGH_DRIFT_WARN_M || max_excursion_m >= SURVEY_HIGH_EXCURSION_WARN_M
+        if net_drift_m >= SURVEY_HIGH_DRIFT_WARN_M
+            || max_excursion_m >= SURVEY_HIGH_EXCURSION_WARN_M
         {
             result["drift_warning"] = json!(format!(
                 "High pivot drift ({:.1} cm net, {:.1} cm max excursion) — in-place turns shifted the chassis; refresh get_map_image and check flank clearance before pivoting again.",

@@ -1080,7 +1080,10 @@ fn extract_turn_observations(turn: &ChatTurn) -> TurnObservations {
                     || detail.contains("\"kind\":\"pivot\"")
                     || detail.contains("\"move\": \"pivot:")
                     || detail.contains("\"move_spec\": \"pivot:"));
-            if !is_pivot && !detail.contains("\"dry_run\": true") && !detail.contains("\"vetoed\": true") {
+            if !is_pivot
+                && !detail.contains("\"dry_run\": true")
+                && !detail.contains("\"vetoed\": true")
+            {
                 obs.motion_succeeded = true;
             }
         }
