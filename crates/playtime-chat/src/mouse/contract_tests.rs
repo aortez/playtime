@@ -2751,6 +2751,16 @@ async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov
             }),
         )
     };
+    let approx_profile_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","profile_label":"r06-wide-25","projection_calibrated":false,"horizontal_fov_deg":102.0,"vertical_fov_deg":67.0,"pose":{"pitch_deg":-25.0}}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
 
     let mut script = vec![
         // 1) look -> records v1
@@ -2761,13 +2771,17 @@ async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov
     // 2) record_landmark(view_id="latest")
     script.extend(snapshot(1, 0.5));
     script.push(reply("POST /landmarks", json!({"ok":true})));
-    // 3) get_map_image uncalibrated -> recent_views + sightlines, approx_horizontal_fov_deg == null
+    // 3) get_map_image uncalibrated (no profile) -> approx_horizontal_fov_deg == null
     script.push(uncal_status());
     script.extend(snapshot(2, 0.5));
     script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
     // 4) get_map_image calibrated -> approx_horizontal_fov_deg == 118.0, camera_pan_deg == 0.0
     script.push(cal_status());
     script.extend(snapshot(3, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+    // 5) get_map_image with nominal camera_profile (projection_calibrated=false, HFOV=102) -> approx_horizontal_fov_deg == 102.0
+    script.push(approx_profile_status());
+    script.extend(snapshot(4, 0.5));
     script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
 
     let (mut ws, server) = fixture(script).await;
@@ -2805,6 +2819,15 @@ async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov
     let map_cal = call(&mut ws, "get_map_image", json!({})).await;
     assert_eq!(map_cal["space"]["approx_horizontal_fov_deg"], 118.0);
     assert_eq!(map_cal["space"]["camera_pan_deg"], 0.0);
+
+    let map_approx = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map_approx["space"]["approx_horizontal_fov_deg"], 102.0);
+    assert_eq!(map_approx["space"]["camera_pan_deg"], 0.0);
+    assert_eq!(map_approx["body"]["camera_profile"]["label"], "r06-wide-25");
+    assert_eq!(
+        map_approx["body"]["camera_profile"]["projection_calibrated"],
+        false
+    );
 
     server.await.unwrap();
 

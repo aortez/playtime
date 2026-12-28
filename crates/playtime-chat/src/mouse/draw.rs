@@ -255,7 +255,7 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             pixels[i..i + 4].copy_from_slice(&color);
         }
     }
-    // Draw the optical fan only when the geometry is known.
+    // Draw the optical fan only when the geometry is reported.
     if let Some((pan, fov)) = map.pan_deg.zip(map.camera_fov_deg) {
         let half = fov as f32 / 2.;
         let pan = pan as f32;
@@ -268,7 +268,8 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
                 length,
             ));
         }
-        c.polygon(&fan, [248, 186, 57, 66]);
+        let fill_alpha = if map.camera_fov_calibrated { 66 } else { 42 };
+        c.polygon(&fan, [248, 186, 57, fill_alpha]);
         for a in [pan - half, pan + half] {
             c.line(CENTER, offset(CENTER, a, length), 2., AMBER);
         }
@@ -357,7 +358,13 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         112.,
         17.,
         &match map.pan_deg.zip(map.camera_fov_deg) {
-            Some((pan, fov)) => format!("Pan {pan:+.0}°  FOV {fov:.0}°"),
+            Some((pan, fov)) if map.camera_fov_calibrated => {
+                format!("Pan {pan:+.0}°  FOV {fov:.0}°")
+            }
+            Some((pan, fov)) if pan.abs() >= 0.5 => {
+                format!("Pan {pan:+.0}°  ~FOV {fov:.0}°")
+            }
+            Some((_, fov)) => format!("Approx FOV {fov:.0}°"),
             None if !map.sightings.is_empty() => {
                 format!("Uncalibrated · {} views", map.sightings.len())
             }
@@ -475,6 +482,7 @@ mod projection_tests {
             cells: vec![FREE; 4],
             pan_deg: Some(0.),
             camera_fov_deg: Some(60.),
+            camera_fov_calibrated: true,
             trail: vec![],
             trail_headings_deg: vec![],
             trail_saved_to_disk: false,

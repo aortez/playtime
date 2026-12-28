@@ -450,9 +450,9 @@ impl MissionState {
                 let stop_id = format!("stop_{stop_index:02}");
                 let motion_hint = if motion_mode == MotionMode::Armed {
                     if *stop_index == 1 {
-                        "If untethered and motion_armed, run `survey_from_here` (6 stops, full 360°) to document the surroundings (OLED will show your live compass automatically)."
+                        "If untethered and motion_armed, run `survey_from_here` (full 360°; omit `stops` so it auto-picks 4×90° on wide lenses or 6×60° on standard) to document the surroundings (OLED will show your live compass automatically)."
                     } else {
-                        "If untethered and motion_armed, run a quick `survey_from_here` (e.g. `angles_deg: [-60, 0, 60]` or full 6 stops if this is a brand-new space) to document this new vantage point."
+                        "If untethered and motion_armed, run a quick `survey_from_here` (e.g. sector `angles_deg: [-60, 0, 60]`, or omit `stops` for a full 360° sweep in a brand-new space) to document this new vantage point."
                     }
                 } else {
                     "Motion is currently Read-only: DO NOT drive wheels; call `look` and `get_vitals(include_terrain=true)` to inspect from here."

@@ -132,6 +132,8 @@ pub struct SpatialMap {
     pub cells: Vec<u8>,
     pub pan_deg: Option<f64>,
     pub camera_fov_deg: Option<f64>,
+    #[serde(default)]
+    pub camera_fov_calibrated: bool,
     pub trail: Vec<Point>,
     #[serde(default)]
     pub trail_headings_deg: Vec<Option<f64>>,

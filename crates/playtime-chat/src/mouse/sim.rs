@@ -353,6 +353,7 @@ impl SimState {
             cells: self.cells.clone(),
             pan_deg: Some(self.pan_deg),
             camera_fov_deg: Some(FOV),
+            camera_fov_calibrated: true,
             trail: self.trail.clone(),
             trail_headings_deg: Vec::new(),
             trail_saved_to_disk: false,
