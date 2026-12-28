@@ -17,6 +17,7 @@ use egui::{
     Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// User intent emitted by [`ChatPanel`] to its [`ChatBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub enum ChatCommand {
     EmergencyStopRover,
     ConfirmRoverUnplugged,
     ClearRoverPins,
+    PowerOffRover,
     SaveNotes {
         session_id: String,
         content: String,
@@ -210,6 +212,7 @@ pub struct ChatPanel {
     behavior_return_home: bool,
     mission: MissionSnapshot,
     rover_tether_state: Option<String>,
+    poweroff_confirm_until: Option<Instant>,
 }
 
 impl Default for ChatPanel {
@@ -264,6 +267,7 @@ impl ChatPanel {
             behavior_return_home: true,
             mission: MissionSnapshot::default(),
             rover_tether_state: None,
+            poweroff_confirm_until: None,
         }
     }
 
@@ -763,6 +767,64 @@ impl ChatPanel {
                     .clicked()
                 {
                     commands.push(ChatCommand::ClearRoverPins);
+                }
+                let now = Instant::now();
+                let poweroff_armed = match self.poweroff_confirm_until {
+                    Some(until) if now < until => true,
+                    Some(_) => {
+                        self.poweroff_confirm_until = None;
+                        false
+                    }
+                    None => false,
+                };
+                if poweroff_armed {
+                    if let Some(until) = self.poweroff_confirm_until {
+                        ui.ctx()
+                            .request_repaint_after(until.saturating_duration_since(now));
+                    }
+                    let confirm_off = egui::Button::new(
+                        RichText::new("Confirm Off")
+                            .small()
+                            .strong()
+                            .color(theme.coral),
+                    )
+                    .fill(theme.tint_coral)
+                    .stroke(Stroke::new(1.0, theme.coral.linear_multiply(0.8)));
+                    if ui
+                        .add(confirm_off)
+                        .on_hover_text(
+                            "Send POST /shutdown {\"confirm\":true} to cleanly halt the Pi. Wait ~10s (solid red LED) before flipping the main switch.",
+                        )
+                        .clicked()
+                    {
+                        self.poweroff_confirm_until = None;
+                        commands.push(ChatCommand::PowerOffRover);
+                    }
+                    if ui
+                        .small_button("Cancel")
+                        .on_hover_text("Cancel power off")
+                        .clicked()
+                    {
+                        self.poweroff_confirm_until = None;
+                    }
+                } else {
+                    let off_btn = egui::Button::new(
+                        RichText::new("Power Off")
+                            .small()
+                            .strong()
+                            .color(theme.coral),
+                    )
+                    .fill(theme.tint_coral)
+                    .stroke(Stroke::new(1.0, theme.coral.linear_multiply(0.45)));
+                    if ui
+                        .add_enabled(controls, off_btn)
+                        .on_hover_text(
+                            "Cleanly shut down Mouse's Raspberry Pi (POST /shutdown). Click once to arm confirmation.",
+                        )
+                        .clicked()
+                    {
+                        self.poweroff_confirm_until = Some(now + Duration::from_secs(10));
+                    }
                 }
             }
             let media_count: usize = self.turns.iter().map(|t| t.images.len()).sum();
@@ -2641,6 +2703,9 @@ fn draw_proposal_card(
                         "memory_forget" => {
                             ("Confirm & Forget", theme.coral, theme.tint_coral, true)
                         }
+                        "power_off" => {
+                            ("Confirm & Power Off", theme.coral, theme.tint_coral, false)
+                        }
                         _ => ("Confirm & Run", theme.emerald, theme.tint_emerald, false),
                     };
                     let confirm_btn =
@@ -2858,6 +2923,25 @@ mod tests {
         harness2.run();
         assert!(harness2.query_by_label("Unplugged").is_some());
         assert!(harness2.query_by_label("Confirm Unplugged").is_none());
+
+        // Power Off requires two clicks (arm -> Confirm Off) before emitting PowerOffRover.
+        assert!(harness2.query_by_label("Power Off").is_some());
+        harness2.get_by_label("Power Off").click();
+        harness2.run_steps(2);
+        assert!(harness2.query_by_label("Confirm Off").is_some());
+        drop(harness2);
+        assert!(!backend.dispatched.contains(&ChatCommand::PowerOffRover));
+
+        let mut harness3 = Harness::builder()
+            .with_size(egui::vec2(640.0, 480.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness3.run_steps(2);
+        harness3.get_by_label("Confirm Off").click();
+        harness3.run_steps(2);
+        drop(harness3);
+        assert!(backend.dispatched.contains(&ChatCommand::PowerOffRover));
     }
 
     #[test]

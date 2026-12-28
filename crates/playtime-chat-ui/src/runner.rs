@@ -252,6 +252,7 @@ enum WorkerMsg {
         confirmed: bool,
     },
     ClearPinsResult(Result<String, String>),
+    PowerOffResult(Result<String, String>),
 }
 
 /// Local `playtime-chat --json` backend implementing [`ChatBackend`].
@@ -1212,6 +1213,9 @@ impl PlaytimeRunner {
             self.push_memory_event();
             return;
         }
+        if card.action == "power_off" {
+            self.stop_active_mission_if_any(&session_id, "Powering off rover");
+        }
         card.status = ProposalStatus::Running;
         card.progress_phase = Some("Executing confirmed command…".into());
         let running_card = card.clone();
@@ -1429,6 +1433,50 @@ impl PlaytimeRunner {
             ctx.request_repaint();
         });
     }
+
+    fn trigger_power_off(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Requesting clean Pi poweroff…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let body = json!({
+                "confirm": true,
+                "reason": "operator_chat_ui",
+            });
+            let res = match http_post_json(
+                &base_url,
+                "/shutdown",
+                Some(&body),
+                Duration::from_secs(5),
+            ) {
+                Ok((code, resp)) if (200..300).contains(&code) => {
+                    let msg = serde_json::from_str::<Value>(&resp)
+                            .ok()
+                            .and_then(|v| v["message"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                "Pi shutting down — wait ~10s (solid red LED) before flipping the main switch."
+                                    .into()
+                            });
+                    Ok(msg)
+                }
+                Ok((code, resp)) => {
+                    let detail = serde_json::from_str::<Value>(&resp)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    Err(detail)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(WorkerMsg::PowerOffResult(res));
+            ctx.request_repaint();
+        });
+    }
 }
 
 impl Drop for PlaytimeRunner {
@@ -1618,6 +1666,18 @@ impl ChatBackend for PlaytimeRunner {
                             .push(ChatEvent::Error(Some(format!("Clear Pins failed: {err}"))));
                     }
                 },
+                WorkerMsg::PowerOffResult(res) => match res {
+                    Ok(msg) => {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("Power Off failed: {err}"))));
+                    }
+                },
             }
         }
         std::mem::take(&mut self.pending_events)
@@ -1710,6 +1770,12 @@ impl ChatBackend for PlaytimeRunner {
             }
             ChatCommand::ClearRoverPins => {
                 self.trigger_clear_pins(ctx);
+            }
+            ChatCommand::PowerOffRover => {
+                if let Some(sid) = self.selected_session.clone() {
+                    self.stop_active_mission_if_any(&sid, "Powering off rover");
+                }
+                self.trigger_power_off(ctx);
             }
             ChatCommand::SaveNotes {
                 session_id,
@@ -2338,6 +2404,16 @@ impl TurnStreamReducer {
                     {
                         self.turn.proposals.push(card);
                     }
+                    if tool_name.as_deref() == Some("power_off")
+                        && val["pending_confirmation"] == true
+                        && let Some(card) = build_mouse_power_off_proposal(
+                            &self.turn.id,
+                            self.turn.proposals.len() + 1,
+                            val,
+                        )
+                    {
+                        self.turn.proposals.push(card);
+                    }
                     if self.motion_mode == MotionMode::ReadOnly
                         && val["reason"].as_str() == Some("motion_disabled")
                         && let Some(name) = tool_name.as_deref()
@@ -2745,6 +2821,9 @@ fn summarize_tool_result(val: &Value) -> String {
         return truncate_chars(err, 120);
     }
     if val["pending_confirmation"] == true {
+        if val["action"].as_str() == Some("power_off") {
+            return "queued Confirm & Power Off".into();
+        }
         let key = val["key"].as_str().unwrap_or("memory");
         return match val["action"].as_str() {
             Some("remember") => format!("queued Confirm & Save: {key}"),
@@ -3036,6 +3115,39 @@ pub fn build_mouse_memory_proposal(
     }
 }
 
+/// Build an operator confirmation card for a confirm-gated `power_off` tool call.
+pub fn build_mouse_power_off_proposal(
+    turn_id: &str,
+    index: usize,
+    val: &Value,
+) -> Option<ProposalCard> {
+    let reason = val["reason"].as_str().unwrap_or("operator_request");
+    let id = format!("{turn_id}-poweroff-{index}");
+    Some(ProposalCard {
+        id,
+        action: "power_off".into(),
+        label: "Power off Mouse (clean Pi shutdown)".into(),
+        rationale: "Mouse queued a clean Raspberry Pi shutdown — confirm to execute.".into(),
+        fields: vec![("Reason".into(), reason.to_owned())],
+        effects: vec![
+            "Stops active motion, shows shutdown notice on OLED, and runs systemctl poweroff"
+                .into(),
+            "Wait ~10s until the Pi LED turns solid red before flipping the main switch".into(),
+        ],
+        status: ProposalStatus::Pending,
+        progress_phase: None,
+        error: None,
+        can_refresh: false,
+        payload: json!({
+            "endpoint": "/shutdown",
+            "body": {
+                "confirm": true,
+                "reason": reason,
+            },
+        }),
+    })
+}
+
 /// Build an operator confirmation card for a Mouse motion tool refused in
 /// read-only mode (`reason == "motion_disabled"`).
 pub fn build_mouse_motion_proposal(
@@ -3277,6 +3389,11 @@ fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String,
     let (status, resp_body) = http_post_json(base_url, endpoint, body, Duration::from_secs(60))?;
     if (200..300).contains(&status) {
         if let Ok(val) = serde_json::from_str::<Value>(&resp_body) {
+            if val["shutting_down"] == true
+                && let Some(msg) = val["message"].as_str()
+            {
+                return Ok(msg.to_owned());
+            }
             if let Some(reason) = val["stop_reason"].as_str() {
                 return Ok(format!("Done ({reason})"));
             }
@@ -5862,6 +5979,105 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert!(saw_cleared);
 
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn power_off_proposal_and_command_post_confirmed_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = std::sync::Arc::clone(&seen_bodies);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("POST /shutdown "), "{req}");
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                seen_bg.lock().unwrap().push(body.to_owned());
+                let resp_body =
+                    r#"{"ok":true,"shutting_down":true,"message":"Powering off Pi cleanly."}"#;
+                let resp = format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        // 1. Proposal built from power_off tool result executes POST /shutdown {confirm:true}.
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-off".into(),
+                prompt: "power down".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"power_off","arguments":{"reason":"done for today"}}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"pending_confirmation":true,"action":"power_off","reason":"done for today"}}}"#,
+        );
+        assert_eq!(reducer.turn.proposals.len(), 1);
+        let card = &reducer.turn.proposals[0];
+        assert_eq!(card.action, "power_off");
+        let exec_res = execute_mouse_proposal(&format!("http://{addr}"), card).unwrap();
+        assert_eq!(exec_res, "Powering off Pi cleanly.");
+
+        // 2. Direct ChatCommand::PowerOffRover also sends POST /shutdown {confirm:true}.
+        let tmp =
+            std::env::temp_dir().join(format!("playtime-chat-ui-power-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        runner.dispatch(&ctx, ChatCommand::PowerOffRover);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_banner = false;
+        while Instant::now() < deadline && !saw_banner {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::StatusBanner(Some(b)) = ev
+                    && b.contains("Powering off Pi cleanly.")
+                {
+                    saw_banner = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_banner);
+
+        srv.join().unwrap();
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let b0: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let b1: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(b0["confirm"], true);
+        assert_eq!(b0["reason"], "done for today");
+        assert_eq!(b1["confirm"], true);
+        assert_eq!(b1["reason"], "operator_chat_ui");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
