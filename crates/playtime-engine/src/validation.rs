@@ -206,6 +206,16 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("set_display lines entries must be <= 20 characters".into());
             }
         }
+        "power_off" => {
+            if let Some(reason) = arguments.get("reason") {
+                let Some(s) = reason.as_str() else {
+                    return Some("power_off reason must be a string".into());
+                };
+                if s.chars().count() > 120 || s.chars().any(char::is_control) {
+                    return Some("power_off reason must be <= 120 printable characters".into());
+                }
+            }
+        }
         "scratch_run" => {
             use playtime_protocol::scratchpad::{MAX_SCRATCH_CODE_BYTES, validate_relative_path};
             let has_code = arguments.contains_key("code");
@@ -636,6 +646,16 @@ mod tests {
             )
             .is_some()
         );
+        assert!(validate_call(&tools, "power_off", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "power_off",
+                &json!({"reason":"operator requested shutdown"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "power_off", &json!({"reason":"bad\nline"})).is_some());
 
         let scratch_tools = playtime_protocol::scratchpad::scratchpad_tool_schemas();
         assert!(

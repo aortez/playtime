@@ -194,7 +194,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), body-relative (bearing_deg,range_m), or map-frame (world_heading_deg,range_m); low_obstacle=keep-out.",
+      "description": "Pin landmark via (x_m,y_m), (dx_m,dy_m), rel (bearing_deg,range_m), or map (world_heading_deg,range_m); low_obstacle=keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -302,7 +302,7 @@
     "type": "function",
     "function": {
       "name": "navigate_to_viewpoint",
-      "description": "Drive to viewpoint by id+revision from get_map_image (routes >1.2m step a safe prefix with truncated=true).",
+      "description": "Drive to viewpoint by id+revision (routes >1.2m step safe prefix, truncated=true).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -652,6 +652,23 @@
       "parameters": {
         "type": "object",
         "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "power_off",
+      "description": "Propose clean Pi poweroff (confirm-gated).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
         "additionalProperties": false
       }
     }

@@ -1418,6 +1418,7 @@ impl MouseWorkspace {
                 }
             }
             "stop" => self.tool_stop(deadline, cancel).await.map(Outcome::Tool),
+            "power_off" => Ok(Outcome::Tool(self.tool_power_off(&request.arguments))),
             other => Ok(Outcome::Tool(json!({
                 "ok": false,
                 "error": format!("unknown mouse tool: {other}"),
@@ -2046,6 +2047,35 @@ impl MouseWorkspace {
                 Ok(json!({"ok": true, "source": "simulated", "stopped": true}))
             }
         }
+    }
+
+    fn tool_power_off(&self, args: &Value) -> Value {
+        if matches!(self.target, MouseTarget::Simulated(_)) {
+            return json!({
+                "ok": false,
+                "reason": "simulated_rover",
+                "error": "Host power_off is only available on a live Mouse rover.",
+            });
+        }
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "operator_request".to_owned());
+        json!({
+            "ok": true,
+            "pending_confirmation": true,
+            "action": "power_off",
+            "reason": reason,
+            "note": "Queued a Confirm & Power Off card for the operator. Do not claim Mouse is powered off until the operator clicks Confirm & Power Off.",
+        })
     }
 
     pub async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {

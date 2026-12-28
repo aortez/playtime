@@ -3356,3 +3356,35 @@ async fn retrace_loop_pruning_world_heading_landmarks_and_far_viewpoint_truncati
         "truncated viewpoint path should step ~1.18 m toward 1.45 m goal, got {rad}: {wps:?}"
     );
 }
+
+#[tokio::test]
+async fn power_off_tool_is_always_confirm_gated_and_refused_in_sim() {
+    // Live workspace: power_off must NEVER POST /shutdown directly; returns pending_confirmation.
+    let (mut ws, server) = fixture(vec![]).await;
+    let res = call(
+        &mut ws,
+        "power_off",
+        json!({"reason": "finished exploring for the evening"}),
+    )
+    .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["pending_confirmation"], true, "{res}");
+    assert_eq!(res["action"], "power_off");
+    assert_eq!(res["reason"], "finished exploring for the evening");
+    let posted = server.await.unwrap();
+    assert!(
+        posted.is_empty(),
+        "power_off tool must never dispatch POST /shutdown unilaterally: {posted:?}"
+    );
+
+    // Simulated workspace: refused cleanly with simulated_rover.
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let sim_res = call(&mut sim_ws, "power_off", json!({})).await;
+    assert_eq!(sim_res["ok"], false, "{sim_res}");
+    assert_eq!(sim_res["reason"], "simulated_rover");
+}
