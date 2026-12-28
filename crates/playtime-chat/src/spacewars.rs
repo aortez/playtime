@@ -16,6 +16,7 @@ use crate::{Result, runtime::Effects};
 use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -136,11 +137,21 @@ struct SimJob {
 }
 
 #[derive(Clone, Debug)]
+struct SimLease {
+    lease_id: u64,
+    directive: String,
+    target: String,
+    status: String,
+    remaining_ms: u32,
+}
+
+#[derive(Clone, Debug)]
 struct SimSpacewars {
     screen: String,
     scenario: String,
     ui_revision: u64,
     scenario_revision: u64,
+    sim_tick: u64,
     clock_lifecycle: String,
     clock_event: Option<String>,
     clock_phase: Option<String>,
@@ -148,6 +159,10 @@ struct SimSpacewars {
     clock_message: String,
     presents_state: String,
     frame_id: u64,
+    next_lease_id: u64,
+    leases: BTreeMap<String, SimLease>,
+    brains: BTreeMap<String, (String, Option<String>)>,
+    ship_on_foot: bool,
     slots: u64,
     slice_seconds: u64,
     schedule_mode: String,
@@ -163,6 +178,7 @@ impl Default for SimSpacewars {
             scenario: "clock".into(),
             ui_revision: 12,
             scenario_revision: 4,
+            sim_tick: 240,
             clock_lifecycle: "idle".into(),
             clock_event: None,
             clock_phase: None,
@@ -170,6 +186,10 @@ impl Default for SimSpacewars {
             clock_message: "SPACE WARS".into(),
             presents_state: "none".into(),
             frame_id: 0,
+            next_lease_id: 0,
+            leases: BTreeMap::new(),
+            brains: BTreeMap::new(),
+            ship_on_foot: false,
             slots: 4,
             slice_seconds: 900,
             schedule_mode: "priority".into(),
@@ -255,6 +275,206 @@ impl SimSpacewars {
             "marquee_message": self.clock_message,
             "presents_state": self.presents_state,
         })
+    }
+
+    fn lease_json(&self, actor: &str) -> Value {
+        self.leases
+            .get(actor)
+            .map(|l| {
+                json!({
+                    "lease_id": l.lease_id,
+                    "directive": l.directive,
+                    "target": l.target,
+                    "status": l.status,
+                    "remaining_ms": l.remaining_ms,
+                })
+            })
+            .unwrap_or(Value::Null)
+    }
+
+    fn brain_for(
+        &self,
+        actor: &str,
+        default_ctrl: &str,
+        default_brain: Option<&str>,
+    ) -> (String, Option<String>) {
+        self.brains
+            .get(actor)
+            .cloned()
+            .unwrap_or_else(|| (default_ctrl.to_owned(), default_brain.map(str::to_owned)))
+    }
+
+    fn scene_state_json(&self) -> Value {
+        let mut actors = Vec::new();
+        let mut clock = Value::Null;
+        let mut spacewars = Value::Null;
+
+        if self.scenario.starts_with("clock") {
+            let mut active_visitors = Vec::new();
+            if self.clock_event.as_deref() == Some("duck") {
+                active_visitors.push("duck");
+                let (ctrl, brain) = self.brain_for("clock.duck", "scripted", Some("scripted"));
+                actors.push(json!({
+                    "id": "clock.duck",
+                    "kind": "duck",
+                    "pos": [4.0, -33.0],
+                    "vel": [0.0, 0.0],
+                    "posture": "grounded",
+                    "energy": 0.92,
+                    "controller": ctrl,
+                    "brain": brain,
+                    "lease": self.lease_json("clock.duck"),
+                }));
+            } else if self.clock_event.as_deref() == Some("crow") {
+                active_visitors.push("crow");
+                let (ctrl, brain) = self.brain_for("clock.crow:0", "scripted", Some("scripted"));
+                let lease = self
+                    .leases
+                    .get("clock.crow:0")
+                    .or_else(|| self.leases.get("clock.crow"))
+                    .map(|l| {
+                        json!({
+                            "lease_id": l.lease_id,
+                            "directive": l.directive,
+                            "target": l.target,
+                            "status": l.status,
+                            "remaining_ms": l.remaining_ms,
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                actors.push(json!({
+                    "id": "clock.crow:0",
+                    "kind": "crow",
+                    "pos": [-12.0, 14.0],
+                    "vel": [1.5, 0.0],
+                    "posture": "perched",
+                    "energy": 0.88,
+                    "controller": ctrl,
+                    "brain": brain,
+                    "lease": lease,
+                }));
+            } else if self.clock_event.as_deref() == Some("tanks") {
+                active_visitors.push("tanks");
+                for (slot, x) in [(0usize, -28.0f32), (1usize, 28.0f32)] {
+                    let id = format!("clock.tank:{slot}");
+                    let (ctrl, brain) = self.brain_for(&id, "scripted", Some("scripted"));
+                    actors.push(json!({
+                        "id": id,
+                        "kind": "tank",
+                        "seat": slot,
+                        "pos": [x, -30.0],
+                        "vel": [0.0, 0.0],
+                        "posture": "grounded",
+                        "health": 1.0,
+                        "controller": ctrl,
+                        "brain": brain,
+                        "lease": self.lease_json(&id),
+                    }));
+                }
+            }
+            clock = json!({
+                "time_label": "12:34:56",
+                "theme": "normal",
+                "lifecycle": self.clock_lifecycle,
+                "event_kind": self.clock_event,
+                "phase": self.clock_phase,
+                "arena_bounds": [-68.0, -34.0, 68.0, 34.0],
+                "digits": [
+                    {"slot": 0, "bounds": [-42.0, -10.0, -24.0, 18.0]},
+                    {"slot": 1, "bounds": [-20.0, -10.0, -2.0, 18.0]},
+                    {"slot": 2, "bounds": [6.0, -10.0, 24.0, 18.0]},
+                    {"slot": 3, "bounds": [28.0, -10.0, 46.0, 18.0]},
+                ],
+                "active_visitors": active_visitors,
+                "configured_brains": {
+                    "duck": self.brains.get("clock.duck").and_then(|(_, b)| b.as_deref()).unwrap_or("scripted"),
+                    "crow": self.brains.get("clock.crow").and_then(|(_, b)| b.as_deref()).unwrap_or("scripted"),
+                    "tank": self.brains.get("clock.tank:0").and_then(|(_, b)| b.as_deref()).unwrap_or("scripted"),
+                },
+            });
+        } else if self.scenario.starts_with("spacewars") {
+            let (s0_ctrl, s0_brain) = self.brain_for("spacewars.ship:0", "human", None);
+            let (p0_ctrl, p0_brain) = self.brain_for("spacewars.pilot:0", "human", None);
+            let (s1_ctrl, s1_brain) =
+                self.brain_for("spacewars.ship:1", "scripted", Some("MissionBot"));
+            actors.push(json!({
+                "id": "spacewars.ship:0",
+                "kind": "ship",
+                "seat": 0,
+                "pos": [0.0, 64.0],
+                "vel": [0.0, 0.0],
+                "posture": if self.ship_on_foot { "unmanned_landed" } else { "landed" },
+                "health": 1.0,
+                "controller": s0_ctrl,
+                "brain": s0_brain,
+                "lease": self.lease_json("spacewars.ship:0"),
+            }));
+            actors.push(json!({
+                "id": "spacewars.pilot:0",
+                "kind": "spaceling",
+                "seat": 0,
+                "pos": [0.0, 64.0],
+                "vel": [0.0, 0.0],
+                "posture": if self.ship_on_foot { "grounded" } else { "aboard" },
+                "health": 1.0,
+                "controller": p0_ctrl,
+                "brain": p0_brain,
+                "lease": self.lease_json("spacewars.pilot:0"),
+            }));
+            actors.push(json!({
+                "id": "spacewars.ship:1",
+                "kind": "ship",
+                "seat": 1,
+                "pos": [220.0, 120.0],
+                "vel": [-4.0, 0.0],
+                "posture": "flying",
+                "health": 1.0,
+                "controller": s1_ctrl,
+                "brain": s1_brain,
+                "lease": self.lease_json("spacewars.ship:1"),
+            }));
+            spacewars = json!({
+                "planets": [
+                    {"id": 0, "pos": [0.0, 0.0], "vel": [0.0, 0.0], "radius": 60.0, "owner": 0},
+                    {"id": 1, "pos": [300.0, 0.0], "vel": [0.0, 0.0], "radius": 60.0, "owner": Value::Null},
+                ],
+                "scores": [
+                    {"seat": 0, "side": 0, "owned_planets": 1, "alive": true},
+                    {"seat": 1, "side": 1, "owned_planets": 0, "alive": true},
+                ],
+                "match_over": false,
+            });
+        } else if self.scenario.starts_with("spaceling-lab") {
+            let (ctrl, brain) = self.brain_for("spaceling_lab.spaceling", "human", None);
+            actors.push(json!({
+                "id": "spaceling_lab.spaceling",
+                "kind": "spaceling",
+                "seat": 0,
+                "pos": [0.0, 1.0],
+                "vel": [0.0, 0.0],
+                "posture": "grounded",
+                "controller": ctrl,
+                "brain": brain,
+                "lease": self.lease_json("spaceling_lab.spaceling"),
+            }));
+        }
+
+        let mut state = json!({
+            "schema_version": 1,
+            "scenario": self.scenario,
+            "scenario_revision": self.scenario_revision,
+            "tick": self.sim_tick,
+            "paused": self.screen == "pause.main",
+            "game_over": false,
+            "actors": actors,
+        });
+        if !clock.is_null() {
+            state["clock"] = clock;
+        }
+        if !spacewars.is_null() {
+            state["spacewars"] = spacewars;
+        }
+        state
     }
 
     fn queue_list_json(&self) -> Value {
@@ -525,6 +745,19 @@ impl SpacewarsWorkspace {
                 .tool_clock_wait(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "spacewars_scene_state" => self
+                .tool_spacewars_readonly(
+                    &["scene", "state", "--json"],
+                    "scene_state",
+                    deadline,
+                    cancel,
+                )
+                .await
+                .map(Outcome::Tool),
+            "spacewars_scene_wait" => self
+                .tool_scene_wait(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
 
             // Mutating app tools (governed by allow_app_control)
             "spacewars_ui_activate"
@@ -535,7 +768,10 @@ impl SpacewarsWorkspace {
             | "spacewars_clock_message"
             | "spacewars_clock_presents"
             | "spacewars_host_pause"
-            | "spacewars_input_press" => self
+            | "spacewars_input_press"
+            | "spacewars_scene_brain"
+            | "spacewars_scene_direct"
+            | "spacewars_scene_clear" => self
                 .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
@@ -749,6 +985,8 @@ impl SpacewarsWorkspace {
                     "scenarios": [
                         {"id": "clock", "display_name": "Clock", "category": "main", "supports_clock_controls": true, "supports_benchmark": false, "active": sim.scenario == "clock", "selected": sim.scenario == "clock"},
                         {"id": "spacewars", "display_name": "Space-Wars", "category": "main", "supports_clock_controls": false, "supports_benchmark": true, "active": sim.scenario == "spacewars", "selected": sim.scenario == "spacewars"},
+                        {"id": "spacewars-terrain-combat", "display_name": "Material Combat", "category": "extra", "supports_clock_controls": false, "supports_benchmark": false, "active": sim.scenario == "spacewars-terrain-combat", "selected": sim.scenario == "spacewars-terrain-combat"},
+                        {"id": "spaceling-lab", "display_name": "Spaceling Lab", "category": "extra", "supports_clock_controls": false, "supports_benchmark": false, "active": sim.scenario == "spaceling-lab", "selected": sim.scenario == "spaceling-lab"},
                         {"id": "clock-launch", "display_name": "Clock Launch", "category": "extra", "supports_clock_controls": true, "supports_benchmark": false, "active": sim.scenario == "clock-launch", "selected": sim.scenario == "clock-launch"},
                     ],
                 }),
@@ -757,6 +995,11 @@ impl SpacewarsWorkspace {
                     "ok": true,
                     "source": "simulated",
                     "events": CLOCK_EVENTS.iter().map(|id| json!({"id": id, "enabled": true})).collect::<Vec<_>>(),
+                }),
+                "scene_state" => json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "data": sim.scene_state_json(),
                 }),
                 _ => json!({"ok": false, "error": "unsupported simulated query"}),
             });
@@ -880,6 +1123,108 @@ impl SpacewarsWorkspace {
         let mut out = run_cli_command(spacewars_cli, &full, deadline, cancel).await;
         compact_clock_state_response(&mut out);
         Ok(out)
+    }
+
+    async fn tool_scene_wait(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mut sub_args = vec!["scene".to_owned(), "wait".to_owned(), "--json".to_owned()];
+        if let Some(scenario) = args.get("scenario").and_then(Value::as_str) {
+            sub_args.push("--scenario".into());
+            sub_args.push(scenario.into());
+        }
+        if let Some(actor) = args.get("actor").and_then(Value::as_str) {
+            sub_args.push("--actor".into());
+            sub_args.push(actor.into());
+        }
+        if let Some(posture) = args.get("posture").and_then(Value::as_str) {
+            sub_args.push("--posture".into());
+            sub_args.push(posture.into());
+        }
+        if let Some(controller) = args.get("controller").and_then(Value::as_str) {
+            sub_args.push("--controller".into());
+            sub_args.push(controller.into());
+        }
+        if let Some(brain) = args.get("brain").and_then(Value::as_str) {
+            sub_args.push("--brain".into());
+            sub_args.push(brain.into());
+        }
+        if let Some(event) = args.get("event").and_then(Value::as_str) {
+            sub_args.push("--event".into());
+            sub_args.push(event.into());
+        }
+        if args.get("event_idle").and_then(Value::as_bool) == Some(true) {
+            sub_args.push("--event-idle".into());
+        }
+        if let Some(owner) = args.get("planet_owner").and_then(Value::as_str) {
+            sub_args.push("--planet-owner".into());
+            sub_args.push(owner.into());
+        }
+        if let Some(match_over) = args.get("match_over").and_then(Value::as_bool) {
+            sub_args.push("--match-over".into());
+            sub_args.push(if match_over { "true" } else { "false" }.into());
+        }
+        if let Some(lease_id) = args.get("lease_id").and_then(Value::as_u64) {
+            sub_args.push("--lease-id".into());
+            sub_args.push(lease_id.to_string());
+        }
+        if let Some(lease_status) = args.get("lease_status").and_then(Value::as_str) {
+            sub_args.push("--lease-status".into());
+            sub_args.push(lease_status.into());
+        }
+        if let Some(tick_after) = args.get("tick_after").and_then(Value::as_u64) {
+            sub_args.push("--tick-after".into());
+            sub_args.push(tick_after.to_string());
+        }
+        if let Some(rev) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+            sub_args.push("--expect-scenario-revision".into());
+            sub_args.push(rev.to_string());
+        }
+        if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+            sub_args.push("--timeout".into());
+            sub_args.push(format!("{t}s"));
+        }
+        if let Some(sim) = &mut self.sim {
+            sim.sim_tick += 60;
+            if let Some(target_status) = args.get("lease_status").and_then(Value::as_str) {
+                let target_actor = args.get("actor").and_then(Value::as_str);
+                let target_id = args.get("lease_id").and_then(Value::as_u64);
+                for (id, lease) in &mut sim.leases {
+                    let actor_ok = target_actor.is_none_or(|p| {
+                        id == p || id.strip_prefix(p).is_some_and(|r| r.starts_with(':'))
+                    });
+                    let id_ok = target_id.is_none_or(|want| lease.lease_id == want);
+                    if actor_ok && id_ok {
+                        lease.status = target_status.to_owned();
+                    }
+                }
+            }
+            if args.get("event_idle").and_then(Value::as_bool) == Some(true) {
+                sim.clock_lifecycle = "idle".into();
+                sim.clock_event = None;
+                sim.clock_phase = None;
+            }
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "matched": true,
+                "data": sim.scene_state_json(),
+            }));
+        }
+        let SpacewarsTarget::Live {
+            socket,
+            spacewars_cli,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
+        full.extend(sub_args);
+        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
     }
 
     async fn tool_app_mutation(
@@ -1589,6 +1934,114 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
             cli.push(button.clone());
             Ok((cli, format!("Press virtual button `{button}`")))
         }
+        "spacewars_scene_brain" => {
+            let actor = args["actor"]
+                .as_str()
+                .ok_or("missing actor")?
+                .trim()
+                .to_owned();
+            let brain = args["brain"]
+                .as_str()
+                .ok_or("missing brain")?
+                .trim()
+                .to_owned();
+            let mut cli = vec!["scene".into(), "brain".into(), "--json".into()];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push("--".into());
+            cli.push(actor.clone());
+            cli.push(brain.clone());
+            Ok((cli, format!("Swap brain on `{actor}` to `{brain}`")))
+        }
+        "spacewars_scene_direct" => {
+            let actor = args["actor"]
+                .as_str()
+                .ok_or("missing actor")?
+                .trim()
+                .to_owned();
+            let directive = args["directive"]
+                .as_str()
+                .ok_or("missing directive")?
+                .trim()
+                .to_owned();
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut cli = vec!["scene".into(), "direct".into(), "--json".into()];
+            if let Some(ttl_ms) = args.get("ttl_ms").and_then(Value::as_u64) {
+                cli.push("--ttl".into());
+                cli.push(format!("{ttl_ms}ms"));
+            }
+            if let Some(wf) = args.get("weapons_free").and_then(Value::as_bool) {
+                cli.push(if wf {
+                    "--weapons-free".into()
+                } else {
+                    "--weapons-hold".into()
+                });
+            }
+            if let Some(ar) = args.get("arrival_radius").and_then(Value::as_f64) {
+                cli.push("--arrival-radius".into());
+                cli.push(ar.to_string());
+            }
+            if let Some(so) = args.get("stand_off").and_then(Value::as_f64) {
+                cli.push("--stand-off".into());
+                cli.push(so.to_string());
+            }
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push("--".into());
+            cli.push(actor.clone());
+            cli.push(directive.clone());
+            if let Some(ref tgt) = target {
+                cli.push(tgt.clone());
+            }
+            let summary = match &target {
+                Some(tgt) => format!("Direct `{actor}`: {directive}({tgt})"),
+                None => format!("Direct `{actor}`: {directive}"),
+            };
+            Ok((cli, summary))
+        }
+        "spacewars_scene_clear" => {
+            let actor = args
+                .get("actor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut cli = vec!["scene".into(), "clear".into(), "--json".into()];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            if let Some(ref a) = actor {
+                cli.push("--".into());
+                cli.push(a.clone());
+            }
+            let summary = match &actor {
+                Some(a) => format!("Clear director lease on `{a}`"),
+                None => "Clear all active director leases".into(),
+            };
+            Ok((cli, summary))
+        }
         other => Err(format!("unknown app mutation tool: {other}").into()),
     }
 }
@@ -1845,6 +2298,132 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
         "spacewars_input_press" => {
             let button = args["button"].as_str().unwrap_or("a");
             json!({"ok": true, "source": "simulated", "pressed": button, "screen": sim.screen})
+        }
+        "spacewars_scene_brain" => {
+            let actor = args["actor"].as_str().unwrap_or("").trim().to_owned();
+            let spec = args["brain"].as_str().unwrap_or("").trim().to_owned();
+            let (controller, brain) = if spec.eq_ignore_ascii_case("human") {
+                ("human".to_owned(), None)
+            } else if spec.eq_ignore_ascii_case("scripted") || spec.eq_ignore_ascii_case("off") {
+                ("scripted".to_owned(), Some("scripted".to_owned()))
+            } else {
+                ("c3".to_owned(), Some(spec.clone()))
+            };
+            sim.brains
+                .insert(actor.clone(), (controller.clone(), brain.clone()));
+            json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "schema_version": 1,
+                    "actor": actor,
+                    "controller": controller,
+                    "brain": brain,
+                    "note": "applied live in simulated scene",
+                    "state": sim.scene_state_json(),
+                }
+            })
+        }
+        "spacewars_scene_direct" => {
+            let actor = args["actor"].as_str().unwrap_or("").trim().to_owned();
+            let directive = args["directive"]
+                .as_str()
+                .unwrap_or("hold")
+                .trim()
+                .to_owned();
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| match directive.as_str() {
+                    "land_on" => "nearest_unowned".into(),
+                    "exit" => "exit(right)".into(),
+                    _ => "self".into(),
+                });
+            let ttl_ms = args
+                .get("ttl_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000)
+                .clamp(100, 300_000) as u32;
+            sim.next_lease_id += 1;
+            let lease_id = sim.next_lease_id;
+            if directive == "exit_ship" {
+                sim.ship_on_foot = true;
+            } else if directive == "board_ship" {
+                sim.ship_on_foot = false;
+            }
+            let status = if matches!(directive.as_str(), "exit_ship" | "board_ship") {
+                "arrived"
+            } else {
+                "active"
+            };
+            sim.leases.insert(
+                actor.clone(),
+                SimLease {
+                    lease_id,
+                    directive: directive.clone(),
+                    target: target.clone(),
+                    status: status.into(),
+                    remaining_ms: ttl_ms,
+                },
+            );
+            json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "schema_version": 1,
+                    "actor": actor,
+                    "lease": {
+                        "lease_id": lease_id,
+                        "directive": directive,
+                        "target": target,
+                        "status": status,
+                        "remaining_ms": ttl_ms,
+                    },
+                    "state": sim.scene_state_json(),
+                }
+            })
+        }
+        "spacewars_scene_clear" => {
+            let actor = args
+                .get("actor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut cleared = Vec::new();
+            match actor {
+                Some(id) => {
+                    if sim.leases.remove(id).is_some() {
+                        cleared.push(id.to_owned());
+                    }
+                    let prefix = format!("{id}:");
+                    let children: Vec<String> = sim
+                        .leases
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for child in children {
+                        sim.leases.remove(&child);
+                        cleared.push(child);
+                    }
+                }
+                None => {
+                    cleared.extend(sim.leases.keys().cloned());
+                    sim.leases.clear();
+                }
+            }
+            json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "schema_version": 1,
+                    "cleared": cleared,
+                    "state": sim.scene_state_json(),
+                }
+            })
         }
         _ => json!({"ok": false, "error": "unsupported simulated app mutation"}),
     }
@@ -2857,6 +3436,302 @@ mod tests {
         while rx.try_recv().is_ok() {}
         assert_eq!(done.result.reason, StopReason::AgentFinished);
         assert!(done.session.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn simulated_scene_director_tools_gate_and_choreograph_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-scene-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("spacewars-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        // Read-only mode: scene_state works; scene_direct / scene_brain / scene_clear queue Confirm & Run.
+        let mut ws_ro =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, false, false, notes.clone())
+                .unwrap();
+        let Outcome::Tool(st) = ws_ro
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_state".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene state");
+        };
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["data"]["scenario"], "clock");
+
+        let Outcome::Tool(gated) = ws_ro
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_direct".into(),
+                    arguments: json!({
+                        "actor": "clock.duck",
+                        "directive": "go_to",
+                        "target": "point(12,-33)",
+                        "ttl_ms": 6000,
+                        "weapons_free": false
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected gated direct");
+        };
+        assert_eq!(gated["pending_confirmation"], true);
+        assert_eq!(gated["category"], "app_control");
+        assert_eq!(
+            gated["display_command"],
+            "spacewars-cli scene direct --json --ttl 6000ms --weapons-hold -- clock.duck go_to point(12,-33)"
+        );
+
+        // Armed mode: trigger duck -> swap brain -> direct -> wait(lease_id + arrived) -> clear.
+        let mut ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, true, false, notes).unwrap();
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(swap) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_brain".into(),
+                    arguments: json!({"actor": "clock.duck", "brain": "duck-champion"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene brain");
+        };
+        assert_eq!(swap["ok"], true);
+        assert_eq!(swap["data"]["controller"], "c3");
+        assert_eq!(swap["data"]["brain"], "duck-champion");
+
+        let Outcome::Tool(dir_res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_direct".into(),
+                    arguments: json!({
+                        "actor": "clock.duck",
+                        "directive": "dwell",
+                        "target": "digit(2)",
+                        "ttl_ms": 8000
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene direct");
+        };
+        assert_eq!(dir_res["ok"], true);
+        let lease_id = dir_res["data"]["lease"]["lease_id"].as_u64().unwrap();
+        assert_eq!(lease_id, 1);
+
+        let Outcome::Tool(wait_res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_wait".into(),
+                    arguments: json!({
+                        "actor": "clock.duck",
+                        "lease_id": lease_id,
+                        "lease_status": "arrived",
+                        "timeout_secs": 5
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene wait");
+        };
+        assert_eq!(wait_res["ok"], true);
+        assert_eq!(wait_res["data"]["actors"][0]["lease"]["status"], "arrived");
+
+        let Outcome::Tool(clear_res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_clear".into(),
+                    arguments: json!({"actor": "clock.duck"}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!("expected scene clear");
+        };
+        assert_eq!(clear_res["ok"], true);
+        assert_eq!(clear_res["data"]["cleared"], json!(["clock.duck"]));
+        assert!(clear_res["data"]["state"]["actors"][0]["lease"].is_null());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Space Wars control socket (SPACEWARS_CONTROL_SOCKET + SPACEWARS_CLI_BIN)"]
+    async fn live_scene_director_choreography_e2e_against_engine_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-live-e2e-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("spacewars-notes.md");
+        let target = SpacewarsTarget::live(None, None, None, None);
+        let mut ws = SpacewarsWorkspace::open(target, true, false, notes).unwrap();
+        async fn call(ws: &mut SpacewarsWorkspace, name: &str, arguments: Value) -> Value {
+            let req = ToolRequest {
+                name: name.into(),
+                arguments,
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let Outcome::Tool(val) = ws
+                .execute_tool(&req, deadline, CancellationToken::new())
+                .await
+            else {
+                panic!("expected Tool outcome for {name}");
+            };
+            assert_eq!(val["ok"], true, "tool {name} failed: {val}");
+            val
+        }
+
+        // 1. Inspect Clock scene, trigger duck, dwell until lease_id arrives, clear.
+        let st = call(&mut ws, "spacewars_scene_state", json!({})).await;
+        assert_eq!(st["data"]["scenario"], "clock");
+        let _ = call(&mut ws, "spacewars_clock_trigger", json!({"event": "duck"})).await;
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"actor": "clock.duck", "posture": "grounded", "timeout_secs": 15}),
+        )
+        .await;
+        let dwell = call(
+            &mut ws,
+            "spacewars_scene_direct",
+            json!({"actor": "clock.duck", "directive": "dwell", "target": "self", "ttl_ms": 10000}),
+        )
+        .await;
+        let lease_id = dwell["data"]["lease"]["lease_id"].as_u64().unwrap();
+        assert!(lease_id >= 1);
+        let arrived = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"actor": "clock.duck", "lease_id": lease_id, "lease_status": "arrived", "timeout_secs": 15}),
+        )
+        .await;
+        assert_eq!(
+            arrived["data"]["actors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "clock.duck")
+                .unwrap()["lease"]["status"],
+            "arrived"
+        );
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_clear",
+            json!({"actor": "clock.duck"}),
+        )
+        .await;
+
+        // 2. Launch Space-Wars, test discrete ship -> on-foot -> board_ship choreography.
+        let _ = call(
+            &mut ws,
+            "spacewars_host_launch",
+            json!({"scenario": "spacewars", "timeout_secs": 15}),
+        )
+        .await;
+        let sw = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"scenario": "spacewars", "actor": "spacewars.ship:0", "timeout_secs": 15}),
+        )
+        .await;
+        assert!(
+            !sw["data"]["spacewars"]["planets"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let exit_res = call(
+            &mut ws,
+            "spacewars_scene_direct",
+            json!({"actor": "spacewars.ship:0", "directive": "exit_ship", "ttl_ms": 8000}),
+        )
+        .await;
+        let exit_id = exit_res["data"]["lease"]["lease_id"].as_u64().unwrap();
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"actor": "spacewars.ship:0", "lease_id": exit_id, "lease_status": "arrived", "timeout_secs": 10}),
+        )
+        .await;
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"actor": "spacewars.pilot:0", "posture": "grounded", "timeout_secs": 10}),
+        )
+        .await;
+
+        let board_res = call(
+            &mut ws,
+            "spacewars_scene_direct",
+            json!({"actor": "spacewars.pilot:0", "directive": "board_ship", "ttl_ms": 8000}),
+        )
+        .await;
+        let board_id = board_res["data"]["lease"]["lease_id"].as_u64().unwrap();
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"actor": "spacewars.pilot:0", "lease_id": board_id, "lease_status": "arrived", "timeout_secs": 10}),
+        )
+        .await;
+
+        // 3. Launch spacewars-terrain-combat and verify bot-seat direction + clear.
+        let _ = call(
+            &mut ws,
+            "spacewars_host_launch",
+            json!({"scenario": "spacewars-terrain-combat", "timeout_secs": 15}),
+        )
+        .await;
+        let _ = call(
+            &mut ws,
+            "spacewars_scene_wait",
+            json!({"scenario": "spacewars-terrain-combat", "actor": "spacewars.ship:1", "timeout_secs": 15}),
+        )
+        .await;
+        let hold_res = call(
+            &mut ws,
+            "spacewars_scene_direct",
+            json!({"actor": "spacewars.ship:1", "directive": "hold", "ttl_ms": 5000}),
+        )
+        .await;
+        assert_ne!(hold_res["data"]["lease"]["status"], "human_override");
+        let _ = call(&mut ws, "spacewars_scene_clear", json!({})).await;
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

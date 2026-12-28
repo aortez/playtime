@@ -2725,7 +2725,10 @@ fn execute_spacewars_proposal(
 
     let (bin, argv) = match (card.action.as_str(), cli_program) {
         ("spacewars_app", "spacewars-cli") => {
-            if !matches!(raw_args[0].as_str(), "ui" | "clock" | "host" | "input") {
+            if !matches!(
+                raw_args[0].as_str(),
+                "ui" | "clock" | "host" | "input" | "scene"
+            ) {
                 return Err(format!(
                     "disallowed spacewars-cli subcommand in proposal: {}",
                     raw_args[0]
@@ -5004,6 +5007,43 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert_eq!(
             argv_logged.trim(),
             "queue move --remote framework.local:7878 --steps 1 20 up"
+        );
+
+        // Scene director proposals (`spacewars-cli scene ...`) are also allowed under `spacewars_app`.
+        let fake_cli = tmp.join("fake-spacewars-cli.sh");
+        let cli_log = tmp.join("cli-invoked.log");
+        fs::write(
+            &fake_cli,
+            format!(
+                "#!/usr/bin/env bash\necho \"$*\" > {:?}\necho '{{\"schema_version\":1,\"actor\":\"clock.duck\"}}'\n",
+                cli_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let sw_cli_cfg = SpacewarsRunnerConfig {
+            socket: Some(tmp.join("sw.sock")),
+            spacewars_cli: Some(fake_cli),
+            ..Default::default()
+        };
+        let scene_card = build_spacewars_proposal(
+            "t2",
+            2,
+            "spacewars_scene_direct",
+            &json!({
+                "category": "app_control",
+                "summary": "Direct `clock.duck`: go_to(point(12,-30))",
+                "cli_program": "spacewars-cli",
+                "cli_args": ["scene", "direct", "--json", "--ttl", "6000ms", "--", "clock.duck", "go_to", "point(12,-30)"],
+            }),
+        )
+        .unwrap();
+        let scene_out = execute_spacewars_proposal(&sw_cli_cfg, &scene_card).unwrap();
+        assert!(scene_out.contains("clock.duck"));
+        let cli_logged = fs::read_to_string(&cli_log).unwrap();
+        assert!(
+            cli_logged
+                .contains("scene direct --json --ttl 6000ms -- clock.duck go_to point(12,-30)")
         );
 
         // Disallowed subcommand must be rejected.
