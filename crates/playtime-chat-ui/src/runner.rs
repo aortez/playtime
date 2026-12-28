@@ -74,7 +74,7 @@ impl ChatPreset {
         match self {
             Self::Mouse => "Mouse Chat",
             Self::Spacewars => "Space Wars Chat",
-            Self::Pmttm => "PMTTM Printer Chat",
+            Self::Pmttm => "PMTTM Chat",
             Self::Workshop => "Workshop Chat",
             Self::CodingHost => "Coding Chat",
             Self::Devbot => "Operator Chat",
@@ -521,6 +521,8 @@ impl PlaytimeRunner {
             ChatPreset::Pmttm => Some("pmttm-notes.md".into()),
             _ => None,
         };
+        let is_pmttm = self.config.preset == ChatPreset::Pmttm;
+        let is_mouse = self.config.preset == ChatPreset::Mouse;
         ChatConfigView {
             title,
             assistant_name: self.config.preset.assistant_name().into(),
@@ -533,15 +535,44 @@ impl PlaytimeRunner {
             motion_mode,
             spacewars_authority,
             emergency_stop_available,
+            emergency_stop_label: if is_pmttm {
+                "STOP Print".into()
+            } else {
+                "STOP Rover".into()
+            },
+            emergency_stop_tooltip: if is_pmttm {
+                "Immediately cancel/stop the active print job (POST /api/v1/job/stop)".into()
+            } else {
+                "Immediately send POST /stop to Mouse".into()
+            },
+            armed_mode_label: if is_pmttm {
+                "Print armed".into()
+            } else {
+                "Motion armed".into()
+            },
+            armed_mode_tooltip: if is_pmttm {
+                "Print control is armed for this chat (--allow-print). Click to disarm back to Read-only."
+                    .into()
+            } else {
+                "Autonomous bounded motion is armed for this chat. Click to disarm back to Read-only."
+                    .into()
+            },
+            readonly_mode_tooltip: if is_pmttm {
+                "Click to arm print controls for the next turn in this chat (--allow-print).".into()
+            } else {
+                "Click to arm autonomous bounded motion for the next turn in this chat (--allow-motion)."
+                    .into()
+            },
+            rover_hardware_controls_available: is_mouse && emergency_stop_available,
             notes_available: matches!(
                 self.config.preset,
                 ChatPreset::Mouse | ChatPreset::Spacewars | ChatPreset::Pmttm
             ),
             notes_filename,
-            memory_available: self.config.preset == ChatPreset::Mouse,
+            memory_available: is_mouse,
             scratch_available: self.scratchpad_enabled(),
             journal_available: true,
-            behaviors_available: self.config.preset == ChatPreset::Mouse,
+            behaviors_available: is_mouse,
         }
     }
 
@@ -576,7 +607,13 @@ impl PlaytimeRunner {
                     .motion_mode
                     .map(|m| match m {
                         MotionMode::ReadOnly => "Read-only".into(),
-                        MotionMode::Armed => "Motion armed".into(),
+                        MotionMode::Armed => {
+                            if self.config.preset == ChatPreset::Pmttm {
+                                "Print armed".into()
+                            } else {
+                                "Motion armed".into()
+                            }
+                        }
                     })
                     .or_else(|| {
                         s.spacewars_authority.map(|a| {

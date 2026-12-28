@@ -519,10 +519,12 @@ impl ChatPanel {
         let theme = self.theme;
         let controls = self.config.controls_enabled;
 
-        // 1. Header bar
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new(&self.config.title).color(Color32::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // 1. Header bar — lay out right-aligned controls first so the title truncates
+        // cleanly instead of colliding with buttons in narrow docked side panels.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(26.0)),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
                 if self.config.show_close_button && ui.button("Close").clicked() {
                     commands.push(ChatCommand::ClosePanel);
                 }
@@ -536,15 +538,21 @@ impl ChatPanel {
                     commands.push(ChatCommand::NewSession);
                 }
                 if self.config.emergency_stop_available {
+                    let stop_label = if self.config.emergency_stop_label.is_empty() {
+                        "STOP Rover"
+                    } else {
+                        self.config.emergency_stop_label.as_str()
+                    };
+                    let stop_tip = if self.config.emergency_stop_tooltip.is_empty() {
+                        "Immediately send POST /stop"
+                    } else {
+                        self.config.emergency_stop_tooltip.as_str()
+                    };
                     let stop_btn =
-                        egui::Button::new(RichText::new("STOP Rover").strong().color(theme.coral))
+                        egui::Button::new(RichText::new(stop_label).strong().color(theme.coral))
                             .fill(theme.tint_coral)
                             .stroke(Stroke::new(1.2, theme.coral.linear_multiply(0.8)));
-                    if ui
-                        .add(stop_btn)
-                        .on_hover_text("Immediately send POST /stop to Mouse")
-                        .clicked()
-                    {
+                    if ui.add(stop_btn).on_hover_text(stop_tip).clicked() {
                         commands.push(ChatCommand::EmergencyStopRover);
                     }
                 }
@@ -555,14 +563,18 @@ impl ChatPanel {
                             theme.emerald,
                             theme.tint_emerald,
                             MotionMode::Armed,
-                            "Click to arm autonomous bounded motion for the next turn in this chat (--allow-motion).",
+                            self.config.readonly_mode_tooltip.as_str(),
                         ),
                         MotionMode::Armed => (
-                            "Motion armed",
+                            if self.config.armed_mode_label.is_empty() {
+                                "Motion armed"
+                            } else {
+                                self.config.armed_mode_label.as_str()
+                            },
                             theme.amber,
                             theme.tint_amber,
                             MotionMode::ReadOnly,
-                            "Autonomous bounded motion is armed for this chat. Click to disarm back to Read-only.",
+                            self.config.armed_mode_tooltip.as_str(),
                         ),
                     };
                     let btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
@@ -633,8 +645,18 @@ impl ChatPanel {
                         commands.push(ChatCommand::SetSpacewarsAppControl(!auth.app_control));
                     }
                 }
-            });
-        });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.config.title)
+                                .heading()
+                                .color(Color32::WHITE),
+                        )
+                        .truncate(),
+                    );
+                });
+            },
+        );
 
         // 2. Status pills + authority note
         ui.horizontal_wrapped(|ui| {
@@ -797,7 +819,7 @@ impl ChatPanel {
                         self.behaviors_open = !self.behaviors_open;
                     }
             }
-            if self.config.emergency_stop_available {
+            if self.config.rover_hardware_controls_available {
                 let unplugged = self.rover_tether_state.as_deref() == Some("disconnected");
                 let (t_label, t_fg, t_bg, t_tip) = if unplugged {
                     (
@@ -3065,6 +3087,7 @@ mod tests {
             title: "Mouse Chat".into(),
             motion_mode: Some(MotionMode::Armed),
             emergency_stop_available: true,
+            rover_hardware_controls_available: true,
             ..Default::default()
         });
         let mut backend = MockBackend::default();
@@ -3119,6 +3142,43 @@ mod tests {
         harness3.run_steps(2);
         drop(harness3);
         assert!(backend.dispatched.contains(&ChatCommand::PowerOffRover));
+    }
+
+    #[test]
+    fn panel_pmttm_uses_print_labels_and_hides_rover_hardware_controls() {
+        let mut panel = ChatPanel::new(ChatConfigView {
+            title: "PMTTM Chat".into(),
+            motion_mode: Some(MotionMode::Armed),
+            emergency_stop_available: true,
+            emergency_stop_label: "STOP Print".into(),
+            armed_mode_label: "Print armed".into(),
+            rover_hardware_controls_available: false,
+            ..Default::default()
+        });
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(400.0, 480.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+
+        assert!(harness.query_by_label("STOP Print").is_some());
+        assert!(harness.query_by_label("Print armed").is_some());
+        assert!(harness.query_by_label("STOP Rover").is_none());
+        assert!(harness.query_by_label("Motion armed").is_none());
+        assert!(harness.query_by_label("Confirm Unplugged").is_none());
+        assert!(harness.query_by_label("Clear Pins").is_none());
+        assert!(harness.query_by_label("Power Off").is_none());
+
+        harness.get_by_label("STOP Print").click();
+        harness.run();
+        drop(harness);
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::EmergencyStopRover)
+        );
     }
 
     #[test]
