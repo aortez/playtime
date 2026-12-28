@@ -1,0 +1,228 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "get_status",
+      "description": "Live Prusa CORE One+ status from pmttmd: printer state, nozzle/bed temps, fans, axis Z, active job progress/ETA, USB storage, camera state, safety arming, and active recording.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "look",
+      "description": "Capture a live JPEG snapshot from the Buddy3D enclosure camera and attach the image for visual inspection (bed clearance, first-layer adhesion, print quality, spaghetti check).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "list_files",
+      "description": "List .bgcode / .gcode print files and folders on the printer's USB storage.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional subfolder relative to /usb/."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "list_runs",
+      "description": "List recorded print runs archived by pmttmd (newest first), including outcome, final progress, frame count, timelapse readiness, and rating.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of recent runs to return (default 15)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_run",
+      "description": "Inspect a single recorded print run's metadata, telemetry summary, frames list, and optionally attach one captured frame image.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "Run identifier from list_runs."
+          },
+          "latest_frame": {
+            "type": "boolean",
+            "description": "If true, attach the last captured JPEG frame from this run."
+          },
+          "frame_name": {
+            "type": "string",
+            "description": "Specific frame filename (e.g. frame_000001.jpg) to attach."
+          }
+        },
+        "required": ["run_id"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "add_run_note",
+      "description": "Append a note (and optional outcome or 1..5 quality rating) to a recorded print run.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "Run identifier from list_runs."
+          },
+          "text": {
+            "type": "string",
+            "description": "Concise observation or print-quality note."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["finished", "stopped", "failed", "unknown"],
+            "description": "Optional updated outcome tag."
+          },
+          "rating": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "Optional 1..5 print quality rating."
+          }
+        },
+        "required": ["run_id", "text"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "start_print",
+      "description": "Start printing an existing file on USB storage. Requires printer to be IDLE/FINISHED/STOPPED and bed_clear=true. Confirm-gated in Read-only mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "USB file path from list_files (e.g. SPATUL~1.BGC)."
+          },
+          "bed_clear": {
+            "type": "boolean",
+            "description": "Must be true after verifying the build plate is clear."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Brief operator-facing note explaining what is being printed."
+          }
+        },
+        "required": ["path", "bed_clear"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "pause_print",
+      "description": "Pause the currently active print job. Confirm-gated in Read-only mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rationale": {
+            "type": "string",
+            "description": "Reason for pausing the print."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "resume_print",
+      "description": "Resume a paused print job. Confirm-gated in Read-only mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rationale": {
+            "type": "string",
+            "description": "Reason for resuming the print."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "stop_print",
+      "description": "Cancel and stop the currently active print job immediately. Confirm-gated in Read-only mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rationale": {
+            "type": "string",
+            "description": "Reason for stopping the print."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_notes",
+      "description": "Read the session's persistent Markdown workbench notes.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_notes",
+      "description": "Replace the session's persistent Markdown workbench notes (<= 16 KiB).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Full Markdown notes content to save."
+          }
+        },
+        "required": ["content"],
+        "additionalProperties": false
+      }
+    }
+  }
+]
