@@ -570,12 +570,26 @@ fn render_survey_panorama(
     sector_mode: bool,
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     let count = stops.len().max(1);
-    let (cols, tile_w, tile_h) = match count {
+    let (cols, tile_w, default_tile_h) = match count {
         1..=3 => (count as u32, 320u32, 240u32),
         4 => (2, 320, 240),
         5..=6 => (3, 320, 240),
         _ => (4, 280, 210),
     };
+    let decoded: Vec<Option<image::DynamicImage>> = stops
+        .iter()
+        .map(|stop| image::load_from_memory(&stop.frame_bytes).ok())
+        .collect();
+    // Preserve native frame aspect ratio (e.g. 768x432 16:9 -> 320x180, 640x480 4:3 -> 320x240).
+    let tile_h = decoded
+        .iter()
+        .flatten()
+        .find(|img| img.width() > 0 && img.height() > 0)
+        .map_or(default_tile_h, |img| {
+            ((tile_w as f32) * (img.height() as f32) / (img.width() as f32))
+                .round()
+                .clamp(160.0, 260.0) as u32
+        });
     let rows = (count as u32).div_ceil(cols);
     let header_h = 26u32;
     let gap = 4u32;
@@ -636,16 +650,16 @@ fn render_survey_panorama(
         let rx = (x0 as f32 + cell_w as f32 - approx_w - 6.0).max(x0 as f32 + 125.0);
         canvas.text(rx, y0 as f32 + 18.0, 12.0, &right_label, tof_col);
 
-        // Decode and resize camera image cleanly into the tile body
+        // Resize decoded camera image cleanly into the tile body
         let img_y = y0 + header_h;
-        match image::load_from_memory(&stop.frame_bytes) {
-            Ok(dyn_img) => {
+        match decoded.get(i).and_then(Option::as_ref) {
+            Some(dyn_img) => {
                 let resized = dyn_img
                     .resize_exact(tile_w, tile_h, FilterType::Triangle)
                     .to_rgb8();
                 canvas.blit_rgb(x0, img_y, tile_w, tile_h, resized.as_raw());
             }
-            Err(_) => {
+            None => {
                 canvas.rect(
                     x0 as f32,
                     img_y as f32,
@@ -1512,7 +1526,7 @@ mod tests {
                 );
                 assert_eq!(images[0].media_type, "image/jpeg");
                 assert_eq!(images[0].width, Some(976));
-                assert_eq!(images[0].height, Some(544));
+                assert_eq!(images[0].height, Some(490));
                 assert_eq!(images[1].media_type, "image/png");
                 assert_eq!(images[1].width, Some(560));
                 assert_eq!(images[1].height, Some(560));
@@ -1908,5 +1922,37 @@ mod tests {
             other => panic!("expected ToolWithImages, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn survey_panorama_preserves_16x9_and_4x3_frame_aspect_ratios() {
+        let make_stop = |w: u32, h: u32| -> SurveyStop {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb([40, 80, 120]));
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Jpeg,
+                )
+                .unwrap();
+            SurveyStop {
+                index: 1,
+                nominal_bearing_deg: 0.0,
+                pose: MapPose::default(),
+                forward_clearance_m: Some(0.8),
+                forward_zones_m: None,
+                reflex_veto: false,
+                frame_bytes: bytes,
+                depth: None,
+            }
+        };
+
+        // 16:9 (768x432) -> 320x180 tile + 26px header + 8px vertical gaps = 214px tall
+        let (_, w16, h16) = render_survey_panorama(&[make_stop(768, 432)], false).unwrap();
+        assert_eq!((w16, h16), (328, 214));
+
+        // 4:3 (640x480) -> 320x240 tile + 26px header + 8px vertical gaps = 274px tall
+        let (_, w43, h43) = render_survey_panorama(&[make_stop(640, 480)], false).unwrap();
+        assert_eq!((w43, h43), (328, 274));
     }
 }
