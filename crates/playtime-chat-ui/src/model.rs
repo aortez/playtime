@@ -38,6 +38,9 @@ pub struct ChatConfigView {
     pub notes_available: bool,
     pub notes_filename: Option<String>,
     pub memory_available: bool,
+    pub scratch_available: bool,
+    pub journal_available: bool,
+    pub behaviors_available: bool,
 }
 
 impl Default for ChatConfigView {
@@ -59,8 +62,29 @@ impl Default for ChatConfigView {
             notes_available: false,
             notes_filename: None,
             memory_available: false,
+            scratch_available: false,
+            journal_available: false,
+            behaviors_available: false,
         }
     }
+}
+
+/// One file entry inside a session's scratchpad (`/scratch` or `/in`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchFileView {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Snapshot of a session's sandboxed scratchpad files and optional text preview.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScratchSnapshot {
+    pub session_id: String,
+    pub files: Vec<ScratchFileView>,
+    pub input_files: Vec<ScratchFileView>,
+    pub total_bytes: u64,
+    pub preview_path: Option<String>,
+    pub preview_content: Option<String>,
 }
 
 /// Compact summary row shown in the session selector dropdown.
@@ -284,6 +308,33 @@ impl TurnUsage {
     }
 }
 
+/// Compact structured Mouse telemetry extracted from untruncated tool results
+/// inside the streaming reducer so autonomous behaviors never lose `pose`,
+/// `tether_state`, `motion_armed`, or battery readings to detail truncation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soc_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tether_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_armed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+    #[serde(default)]
+    pub motion_succeeded: bool,
+    #[serde(default)]
+    pub tether_blocked: bool,
+}
+
 /// One user prompt + streaming assistant response inside a chat session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatTurn {
@@ -313,6 +364,8 @@ pub struct ChatTurn {
     pub needs_recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TurnTelemetry>,
 }
 
 /// Format token counts compactly (`850`, `20.6k`, `262k`).

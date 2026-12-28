@@ -53,6 +53,40 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("Invalid landmark name for orbit_landmark".into());
             }
         }
+        "survey_from_here" => {
+            if let Some(angles) = arguments.get("angles_deg").and_then(Value::as_array) {
+                if arguments.contains_key("stops") || arguments.contains_key("clockwise") {
+                    return Some(
+                        "survey_from_here angles_deg cannot be combined with stops or clockwise"
+                            .into(),
+                    );
+                }
+                if angles.iter().any(|v| {
+                    v.as_f64()
+                        .is_none_or(|a| !a.is_finite() || !(-180.0..=180.0).contains(&a))
+                }) {
+                    return Some(
+                        "survey_from_here angles_deg entries must be finite numbers in -180..=180"
+                            .into(),
+                    );
+                }
+            }
+        }
+        "recall_view" => {
+            if arguments.contains_key("view_id") && arguments.contains_key("landmark") {
+                return Some("recall_view accepts either view_id or landmark, not both".into());
+            }
+            if let Some(v) = arguments.get("view_id").and_then(Value::as_str)
+                && (v.trim().is_empty() || v.len() > 32)
+            {
+                return Some("Invalid recall_view view_id".into());
+            }
+            if let Some(l) = arguments.get("landmark").and_then(Value::as_str)
+                && (l.trim().is_empty() || l.len() > 80)
+            {
+                return Some("Invalid recall_view landmark".into());
+            }
+        }
         "memory" => {
             let valid_slug = |s: &str| {
                 (2..=48).contains(&s.len())
@@ -109,16 +143,55 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             }
         }
         "set_display" => {
-            let has_oled = arguments.contains_key("text")
+            let has_text_or_mood = arguments.contains_key("text")
                 || arguments.contains_key("lines")
                 || arguments.contains_key("mood");
+            let has_bitmap_file = arguments.contains_key("bitmap_file");
+            let has_bitmap_files = arguments.contains_key("bitmap_files");
+            let has_bitmap = has_bitmap_file || has_bitmap_files;
+            let has_oled = has_text_or_mood || has_bitmap;
             let has_led =
                 arguments.contains_key("led_chassis") || arguments.contains_key("led_head");
             if !has_oled && !has_led {
                 return Some(
-                    "set_display requires at least one of text, lines, mood, led_chassis, or led_head"
+                    "set_display requires at least one of text, lines, mood, bitmap_file, bitmap_files, led_chassis, or led_head"
                         .into(),
                 );
+            }
+            if has_bitmap_file && has_bitmap_files {
+                return Some("set_display cannot combine bitmap_file and bitmap_files".into());
+            }
+            if has_bitmap && has_text_or_mood {
+                return Some(
+                    "set_display bitmap_file/bitmap_files cannot be combined with text, lines, or mood"
+                        .into(),
+                );
+            }
+            if (arguments.contains_key("invert")
+                || arguments.contains_key("fps")
+                || arguments.contains_key("loop"))
+                && !has_bitmap
+            {
+                return Some(
+                    "set_display invert, fps, and loop require bitmap_file or bitmap_files".into(),
+                );
+            }
+            if let Some(bf) = arguments.get("bitmap_file").and_then(Value::as_str)
+                && let Err(err) = playtime_protocol::scratchpad::validate_relative_path(bf, false)
+            {
+                return Some(format!("Invalid set_display bitmap_file: {err}"));
+            }
+            if let Some(files) = arguments.get("bitmap_files").and_then(Value::as_array) {
+                for item in files {
+                    let Some(p) = item.as_str() else {
+                        return Some("Invalid set_display bitmap_files entry".into());
+                    };
+                    if let Err(err) =
+                        playtime_protocol::scratchpad::validate_relative_path(p, false)
+                    {
+                        return Some(format!("Invalid set_display bitmap_files path: {err}"));
+                    }
+                }
             }
             if let Some(t) = arguments.get("text").and_then(Value::as_str)
                 && t.chars().count() > 84
@@ -350,6 +423,112 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             }
             if arguments.contains_key("slice_minutes") && arguments.contains_key("slice_seconds") {
                 return Some("slice_minutes and slice_seconds are mutually exclusive".into());
+            }
+        }
+        "power_off" => {
+            if let Some(reason) = arguments.get("reason") {
+                let Some(s) = reason.as_str() else {
+                    return Some("power_off reason must be a string".into());
+                };
+                if s.chars().count() > 120 || s.chars().any(char::is_control) {
+                    return Some("power_off reason must be <= 120 printable characters".into());
+                }
+            }
+        }
+        "scratch_run" => {
+            use playtime_protocol::scratchpad::{MAX_SCRATCH_CODE_BYTES, validate_relative_path};
+            let has_code = arguments.contains_key("code");
+            let has_script = arguments.contains_key("script");
+            if has_code == has_script {
+                return Some("scratch_run requires exactly one of code or script".into());
+            }
+            if let Some(code) = arguments.get("code").and_then(Value::as_str) {
+                if code.trim().is_empty() {
+                    return Some("scratch_run code must be non-empty".into());
+                }
+                if code.len() > MAX_SCRATCH_CODE_BYTES {
+                    return Some("scratch_run code exceeds 64 KiB".into());
+                }
+            }
+            if let Some(script) = arguments.get("script").and_then(Value::as_str)
+                && let Err(err) = validate_relative_path(script, false)
+            {
+                return Some(format!("Invalid scratch_run script: {err}"));
+            }
+            if let Some(images) = arguments.get("preview_images").and_then(Value::as_array) {
+                for item in images {
+                    let Some(path) = item.as_str() else {
+                        return Some("Invalid preview_images entry".into());
+                    };
+                    if let Err(err) = validate_relative_path(path, false) {
+                        return Some(format!("Invalid preview_images path: {err}"));
+                    }
+                }
+            }
+        }
+        "scratch_files" => {
+            use playtime_protocol::scratchpad::{
+                MAX_SCRATCH_FILE_CONTENT_BYTES, validate_relative_path,
+            };
+            let root = arguments
+                .get("root")
+                .and_then(Value::as_str)
+                .unwrap_or("scratch");
+            let path = arguments.get("path").and_then(Value::as_str);
+            match arguments.get("action").and_then(Value::as_str) {
+                Some("list") => {
+                    if arguments.contains_key("content") {
+                        return Some("scratch_files list does not accept content".into());
+                    }
+                    if let Some(p) = path
+                        && let Err(err) = validate_relative_path(p, true)
+                    {
+                        return Some(format!("Invalid scratch_files path: {err}"));
+                    }
+                }
+                Some("read") => {
+                    if arguments.contains_key("content") {
+                        return Some("scratch_files read does not accept content".into());
+                    }
+                    let Some(p) = path else {
+                        return Some("scratch_files read requires path".into());
+                    };
+                    if let Err(err) = validate_relative_path(p, false) {
+                        return Some(format!("Invalid scratch_files path: {err}"));
+                    }
+                }
+                Some("write") => {
+                    if root == "in" {
+                        return Some("scratch_files root='in' is read-only".into());
+                    }
+                    let Some(p) = path else {
+                        return Some("scratch_files write requires path".into());
+                    };
+                    if let Err(err) = validate_relative_path(p, false) {
+                        return Some(format!("Invalid scratch_files path: {err}"));
+                    }
+                    let Some(content) = arguments.get("content").and_then(Value::as_str) else {
+                        return Some("scratch_files write requires content".into());
+                    };
+                    if content.len() > MAX_SCRATCH_FILE_CONTENT_BYTES {
+                        return Some("scratch_files content exceeds 128 KiB".into());
+                    }
+                }
+                Some("delete") => {
+                    if root == "in" {
+                        return Some("scratch_files root='in' is read-only".into());
+                    }
+                    if arguments.contains_key("content") {
+                        return Some("scratch_files delete does not accept content".into());
+                    }
+                    let Some(p) = path else {
+                        return Some("scratch_files delete requires path".into());
+                    };
+                    if let Err(err) = validate_relative_path(p, false) {
+                        return Some(format!("Invalid scratch_files path: {err}"));
+                    }
+                }
+                _ => return Some("Invalid scratch_files action".into()),
             }
         }
         _ => {}
@@ -585,6 +764,44 @@ mod tests {
         );
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":1})).is_some());
         assert!(validate_call(&tools, "survey_from_here", &json!({"stops":9})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "survey_from_here",
+                &json!({"angles_deg":[-45,0,45],"include_depth":true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "survey_from_here",
+                &json!({"angles_deg":[-45,0,45],"stops":3})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(&tools, "survey_from_here", &json!({"angles_deg":[-200,0]})).is_some()
+        );
+        assert!(validate_call(&tools, "recall_view", &json!({})).is_none());
+        assert!(validate_call(&tools, "recall_view", &json!({"view_id":"v1"})).is_none());
+        assert!(validate_call(&tools, "recall_view", &json!({"landmark":"totoro"})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "recall_view",
+                &json!({"view_id":"v1","landmark":"totoro"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "step",
+                &json!({"kind":"forward","distance_m":0.15,"look_after":true})
+            )
+            .is_none()
+        );
         assert!(validate_call(&tools, "survey_from_here", &json!({"unknown_key":1})).is_some());
         assert!(validate_call(&tools, "set_display", &json!({})).is_some());
         assert!(
@@ -598,6 +815,133 @@ mod tests {
         assert!(validate_call(&tools, "set_display", &json!({"mood":"clear"})).is_none());
         assert!(validate_call(&tools, "set_display", &json!({"mood":"angry"})).is_some());
         assert!(validate_call(&tools, "set_display", &json!({"led_head":300})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_file":"oled.png","invert":true,"ttl_s":30})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_file":"oled.png","text":"conflict"})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "set_display", &json!({"invert":true})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_file":"../escape.png"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_files":["f0.png","f1.png"],"fps":6,"loop":true,"ttl_s":60})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_file":"a.gif","bitmap_files":["f0.png","f1.png"]})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "set_display", &json!({"fps":5})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_display",
+                &json!({"bitmap_files":["f0.png","../bad.png"]})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "power_off", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "power_off",
+                &json!({"reason":"operator requested shutdown"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "power_off", &json!({"reason":"bad\nline"})).is_some());
+
+        let scratch_tools = playtime_protocol::scratchpad::scratchpad_tool_schemas();
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_run",
+                &json!({"code":"print(1+1)","preview_images":["out.png"],"timeout_s":5})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_run",
+                &json!({"script":"helper.py","args":["--fast"]})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&scratch_tools, "scratch_run", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_run",
+                &json!({"code":"print(1)","script":"a.py"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_run",
+                &json!({"code":"print(1)","preview_images":["../bad.png"]})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_files",
+                &json!({"action":"list","root":"in"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_files",
+                &json!({"action":"write","path":"a.py","content":"x=1"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_files",
+                &json!({"action":"write","root":"in","path":"a.py","content":"x=1"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &scratch_tools,
+                "scratch_files",
+                &json!({"action":"read","path":"../secret"})
+            )
+            .is_some()
+        );
     }
 
     #[test]

@@ -78,12 +78,13 @@ impl Effects for Fixture {
                     let report = json!({"status":"completed","summary":format!("Checked{}", " details".repeat(self.summary_padding)),"changes":[],"verification":checks,"remaining_work":[],"questions":[],"blockers":[]});
                     json!({"role":"assistant","content":report.to_string()})
                 };
+                let prompt_tokens = (request.context_input_bound / 2).max(200);
                 Outcome::ModelCompleted {
                     response: ModelResponse {
                         message,
                         done: true,
                         generated_tokens: Some(50),
-                        prompt_tokens: Some(200),
+                        prompt_tokens: Some(prompt_tokens),
                     },
                     finish_reason: "stop".into(),
                 }
@@ -141,7 +142,7 @@ async fn shared_driver_retains_evidence_and_resumes_worker_history() {
             worker::EvidenceEffects::new(
                 Fixture {
                     stale_reference: previous_reference.clone(),
-                    summary_padding: if turn == 0 { 1000 } else { 0 },
+                    summary_padding: if turn == 0 { 1500 } else { 0 },
                     ..Default::default()
                 },
                 artifacts,

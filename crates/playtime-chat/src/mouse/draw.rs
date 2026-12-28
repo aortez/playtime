@@ -93,6 +93,13 @@ impl Canvas {
                 .stroke_path(&path, &paint(c), &stroke, Transform::identity(), None);
         }
     }
+    pub(super) fn text_width(&self, size: f32, label: &str) -> f32 {
+        let font = self.font.as_scaled(PxScale::from(size));
+        label
+            .chars()
+            .map(|ch| font.h_advance(font.glyph_id(ch)))
+            .sum()
+    }
     pub(super) fn text(&mut self, mut x: f32, y: f32, size: f32, label: &str, c: Color) {
         let scale = PxScale::from(size);
         let font = self.font.as_scaled(scale);
@@ -255,7 +262,7 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             pixels[i..i + 4].copy_from_slice(&color);
         }
     }
-    // Draw the optical fan only when the geometry is known.
+    // Draw the optical fan only when the geometry is reported.
     if let Some((pan, fov)) = map.pan_deg.zip(map.camera_fov_deg) {
         let half = fov as f32 / 2.;
         let pan = pan as f32;
@@ -268,9 +275,25 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
                 length,
             ));
         }
-        c.polygon(&fan, [248, 186, 57, 66]);
+        let fill_alpha = if map.camera_fov_calibrated { 66 } else { 42 };
+        c.polygon(&fan, [248, 186, 57, fill_alpha]);
         for a in [pan - half, pan + half] {
             c.line(CENTER, offset(CENTER, a, length), 2., AMBER);
+        }
+    }
+    // Draw subtle observed-heading sightline ticks (true chassis/camera heading only,
+    // never fabricating a lens cone when uncalibrated).
+    let in_map = |(x, y): XY| (26.0..=738.0).contains(&x) && (64.0..=776.0).contains(&y);
+    let tick_len = (ppm * 0.28).clamp(20.0, 44.0);
+    for s in &map.sightings {
+        let p = xy(s.position);
+        let rel = (s.heading_deg - map.pose.heading_deg) as f32;
+        let tip = offset(p, rel, tick_len);
+        if in_map(p) && in_map(tip) {
+            c.line(p, tip, 2.0, [233, 157, 21, 165]);
+            c.line(tip, offset(tip, rel + 145.0, 7.0), 1.8, [233, 157, 21, 185]);
+            c.line(tip, offset(tip, rel - 145.0, 7.0), 1.8, [233, 157, 21, 185]);
+            c.disk(p, 2.8, [233, 157, 21, 185]);
         }
     }
     for pair in map.trail.windows(2) {
@@ -342,7 +365,16 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         112.,
         17.,
         &match map.pan_deg.zip(map.camera_fov_deg) {
-            Some((pan, fov)) => format!("Pan {pan:+.0}°  FOV {fov:.0}°"),
+            Some((pan, fov)) if map.camera_fov_calibrated => {
+                format!("Pan {pan:+.0}°  FOV {fov:.0}°")
+            }
+            Some((pan, fov)) if pan.abs() >= 0.5 => {
+                format!("Pan {pan:+.0}°  ~FOV {fov:.0}°")
+            }
+            Some((_, fov)) => format!("Approx FOV {fov:.0}°"),
+            None if !map.sightings.is_empty() => {
+                format!("Uncalibrated · {} views", map.sightings.len())
+            }
             None => "Uncalibrated".into(),
         },
         DIM,
@@ -457,9 +489,11 @@ mod projection_tests {
             cells: vec![FREE; 4],
             pan_deg: Some(0.),
             camera_fov_deg: Some(60.),
+            camera_fov_calibrated: true,
             trail: vec![],
             trail_headings_deg: vec![],
             trail_saved_to_disk: false,
+            sightings: vec![],
             landmarks: vec![],
             viewpoints: vec![],
         };

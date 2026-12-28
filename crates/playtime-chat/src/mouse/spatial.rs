@@ -122,6 +122,7 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         pose: m.pose,
         pan_deg: None,
         camera_fov_deg: None,
+        camera_fov_calibrated: false,
         min_x_m: g.min_x_m,
         min_y_m: g.min_y_m,
         cell_m: g.cell_m,
@@ -131,6 +132,7 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
         trail,
         trail_headings_deg,
         trail_saved_to_disk: m.trail_saved_to_disk.unwrap_or(false),
+        sightings: Vec::new(),
         landmarks: m
             .landmarks
             .into_iter()
@@ -280,7 +282,98 @@ fn accepted_route_signature(resp: &Value, plan: Option<&Value>, initial_id: u64)
 }
 enum Route {
     Pivot(f64),
-    Path(Vec<Waypoint>),
+    Path {
+        points: Vec<Waypoint>,
+        truncated: bool,
+    },
+}
+
+const MAX_VIEWPOINT_STEP_RADIUS_M: f64 = 1.18;
+const MAX_VIEWPOINT_STEP_LEN_M: f64 = 2.35;
+const MIN_VIEWPOINT_SEG_M: f64 = 0.055;
+const MAX_VIEWPOINT_PTS: usize = 12;
+
+/// Clip a rover-local polyline to a single-step-safe prefix (within `MAX_VIEWPOINT_STEP_RADIUS_M`,
+/// `MAX_VIEWPOINT_STEP_LEN_M`, and `MAX_VIEWPOINT_PTS`) while dropping sub-5.5 cm micro-segments.
+fn clip_and_simplify_local_path(raw_local: &[(f64, f64)]) -> (Vec<Waypoint>, bool) {
+    let mut clipped: Vec<(f64, f64)> = Vec::with_capacity(raw_local.len());
+    let mut prev = (0.0_f64, 0.0_f64);
+    let mut acc_len = 0.0_f64;
+    let mut truncated = false;
+
+    for &(cx, cy) in raw_local {
+        if !cx.is_finite() || !cy.is_finite() {
+            return (Vec::new(), false);
+        }
+        let dx = cx - prev.0;
+        let dy = cy - prev.1;
+        let seg_len = dx.hypot(dy);
+        if seg_len < 1e-6 {
+            continue;
+        }
+        let rad = cx.hypot(cy);
+        let over_rad = rad > MAX_VIEWPOINT_STEP_RADIUS_M;
+        let over_len = acc_len + seg_len > MAX_VIEWPOINT_STEP_LEN_M;
+        if over_rad || over_len {
+            let mut t = 1.0_f64;
+            if over_len {
+                t = t.min(((MAX_VIEWPOINT_STEP_LEN_M - acc_len) / seg_len).clamp(0.0, 1.0));
+            }
+            if over_rad {
+                // Solve |prev + t * (cur - prev)|^2 = R^2 with |prev| <= R < |cur|.
+                let a = dx * dx + dy * dy;
+                let b = 2.0 * (prev.0 * dx + prev.1 * dy);
+                let c = prev.0 * prev.0 + prev.1 * prev.1
+                    - MAX_VIEWPOINT_STEP_RADIUS_M * MAX_VIEWPOINT_STEP_RADIUS_M;
+                let disc = (b * b - 4.0 * a * c).max(0.0);
+                let t_rad = ((-b + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0);
+                t = t.min(t_rad);
+            }
+            let px = prev.0 + t * dx;
+            let py = prev.1 + t * dy;
+            if (px - prev.0).hypot(py - prev.1) >= 1e-4 {
+                clipped.push((px, py));
+            }
+            truncated = true;
+            break;
+        }
+        clipped.push((cx, cy));
+        acc_len += seg_len;
+        prev = (cx, cy);
+    }
+
+    let mut simplified: Vec<(f64, f64)> = Vec::with_capacity(clipped.len().min(MAX_VIEWPOINT_PTS));
+    let mut last_emitted = (0.0_f64, 0.0_f64);
+    for (idx, &(px, py)) in clipped.iter().enumerate() {
+        let is_last = idx + 1 == clipped.len();
+        let d = (px - last_emitted.0).hypot(py - last_emitted.1);
+        if d >= MIN_VIEWPOINT_SEG_M {
+            if simplified.len() == MAX_VIEWPOINT_PTS {
+                truncated = true;
+                break;
+            }
+            simplified.push((px, py));
+            last_emitted = (px, py);
+        } else if is_last && !simplified.is_empty() {
+            let prior = if simplified.len() >= 2 {
+                simplified[simplified.len() - 2]
+            } else {
+                (0.0, 0.0)
+            };
+            if (px - prior.0).hypot(py - prior.1) >= MIN_VIEWPOINT_SEG_M {
+                *simplified.last_mut().unwrap() = (px, py);
+            }
+        }
+    }
+
+    let points = simplified
+        .into_iter()
+        .map(|(dx_m, dy_m)| Waypoint {
+            dx_m: round_mm(dx_m),
+            dy_m: round_mm(dy_m),
+        })
+        .collect();
+    (points, truncated)
 }
 
 // The same limits drive both what the model sees and what it can request.
@@ -298,16 +391,16 @@ fn candidate_route(m: &SpatialMap, v: &Viewpoint) -> Result<Route> {
     {
         return Err("invalid_viewpoint_route".into());
     }
-    let mut points = Vec::new();
+    let mut raw_local = Vec::with_capacity(v.path.len());
     for (i, &p) in v.path.iter().enumerate() {
         if i == 0 && p.distance(m.pose.position) < 0.05 {
             continue;
         }
-        let (dx_m, dy_m) = m.pose.local(p);
-        points.push(Waypoint { dx_m, dy_m });
+        raw_local.push(m.pose.local(p));
     }
+    let (points, truncated) = clip_and_simplify_local_path(&raw_local);
     validate_path(&points)?;
-    Ok(Route::Path(points))
+    Ok(Route::Path { points, truncated })
 }
 
 const MAX_ROUTE_WAYPOINTS: usize = 32;
@@ -484,14 +577,27 @@ fn compact_space(m: &SpatialMap) -> Value {
             travel += last.distance(p);
             last = p;
         }
-        let problem = candidate_route(m, v).err().map(|e| e.to_string());
-        let pin = m.blocking_pin(&v.path, CLEARANCE + KEEP_OUT_MARGIN);
-        views.push(json!({
+        let (problem, truncated, check_path): (Option<String>, bool, Vec<Point>) =
+            match candidate_route(m, v) {
+                Ok(Route::Pivot(_)) => (None, false, v.path.clone()),
+                Ok(Route::Path { points, truncated }) => (
+                    None,
+                    truncated,
+                    points.iter().map(|p| p.world(m.pose)).collect(),
+                ),
+                Err(e) => (Some(e.to_string()), false, v.path.clone()),
+            };
+        let pin = m.blocking_pin(&check_path, CLEARANCE + KEEP_OUT_MARGIN);
+        let mut item = json!({
             "id":v.id,"pose":v.pose,"bearing_deg":bearing.round(),
             "travel_m":(travel*100.).round()/100.,"predicted_new_m2":v.predicted_new_m2,
             "blocked_by":pin.map(|l|&l.label),"route_error":problem,
             "route_available":pin.is_none() && problem.is_none()
-        }));
+        });
+        if truncated {
+            item["truncated"] = json!(true);
+        }
+        views.push(item);
     }
     // Keep the text side of each frame bounded even on a fully pinned map.
     // Every pin remains in the raster and participates in route checks.
@@ -533,18 +639,50 @@ impl MouseWorkspace {
     ) -> Result<Outcome> {
         let body = self.fetch_vitals(deadline, cancel.clone()).await?;
         let mut map = self.get_scene(deadline, cancel.clone()).await?;
+        map.sightings = self.views.map_sightlines(32);
         if self.sim.is_none() {
-            // The live map is valid independently of gimbal telemetry. Only show
-            // a reported axis, never copy the simulated lens onto a live map.
+            // The live map is valid independently of gimbal telemetry. Only draw a
+            // lens cone when `moused` explicitly reports an optical FOV (marking it
+            // approximate unless `projection_calibrated` is true); never invent one.
             map.pan_deg = body["gimbal_pan_deg"].as_f64();
+            if body["projection_calibrated"] == true
+                && let Some(fov) = body["horizontal_fov_deg"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+            {
+                map.camera_fov_deg = Some(fov);
+                map.camera_fov_calibrated = true;
+                if map.pan_deg.is_none() {
+                    map.pan_deg = Some(0.0);
+                }
+            } else if let Some(fov) = body["camera_profile"]["horizontal_fov_deg"]
+                .as_f64()
+                .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+            {
+                map.camera_fov_deg = Some(fov);
+                map.camera_fov_calibrated = false;
+                if map.pan_deg.is_none() {
+                    map.pan_deg = Some(0.0);
+                }
+            }
         }
         let mut space = compact_space(&map);
+        let recent_views = self.views.list_recent(8);
+        if !recent_views.is_empty() {
+            space["recent_views"] = Value::Array(recent_views);
+        }
         if let Some(sim) = &self.sim {
             // Camera coverage changes while stationary, independently of
             // the map revision. Recheck the actual path again in follow().
             for (idx, view) in map.viewpoints.iter().enumerate() {
                 let item = &mut space["viewpoints"][idx];
-                if let Some(veto) = sim.visual_check(&view.path) {
+                let check_path: Vec<Point> = match candidate_route(&map, view) {
+                    Ok(Route::Path { points, .. }) => {
+                        points.iter().map(|p| p.world(map.pose)).collect()
+                    }
+                    _ => view.path.clone(),
+                };
+                if let Some(veto) = sim.visual_check(&check_path) {
                     item["route_available"] = json!(false);
                     item["visual_check"] = veto;
                 } else {
@@ -607,6 +745,8 @@ impl MouseWorkspace {
             "experience": self.recent,
             "purpose": {"mission": self.mission}
         });
+        self.publish_scratch_bytes("latest_map.png", &png);
+        self.publish_scratch_json("map_state.json", &result);
         Ok(Outcome::ToolWithImages {
             result,
             images: vec![img],
@@ -668,6 +808,8 @@ impl MouseWorkspace {
             "stops_requested",
             "completed_full_circle",
             "net_drift_m",
+            "view_id",
+            "linked_view_id",
         ] {
             if let Some(v) = res.get(k) {
                 item[k] = v.clone();
@@ -742,17 +884,84 @@ impl MouseWorkspace {
         let initial_id = resp["step_id"].as_u64().ok_or("missing accepted step id")?;
         let plan = resp.get("plan").filter(|v| !v.is_null()).cloned();
         let initial_route_sig = accepted_route_signature(&resp, plan.as_ref(), initial_id);
+        let oled_route = if self.oled_supported {
+            extract_oled_route_points(endpoint, &payload, plan.as_ref())
+        } else {
+            None
+        };
+        let oled_mode_label = match endpoint {
+            "/goto" => "GOTO",
+            "/orbit" => "ORBIT",
+            "/path" => "PATH",
+            _ => "MOVE",
+        };
+        let mut last_oled_push: Option<Instant> = None;
+        if let Some((ref pts, total_len)) = oled_route {
+            let segs = pts.len().saturating_sub(1).max(1);
+            let fb = super::oled_viz::render_route_progress_oled(
+                pts,
+                0,
+                0.0,
+                oled_mode_label,
+                &format!("SEG 1/{segs}"),
+                (total_len > 0.0).then_some(total_len),
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            last_oled_push = Some(Instant::now());
+        }
         let mut id = initial_id;
         let mut replanned = false;
+        let mut poll_transport_errors = 0u8;
         loop {
             bounded(deadline, &cancel, async {
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 Ok(())
             })
             .await?;
-            let status = self
+            let status = match self
                 .live_get_json("/motion", deadline, cancel.clone())
-                .await?;
+                .await
+            {
+                Ok(status) => {
+                    poll_transport_errors = 0;
+                    status
+                }
+                Err(err)
+                    if poll_transport_errors < 2
+                        && !cancel.is_cancelled()
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(400)
+                        && err.downcast_ref::<reqwest::Error>().is_some() =>
+                {
+                    poll_transport_errors += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some((ref pts, total_len)) = oled_route
+                && last_oled_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+                && consistent_active_step_id(&status) == Some(id)
+            {
+                let total_segs = pts.len().saturating_sub(1).max(1);
+                let active_seg = status["path_active_segment"]
+                    .as_u64()
+                    .map(|s| (s as usize).min(total_segs.saturating_sub(1)))
+                    .unwrap_or(0);
+                let rem_m = status["path_remaining_m"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let frac = estimate_segment_fraction(pts, active_seg, rem_m, total_len);
+                let fb = super::oled_viz::render_route_progress_oled(
+                    pts,
+                    active_seg,
+                    frac,
+                    oled_mode_label,
+                    &format!("SEG {}/{total_segs}", active_seg + 1),
+                    rem_m,
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+                last_oled_push = Some(Instant::now());
+            }
             let done = &status["last_step"];
             if done["step_id"] == id {
                 if let Some(raw_next) = done.get("replaced_by_step_id").filter(|v| !v.is_null()) {
@@ -812,6 +1021,15 @@ impl MouseWorkspace {
                 let mut result = json!({"ok":success,"step_id":id,"move":done["move_spec"],
                     "stop_reason":done["stop_reason"],"settled":done["settled_at_rest"],"gyro_deg":done["gyro_deg"],
                     "travel_cm":done["travel_cm"],"duration_ms":done["duration_ms"]});
+                if let Some(clr) = status["lidar"]["forward_clearance_m"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    result["forward_clearance_m"] = json!(round_mm(clr));
+                }
+                if let Some(reflex_veto) = status["lidar"]["reflex_veto"].as_bool() {
+                    result["reflex_veto"] = json!(reflex_veto);
+                }
                 if replanned {
                     result["replanned"] = json!(true);
                     result["initial_step_id"] = json!(initial_id);
@@ -960,23 +1178,67 @@ impl MouseWorkspace {
             return Err("radius_m outside 0.04..0.50".into());
         }
         let map = self.get_scene(deadline, cancel.clone()).await?;
-        let pairs = [("dx_m", "dy_m"), ("x_m", "y_m"), ("bearing_deg", "range_m")];
-        let mut inputs = pairs
-            .into_iter()
-            .filter(|(a, b)| !args[a].is_null() || !args[b].is_null());
-        let (a, b) = inputs.next().ok_or("missing landmark position")?;
-        if inputs.next().is_some() {
+        let has_local = !args["dx_m"].is_null() || !args["dy_m"].is_null();
+        let has_world = !args["x_m"].is_null() || !args["y_m"].is_null();
+        let has_bearing = !args["bearing_deg"].is_null();
+        let has_world_heading = !args["world_heading_deg"].is_null();
+        let has_range = !args["range_m"].is_null();
+        let mode_count = usize::from(has_local)
+            + usize::from(has_world)
+            + usize::from(has_bearing)
+            + usize::from(has_world_heading);
+        if mode_count == 0 {
+            if has_range {
+                return Err(
+                    "range_m requires either bearing_deg (body-relative) or world_heading_deg (map-frame)"
+                        .into(),
+                );
+            }
+            return Err(
+                "missing landmark position: pass (x_m, y_m), (dx_m, dy_m), (bearing_deg, range_m), or (world_heading_deg, range_m)"
+                    .into(),
+            );
+        }
+        if mode_count > 1 || ((has_local || has_world) && has_range) {
             return Err("choose exactly one coordinate pair".into());
         }
-        let x = args[a].as_f64().ok_or("missing first coordinate")?;
-        let y = args[b].as_f64().ok_or("missing second coordinate")?;
-        let pos = match a {
-            "dx_m" => map.pose.world(x, y),
-            "bearing_deg" if (0.05..=8.).contains(&y) && x.abs() <= 180. => map
-                .pose
-                .world(y * x.to_radians().cos(), y * x.to_radians().sin()),
-            "x_m" => Point::new(x, y),
-            _ => return Err("invalid bearing or distance".into()),
+        let pos = if has_local {
+            let dx = args["dx_m"].as_f64().ok_or("missing first coordinate")?;
+            let dy = args["dy_m"].as_f64().ok_or("missing second coordinate")?;
+            map.pose.world(dx, dy)
+        } else if has_world {
+            let x = args["x_m"].as_f64().ok_or("missing first coordinate")?;
+            let y = args["y_m"].as_f64().ok_or("missing second coordinate")?;
+            Point::new(x, y)
+        } else if has_bearing {
+            let bearing = args["bearing_deg"]
+                .as_f64()
+                .ok_or("missing first coordinate")?;
+            let range = args["range_m"]
+                .as_f64()
+                .ok_or("missing second coordinate")?;
+            if !(0.05..=8.).contains(&range) || !bearing.is_finite() || bearing.abs() > 180. {
+                return Err("invalid bearing or distance".into());
+            }
+            map.pose.world(
+                range * bearing.to_radians().cos(),
+                range * bearing.to_radians().sin(),
+            )
+        } else {
+            let heading = args["world_heading_deg"]
+                .as_f64()
+                .ok_or("missing first coordinate")?;
+            let range = args["range_m"]
+                .as_f64()
+                .ok_or("missing second coordinate")?;
+            if !(0.05..=8.).contains(&range) || !heading.is_finite() || heading.abs() > 360. {
+                return Err("invalid world_heading_deg or distance".into());
+            }
+            let (s, c) = heading.to_radians().sin_cos();
+            Point::new(
+                map.pose.position.x_m + range * s,
+                map.pose.position.y_m + range * c,
+            )
         };
         let pin = Landmark {
             label: name.to_owned(),
@@ -1015,10 +1277,27 @@ impl MouseWorkspace {
                 }
             }
         };
+        let view_id_arg = match args.get("view_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 32)
+                    .ok_or("view_id must be a non-empty string (<= 32 chars)")?;
+                Some(s.to_owned())
+            }
+        };
+        let note_str = args["note"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(240)
+            .collect::<String>();
         let payload = json!({"name":name,"x_m":pos.x_m,"y_m":pos.y_m,"radius_m":radius,"low_obstacle":low,
             "kind":kind,
-            "note":args["note"].as_str().unwrap_or("").chars().take(240).collect::<String>()});
-        let result = if let Some(sim) = &mut self.sim {
+            "note":note_str});
+        let mut result = if let Some(sim) = &mut self.sim {
             if let Some(p) = sim
                 .pins
                 .iter_mut()
@@ -1034,6 +1313,33 @@ impl MouseWorkspace {
             self.live_post_json("/landmarks", Some(&payload), deadline, cancel)
                 .await?
         };
+        if let Some(vid) = view_id_arg {
+            let linked = self.views.link_landmark(
+                &vid,
+                name,
+                (!note_str.is_empty()).then_some(note_str.as_str()),
+            );
+            if let Some(linked_id) = linked {
+                self.views.save_for_notes(&self.notes_path);
+                result["linked_view_id"] = json!(linked_id);
+            } else {
+                result["linked_view_id"] = Value::Null;
+            }
+        }
+        let (local_f, local_r) = map.pose.local(pos);
+        let resolved_range_m = local_f.hypot(local_r);
+        let resolved_bearing_deg = if resolved_range_m > 1e-6 {
+            local_r.atan2(local_f).to_degrees()
+        } else {
+            0.0
+        };
+        let resolved_world_heading_deg =
+            (map.pose.heading_deg + resolved_bearing_deg).rem_euclid(360.0);
+        result["resolved_from_pose"] = json!({
+            "bearing_deg": round_tenth(resolved_bearing_deg),
+            "world_heading_deg": round_tenth(resolved_world_heading_deg),
+            "range_m": round_mm(resolved_range_m),
+        });
         self.offered = None;
         Ok(result)
     }
@@ -1057,6 +1363,7 @@ impl MouseWorkspace {
             Some(p)
         };
         let map = self.get_scene(deadline, cancel.clone()).await?;
+        let mut nav_truncated = false;
         let path = if let Some(path) = path {
             path
         } else {
@@ -1095,7 +1402,10 @@ impl MouseWorkspace {
                         .tool_step(&json!({"kind":"pivot","angle_deg":angle}), deadline, cancel)
                         .await;
                 }
-                Ok(Route::Path(points)) => points,
+                Ok(Route::Path { points, truncated }) => {
+                    nav_truncated = truncated;
+                    points
+                }
             }
         };
         let world: Vec<_> = path.iter().map(|p| p.world(map.pose)).collect();
@@ -1109,11 +1419,18 @@ impl MouseWorkspace {
             return Ok(veto);
         }
         self.offered = None;
-        if let Some(sim) = &mut self.sim {
-            return Ok(sim.follow(&world));
+        let mut res = if let Some(sim) = &mut self.sim {
+            sim.follow(&world)
+        } else {
+            self.dispatch_motion("/path", json!({"waypoints":path}), false, deadline, cancel)
+                .await?
+        };
+        if nav_truncated {
+            res["truncated"] = json!(true);
+            res["partial_segment"] = json!(true);
+            res["destination_reached"] = json!(false);
         }
-        self.dispatch_motion("/path", json!({"waypoints":path}), false, deadline, cancel)
-            .await
+        Ok(res)
     }
 
     pub(super) async fn goto_tool(
@@ -1391,6 +1708,7 @@ impl MouseWorkspace {
         } = match plan_trail_legs(
             initial_scene.pose.position,
             &initial_scene.trail,
+            Some(&initial_scene),
             explicit_goal.map(|(p, _)| p),
             eff_standoff,
             max_legs,
@@ -1438,11 +1756,34 @@ impl MouseWorkspace {
         let mut distance_m = 0.0_f64;
         let mut aborted_reason: Option<String> = None;
         let mut last_pose = initial_scene.pose;
+        let oled_home_pts: Vec<(f64, f64)> = std::iter::once((
+            initial_scene.pose.position.x_m,
+            initial_scene.pose.position.y_m,
+        ))
+        .chain(full_waypoints.iter().map(|p| (p.x_m, p.y_m)))
+        .collect();
 
-        for leg_world in &legs {
+        for (leg_idx, leg_world) in legs.iter().enumerate() {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 aborted_reason = Some("cancelled_or_deadline".into());
                 break;
+            }
+            if self.oled_supported && oled_home_pts.len() >= 2 {
+                let seg_idx = (leg_idx * (oled_home_pts.len() - 1) / legs.len().max(1))
+                    .min(oled_home_pts.len().saturating_sub(2));
+                let fb = super::oled_viz::render_route_progress_oled(
+                    &oled_home_pts,
+                    seg_idx,
+                    0.15,
+                    if explicit_goal.is_none() {
+                        "HOME"
+                    } else {
+                        "BACKTRK"
+                    },
+                    &format!("LEG {}/{}", leg_idx + 1, legs.len()),
+                    Some((total_length_m - distance_m).max(0.0)),
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
             }
             let body = self.fetch_vitals(deadline, cancel.clone()).await?;
             if let Some(v) = self.motion_veto(&body) {
@@ -1483,6 +1824,11 @@ impl MouseWorkspace {
             if let Some(cm) = step_res["travel_cm"].as_f64().filter(|v| v.is_finite()) {
                 distance_m += cm / 100.0;
             }
+            // Refresh settled pose even when a leg aborts partway (e.g. obstacle_veto near goal)
+            // so `pose` and `remaining_m` reflect where Mouse actually stopped.
+            if let Ok(after) = self.get_scene(deadline, cancel.clone()).await {
+                last_pose = after.pose;
+            }
             let ok = step_res["ok"].as_bool().unwrap_or(false);
             let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
             if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
@@ -1497,9 +1843,6 @@ impl MouseWorkspace {
                 break;
             }
             legs_completed += 1;
-            if let Ok(after) = self.get_scene(deadline, cancel.clone()).await {
-                last_pose = after.pose;
-            }
         }
 
         let remaining_m = last_pose.position.distance(final_goal);
@@ -1919,10 +2262,134 @@ struct TrailLegPlan {
     truncated: bool,
 }
 
+/// Verify that every map cell touching the swept capsule around `a -> b` is known `FREE`
+/// and that no keep-out landmark blocks the segment.
+fn segment_free_in_map(map: &SpatialMap, a: Point, b: Point, clearance_m: f64) -> bool {
+    if !a.finite() || !b.finite() {
+        return false;
+    }
+    if map
+        .landmarks
+        .iter()
+        .any(|pin| pin.blocks(a, b, CLEARANCE + KEEP_OUT_MARGIN))
+    {
+        return false;
+    }
+    let pad = clearance_m + 0.5 * map.cell_m;
+    let min_x = a.x_m.min(b.x_m) - pad;
+    let max_x = a.x_m.max(b.x_m) + pad;
+    let min_y = a.y_m.min(b.y_m) - pad;
+    let max_y = a.y_m.max(b.y_m) + pad;
+    let c0 = ((min_x - map.min_x_m) / map.cell_m).floor() as isize;
+    let c1 = ((max_x - map.min_x_m) / map.cell_m).floor() as isize;
+    let r0 = ((min_y - map.min_y_m) / map.cell_m).floor() as isize;
+    let r1 = ((max_y - map.min_y_m) / map.cell_m).floor() as isize;
+    if c0 < 0 || r0 < 0 || c1 >= map.cols as isize || r1 >= map.rows as isize {
+        return false;
+    }
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            let center = Point::new(
+                map.min_x_m + (c as f64 + 0.5) * map.cell_m,
+                map.min_y_m + (r as f64 + 0.5) * map.cell_m,
+            );
+            if center.segment_distance(a, b) <= pad
+                && map.cells[r as usize * map.cols + c as usize] != FREE
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Return true if any `OCCUPIED` cell lies within `margin_m + 0.5 * cell_m` of segment `a -> b`.
+fn segment_hits_occupied(map: &SpatialMap, a: Point, b: Point, margin_m: f64) -> bool {
+    let pad = margin_m + 0.5 * map.cell_m;
+    let min_x = a.x_m.min(b.x_m) - pad;
+    let max_x = a.x_m.max(b.x_m) + pad;
+    let min_y = a.y_m.min(b.y_m) - pad;
+    let max_y = a.y_m.max(b.y_m) + pad;
+    let c0 = (((min_x - map.min_x_m) / map.cell_m).floor() as isize).max(0);
+    let c1 = (((max_x - map.min_x_m) / map.cell_m).floor() as isize).min(map.cols as isize - 1);
+    let r0 = (((min_y - map.min_y_m) / map.cell_m).floor() as isize).max(0);
+    let r1 = (((max_y - map.min_y_m) / map.cell_m).floor() as isize).min(map.rows as isize - 1);
+    if c0 > c1 || r0 > r1 {
+        return false;
+    }
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            if map.cells[r as usize * map.cols + c as usize] != OCCUPIED {
+                continue;
+            }
+            let center = Point::new(
+                map.min_x_m + (c as f64 + 0.5) * map.cell_m,
+                map.min_y_m + (r as f64 + 0.5) * map.cell_m,
+            );
+            if center.segment_distance(a, b) <= pad {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Prune genuine backtracking loops / dead-end excursions from a trail while preserving
+/// non-looping turns (like 90° L-corners around obstacles, where `arc / d <= sqrt(2) < 1.8`).
+fn prune_trail_loops(raw: &[Point], map: Option<&SpatialMap>) -> Vec<Point> {
+    if raw.len() <= 2 {
+        return raw.to_vec();
+    }
+    let mut cum = Vec::with_capacity(raw.len());
+    cum.push(0.0_f64);
+    for w in raw.windows(2) {
+        cum.push(cum.last().unwrap() + w[0].distance(w[1]));
+    }
+    // Chassis footprints overlap at <= 0.20 m (still refuses occupied walls in the map);
+    // wider shortcuts up to 0.75 m require the full swept segment to lie inside mapped FREE space.
+    const FOOTPRINT_JOIN_M: f64 = 0.20;
+    const FREE_SHORTCUT_MAX_M: f64 = 0.75;
+    const MIN_DETOUR_RATIO: f64 = 1.8;
+    const MIN_SAVINGS_M: f64 = 0.25;
+
+    let mut out = Vec::with_capacity(raw.len());
+    out.push(raw[0]);
+    let mut i = 0usize;
+    while i + 1 < raw.len() {
+        let mut next_i = i + 1;
+        for j in ((i + 2)..raw.len()).rev() {
+            let d = raw[i].distance(raw[j]);
+            let arc = cum[j] - cum[i];
+            if arc < MIN_DETOUR_RATIO * d || arc - d < MIN_SAVINGS_M {
+                continue;
+            }
+            if map.is_some_and(|m| {
+                m.landmarks
+                    .iter()
+                    .any(|pin| pin.blocks(raw[i], raw[j], CLEARANCE + KEEP_OUT_MARGIN))
+            }) {
+                continue;
+            }
+            let allowed = (d <= FOOTPRINT_JOIN_M
+                && !map.is_some_and(|m| segment_hits_occupied(m, raw[i], raw[j], 0.05)))
+                || (d <= FREE_SHORTCUT_MAX_M
+                    && map.is_some_and(|m| segment_free_in_map(m, raw[i], raw[j], CLEARANCE)));
+            if allowed {
+                next_i = j;
+                break;
+            }
+        }
+        out.push(raw[next_i]);
+        i = next_i;
+    }
+    out
+}
+
 /// Build bounded, single-step-safe backtrack legs along a previously driven trail.
 fn plan_trail_legs(
     current_pos: Point,
     trail: &[Point],
+    map: Option<&SpatialMap>,
     explicit_goal: Option<Point>,
     standoff_m: f64,
     max_legs: usize,
@@ -1955,13 +2422,18 @@ fn plan_trail_legs(
 
     // Walk along trail indices from cur_idx toward goal_idx.
     let mut raw = Vec::new();
+    raw.push(current_pos);
     if cur_idx >= goal_idx {
         for &p in trail[goal_idx..=cur_idx].iter().rev() {
-            raw.push(p);
+            if raw.last().is_none_or(|last| last.distance(p) > 0.01) {
+                raw.push(p);
+            }
         }
     } else {
         for &p in &trail[cur_idx..=goal_idx] {
-            raw.push(p);
+            if raw.last().is_none_or(|last| last.distance(p) > 0.01) {
+                raw.push(p);
+            }
         }
     }
     if raw
@@ -1993,6 +2465,8 @@ fn plan_trail_legs(
             raw.pop();
         }
     }
+
+    let raw = prune_trail_loops(&raw, map);
 
     // Simplify breadcrumbs while keeping >= 0.08 m spacing and corners.
     let mut crumbs: Vec<Point> = Vec::new();
@@ -2113,4 +2587,96 @@ fn world_leg_to_local_waypoints(pose: MapPose, leg_world: &[Point]) -> Vec<Waypo
         }
     }
     out
+}
+
+fn extract_oled_route_points(
+    endpoint: &str,
+    payload: &Value,
+    plan: Option<&Value>,
+) -> Option<(Vec<(f64, f64)>, f64)> {
+    if !matches!(endpoint, "/goto" | "/path" | "/orbit") {
+        return None;
+    }
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    if let Some(p) = plan {
+        if let Some(arr) = p.get("world_waypoints").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(x), Some(y)) = (
+                        pair.first().and_then(Value::as_f64),
+                        pair.get(1).and_then(Value::as_f64),
+                    )
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    pts.push((x, y));
+                }
+            }
+        }
+        if pts.len() < 2
+            && let Some(arr) = p.get("local_waypoints").and_then(Value::as_array)
+        {
+            pts.clear();
+            pts.push((0.0, 0.0));
+            for item in arr {
+                if let (Some(dx), Some(dy)) = (
+                    item.get("dx_m").and_then(Value::as_f64),
+                    item.get("dy_m").and_then(Value::as_f64),
+                ) && dx.is_finite()
+                    && dy.is_finite()
+                {
+                    pts.push((dx, dy));
+                }
+            }
+        }
+    }
+    if pts.len() < 2
+        && let Some(arr) = payload.get("waypoints").and_then(Value::as_array)
+    {
+        pts.clear();
+        pts.push((0.0, 0.0));
+        for item in arr {
+            if let (Some(dx), Some(dy)) = (
+                item.get("dx_m").and_then(Value::as_f64),
+                item.get("dy_m").and_then(Value::as_f64),
+            ) && dx.is_finite()
+                && dy.is_finite()
+            {
+                pts.push((dx, dy));
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        total += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    }
+    Some((pts, total))
+}
+
+fn estimate_segment_fraction(
+    pts: &[(f64, f64)],
+    active_seg: usize,
+    remaining_m: Option<f64>,
+    total_len: f64,
+) -> f64 {
+    let Some(rem) = remaining_m else {
+        return 0.5;
+    };
+    if pts.len() < 2 || total_len <= 1e-4 {
+        return 0.5;
+    }
+    let seg_len = (pts[active_seg + 1].0 - pts[active_seg].0)
+        .hypot(pts[active_seg + 1].1 - pts[active_seg].1);
+    if seg_len <= 1e-4 {
+        return 0.5;
+    }
+    let mut tail_after_active = 0.0;
+    for w in pts[active_seg + 1..].windows(2) {
+        tail_after_active += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    }
+    let rem_in_seg = (rem - tail_after_active).clamp(0.0, seg_len);
+    (1.0 - rem_in_seg / seg_len).clamp(0.0, 1.0)
 }

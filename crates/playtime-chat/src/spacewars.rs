@@ -3385,6 +3385,7 @@ mod tests {
                     log_bytes: (1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,

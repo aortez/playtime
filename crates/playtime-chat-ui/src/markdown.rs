@@ -104,20 +104,25 @@ pub fn render_markdown(ui: &mut egui::Ui, theme: &ChatTheme, text: &str) {
 }
 
 fn draw_code_block(ui: &mut egui::Ui, theme: &ChatTheme, code: &str) {
+    let inner_max_w = (ui.available_width() - 18.0).max(100.0);
     egui::Frame::NONE
         .fill(theme.bg_inset)
         .stroke(Stroke::new(1.0, theme.border_subtle))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.label(
-                    RichText::new(code.trim_end())
-                        .monospace()
-                        .small()
-                        .color(theme.sky),
-                );
-            });
+            ui.set_max_width(inner_max_w);
+            egui::ScrollArea::horizontal()
+                .max_width(inner_max_w)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(code.trim_end())
+                            .monospace()
+                            .small()
+                            .color(theme.sky),
+                    );
+                });
         });
 }
 

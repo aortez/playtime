@@ -2224,6 +2224,7 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
 
     // Dry-run preview of target="start" + custom landmark kind + live retrace with leg-2 obstacle veto.
     let mid_pose = json!({"x_m": 0.15, "y_m": 1.50, "heading_deg": 270.0});
+    let veto_pose = json!({"x_m": 0.0, "y_m": 1.35, "heading_deg": 180.0});
     let (mut ws, server) = fixture(vec![
         // 1) goto {target: "start", dry_run: true}
         map_reply(end_pose.clone()),
@@ -2232,7 +2233,7 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
         map_reply(end_pose.clone()),
         views_reply(end_pose.clone()),
         reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "green_totoro", "kind": "plushie"}})),
-        // 3) live goto {target: "start"}: initial scene, leg 1 vitals+scene+path+motion+after_scene, leg 2 vitals+scene+path+veto
+        // 3) live goto {target: "start"}: initial scene, leg 1 vitals+scene+path+motion+after_scene, leg 2 vitals+scene+path+veto+after_scene
         map_reply(end_pose.clone()),
         views_reply(end_pose.clone()),
         status(),
@@ -2247,6 +2248,8 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
         views_reply(mid_pose.clone()),
         reply("POST /path", json!({"ok": true, "step_id": 52})),
         reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 52, "stop_reason": "obstacle_veto", "settled_at_rest": true, "travel_cm": 15.0}})),
+        map_reply(veto_pose.clone()),
+        views_reply(veto_pose.clone()),
     ])
     .await;
 
@@ -2274,6 +2277,15 @@ async fn goto_retrace_trail_previews_chunks_multi_leg_and_handles_landmark_kind_
     assert_eq!(exec["arrived"], false);
     assert_eq!(exec["legs_completed"], 1);
     assert_eq!(exec["aborted_reason"], "obstacle_veto");
+    assert!(
+        (exec["pose"]["x_m"].as_f64().unwrap() - 0.0).abs() < 1e-6
+            && (exec["pose"]["y_m"].as_f64().unwrap() - 1.35).abs() < 1e-6,
+        "aborted retrace must refresh pose after leg 2 veto: {exec}"
+    );
+    assert!(
+        (exec["remaining_m"].as_f64().unwrap() - 1.35).abs() < 0.01,
+        "remaining_m must reflect post-abort pose: {exec}"
+    );
 
     let posted = server.await.unwrap();
     assert_eq!(posted[0]["kind"], "plushie");
@@ -2430,4 +2442,972 @@ async fn set_display_posts_oled_and_led_and_activity_fires_when_supported() {
     assert_eq!(posted[1]["io4"], 128);
     assert_eq!(posted[1]["io5"], 0);
     assert_eq!(posted[2]["source"], "activity");
+}
+
+#[tokio::test]
+async fn scratchpad_bridge_publishes_sensor_inputs_and_uploads_oled_bitmap_file() {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-scratch-bridge-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let notes = dir.join("mouse-notes.md");
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        dir.join("scratchpad"),
+        Some(dir.join("tool-images")),
+    ))
+    .unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "GET /status",
+            json!({
+                "power": {"v_volts": 12.05, "state": "discharging", "tether_state": "disconnected", "level": "ok"},
+                "hardware": {"camera": {"mount": "fixed"}},
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 0.91}},
+                "oled": {"mode": "pixel", "pixel_capable": true}
+            }),
+        ),
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "bitmap_b64": "AAAA"}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+    ws = ws.with_scratchpad(Some(scratch));
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["ok"], true, "{vitals}");
+
+    let run = call(
+        &mut ws,
+        "scratch_run",
+        json!({
+            "code": "import json\nfrom PIL import Image, ImageDraw\nv = json.load(open('/in/vitals.json'))\nassert abs(v['battery_v'] - 12.05) < 1e-6\nim = Image.new('1', (128, 32), 0)\nImageDraw.Draw(im).point((0, 0), fill=1)\nImageDraw.Draw(im).point((127, 31), fill=1)\nim.save('/scratch/art.png')\nprint('saved art')\n",
+            "preview_images": ["art.png"]
+        }),
+    )
+    .await;
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(run["preview_images"][0]["path"], "art.png");
+
+    let disp = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_file": "art.png", "ttl_s": 30.0}),
+    )
+    .await;
+    assert_eq!(disp["ok"], true, "{disp}");
+    assert_eq!(disp["bitmap"]["width"], 128);
+    assert_eq!(disp["bitmap"]["height"], 32);
+    assert_eq!(disp["bitmap"]["lit_pixels"], 2);
+    assert!(
+        disp["oled"].get("bitmap_b64").is_none(),
+        "should not echo raw base64"
+    );
+    let preview_sha = disp["oled_preview_sha256"].as_str().expect("preview sha");
+    assert!(
+        dir.join("tool-images")
+            .join(format!("{preview_sha}.png"))
+            .is_file()
+    );
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["source"], "llm");
+    assert_eq!(posted[0]["ttl_s"], 30.0);
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(posted[0]["bitmap_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded.len(), 512);
+    assert_eq!(decoded[0], 0x01, "(0, 0) should set page 0 bit 0");
+    assert_eq!(
+        decoded[3 * 128 + 127],
+        0x80,
+        "(127, 31) should set page 3 bit 7"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn set_display_uploads_animated_gif_and_bitmap_files_as_rle_frames() {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-oled-anim-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let notes = dir.join("mouse-notes.md");
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        dir.join("scratchpad"),
+        Some(dir.join("tool-images")),
+    ))
+    .unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "animation": {"frame_count": 3, "loop": true}}),
+        ),
+        reply(
+            "POST /oled",
+            json!({"ok": true, "mode": "pixel", "custom_bitmap": true, "animation": {"frame_count": 2, "loop": false}}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+    ws = ws.with_scratchpad(Some(scratch));
+
+    let run = call(
+        &mut ws,
+        "scratch_run",
+        json!({
+            "code": r#"
+from PIL import Image, ImageDraw
+frames = []
+for i in range(3):
+    im = Image.new("1", (128, 32), 0)
+    ImageDraw.Draw(im).rectangle((10 + i * 20, 8, 22 + i * 20, 22), fill=1)
+    im.save(f"/scratch/f{i}.png")
+    frames.append(im)
+frames[0].save("/scratch/waddle.gif", save_all=True, append_images=frames[1:], duration=[150, 250, 150], loop=0)
+print("ok")
+"#
+        }),
+    )
+    .await;
+    assert_eq!(run["ok"], true, "{run}");
+
+    // 1. Animated GIF via bitmap_file auto-expands into frames_rle_b64 + frame_delays_ms.
+    let anim_gif = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_file": "waddle.gif", "ttl_s": 120.0}),
+    )
+    .await;
+    assert_eq!(anim_gif["ok"], true, "{anim_gif}");
+    assert_eq!(anim_gif["animation"]["frame_count"], 3);
+    let sha1 = anim_gif["oled_preview_sha256"]
+        .as_str()
+        .expect("storyboard sha");
+    assert!(
+        dir.join("tool-images")
+            .join(format!("{sha1}.png"))
+            .is_file()
+    );
+
+    // 2. Explicit frame list via bitmap_files with fps and loop=false.
+    let anim_list = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_files": ["f0.png", "f2.png"], "fps": 6.0, "loop": false, "ttl_s": 60.0}),
+    )
+    .await;
+    assert_eq!(anim_list["ok"], true, "{anim_list}");
+    assert_eq!(anim_list["animation"]["frame_count"], 2);
+    assert_eq!(anim_list["animation"]["loop"], false);
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[0]["frames_rle_b64"].as_array().unwrap().len(), 3);
+    assert_eq!(posted[0]["frame_delays_ms"], json!([150, 250, 150]));
+    assert_eq!(posted[0]["loop"], true);
+    assert_eq!(posted[1]["frames_rle_b64"].as_array().unwrap().len(), 2);
+    assert_eq!(posted[1]["fps"], 6.0);
+    assert_eq!(posted[1]["loop"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn look_after_attaches_post_move_view_and_free_motion_clearance() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-look-after-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let notes = dir.join("mouse-notes.md");
+
+    let (mut ws, server) = fixture(vec![
+        // 1) step(pivot 30, look_after=true) -> GET /status, POST /step, GET /motion (with lidar),
+        //    then capture_view -> GET /status, GET /snapshot.jpg x2
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":11,"move":"pivot:30.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({
+                "mode":"idle",
+                "lidar":{"forward_clearance_m":0.784,"reflex_veto":false},
+                "last_step":{"step_id":11,"move_spec":"pivot:30.0","stop_reason":"target_reached","settled_at_rest":true,"gyro_deg":30.1,"travel_cm":0.0}
+            }),
+        ),
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":false}},
+                "world":{"pose":{"x_m":0.1,"y_m":0.2,"heading_deg":30.1}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.784,"reflex_veto":false}}
+            }),
+        ),
+        frame(20),
+        frame(21),
+        // 2) goto(dry_run=true, look_after=true) -> must NOT capture a camera frame!
+        reply(
+            "POST /goto",
+            json!({"ok":true,"dry_run":true,"plan":{"goal_world":[0.5,0.0],"total_length_m":0.4}}),
+        ),
+    ])
+    .await;
+    ws.notes_path = notes;
+
+    let req = ToolRequest {
+        name: "step".into(),
+        arguments: json!({"kind":"pivot","angle_deg":30,"look_after":true}),
+    };
+    let outcome = ws
+        .execute_tool(
+            &req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match outcome {
+        Outcome::ToolWithImages { result, images } => {
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["forward_clearance_m"], 0.784);
+            assert_eq!(result["reflex_veto"], false);
+            assert_eq!(result["look_after"]["ok"], true);
+            assert_eq!(result["look_after"]["view_id"], "v1");
+            assert_eq!(result["look_after"]["ext"], "jpg");
+            assert_eq!(result["look_after"]["forward_clearance_m"], 0.784);
+            assert_eq!(images.len(), 1);
+            assert_eq!(
+                result["look_after"]["sha256"].as_str(),
+                Some(images[0].sha256.as_str())
+            );
+        }
+        other => panic!("expected ToolWithImages from look_after, got {other:?}"),
+    }
+
+    let dry_req = ToolRequest {
+        name: "goto".into(),
+        arguments: json!({"x_m":0.5,"y_m":0.0,"dry_run":true,"look_after":true}),
+    };
+    let dry_out = ws
+        .execute_tool(
+            &dry_req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match dry_out {
+        Outcome::Tool(v) => {
+            assert_eq!(v["dry_run"], true);
+            assert!(v.get("look_after").is_none());
+        }
+        other => panic!("dry_run with look_after must not capture frame: {other:?}"),
+    }
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn visual_memory_links_recalls_across_reopen_and_propagates_calibrated_fov() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-views-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let notes = dir.join("mouse-notes.md");
+
+    let uncal_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":false}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
+    let cal_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","projection_calibrated":true,"horizontal_fov_deg":118.0}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
+    let approx_profile_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "hardware":{"camera":{"mount":"fixed","profile_label":"r06-wide-25","projection_calibrated":false,"horizontal_fov_deg":102.0,"vertical_fov_deg":67.0,"pose":{"pitch_deg":-25.0}}},
+                "world":{"pose":{"x_m":0.0,"y_m":0.0,"heading_deg":90.0}},
+                "motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.64}}
+            }),
+        )
+    };
+
+    let mut script = vec![
+        // 1) look -> records v1
+        uncal_status(),
+        frame(1),
+        frame(2),
+    ];
+    // 2) record_landmark(view_id="latest")
+    script.extend(snapshot(1, 0.5));
+    script.push(reply("POST /landmarks", json!({"ok":true})));
+    // 3) get_map_image uncalibrated (no profile) -> approx_horizontal_fov_deg == null
+    script.push(uncal_status());
+    script.extend(snapshot(2, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+    // 4) get_map_image calibrated -> approx_horizontal_fov_deg == 118.0, camera_pan_deg == 0.0
+    script.push(cal_status());
+    script.extend(snapshot(3, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+    // 5) get_map_image with nominal camera_profile (projection_calibrated=false, HFOV=102) -> approx_horizontal_fov_deg == 102.0
+    script.push(approx_profile_status());
+    script.extend(snapshot(4, 0.5));
+    script.push(reply("GET /lidar/sectors", json!({"sectors":[]})));
+
+    let (mut ws, server) = fixture(script).await;
+    ws.notes_path = notes.clone();
+
+    let shot = call(&mut ws, "look", json!({})).await;
+    assert_eq!(shot["view_id"], "v1", "{shot}");
+
+    let pin = call(
+        &mut ws,
+        "record_landmark",
+        json!({
+            "name":"totoro",
+            "dx_m":0.4,
+            "dy_m":0.0,
+            "radius_m":0.1,
+            "low_obstacle":false,
+            "kind":"plush",
+            "note":"Green plush facing robot",
+            "view_id":"latest"
+        }),
+    )
+    .await;
+    assert_eq!(pin["linked_view_id"], "v1", "{pin}");
+
+    let map_uncal = call(&mut ws, "get_map_image", json!({})).await;
+    assert!(map_uncal["space"]["approx_horizontal_fov_deg"].is_null());
+    assert!(map_uncal["space"]["camera_pan_deg"].is_null());
+    assert_eq!(map_uncal["space"]["recent_views"][0]["view_id"], "v1");
+    assert_eq!(
+        map_uncal["space"]["recent_views"][0]["landmarks"],
+        json!(["totoro"])
+    );
+
+    let map_cal = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map_cal["space"]["approx_horizontal_fov_deg"], 118.0);
+    assert_eq!(map_cal["space"]["camera_pan_deg"], 0.0);
+
+    let map_approx = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map_approx["space"]["approx_horizontal_fov_deg"], 102.0);
+    assert_eq!(map_approx["space"]["camera_pan_deg"], 0.0);
+    assert_eq!(map_approx["body"]["camera_profile"]["label"], "r06-wide-25");
+    assert_eq!(
+        map_approx["body"]["camera_profile"]["projection_calibrated"],
+        false
+    );
+
+    server.await.unwrap();
+
+    // Reopen fresh workspace pointing at the same session directory (post-compaction/restart).
+    let mut reopened = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        notes,
+    )
+    .unwrap();
+    let list = call(&mut reopened, "recall_view", json!({})).await;
+    assert_eq!(list["mode"], "list");
+    assert_eq!(list["total_views"], 1);
+    assert_eq!(list["views"][0]["view_id"], "v1");
+
+    let recall_req = ToolRequest {
+        name: "recall_view".into(),
+        arguments: json!({"landmark":"TOTORO"}),
+    };
+    let recalled = reopened
+        .execute_tool(
+            &recall_req,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await;
+    match recalled {
+        Outcome::ToolWithImages { result, images } => {
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["mode"], "recall");
+            assert_eq!(result["view_id"], "v1");
+            assert_eq!(result["landmarks"], json!(["totoro"]));
+            assert_eq!(result["ext"], "jpg");
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].media_type, "image/jpeg");
+        }
+        other => panic!("expected recalled ToolWithImages, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oled_viz_pushes_survey_compass_and_route_progress_bitmaps_when_supported() {
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-oled-viz-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        // 1) goto -> push_oled_activity ("Driving to goal"), GET /status, POST /goto,
+        //    push_oled_bitmap (route map), GET /motion (settled)
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply(
+                "POST /goto",
+                json!({
+                    "ok": true,
+                    "step_id": 9,
+                    "move": "path:0.400,0.000;0.700,0.200",
+                    "plan": {
+                        "truncated": false,
+                        "move_spec": "path:0.400,0.000;0.700,0.200",
+                        "world_waypoints": [[0.0, 0.0], [0.4, 0.0], [0.7, 0.2]]
+                    }
+                }),
+            )
+        },
+        reply("POST /oled", json!({"ok":true})),
+        reply(
+            "GET /motion",
+            json!({
+                "mode": "idle",
+                "lidar": {"forward_clearance_m": 0.9, "reflex_veto": false},
+                "last_step": {
+                    "step_id": 9,
+                    "move_spec": "path:0.400,0.000;0.700,0.200",
+                    "stop_reason": "target_reached",
+                    "settled_at_rest": true,
+                    "travel_cm": 75.0,
+                    "gyro_deg": 12.0
+                }
+            }),
+        ),
+        // 2) survey_from_here (2 stops, include_depth=false, return_to_start=false):
+        //    push_oled_activity ("Peeking sector..."), initial vitals /status, start_pose /status,
+        //    initial compass POST /oled, pivot -45 (/status, POST /step, GET /motion),
+        //    stop 1 (/status, snapshot x2, compass POST /oled),
+        //    pivot +45 (/status, POST /step, GET /motion),
+        //    stop 2 (/status, snapshot x2, compass POST /oled),
+        //    end_pose /status, final compass POST /oled
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        status(),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":10,"move":"pivot:-45.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":10,"move_spec":"pivot:-45.0","stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        status(),
+        frame(1),
+        frame(2),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":11,"move":"pivot:45.0"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":11,"move_spec":"pivot:45.0","stop_reason":"target_reached","settled_at_rest":true}}),
+        ),
+        status(),
+        frame(3),
+        frame(4),
+        reply("POST /oled", json!({"ok":true})),
+        status(),
+        reply("POST /oled", json!({"ok":true})),
+    ])
+    .await;
+    ws.oled_supported = true;
+    ws.notes_path = dir.join("mouse-notes.md");
+
+    let g = call(&mut ws, "goto", json!({"x_m": 0.7, "y_m": 0.2})).await;
+    assert_eq!(g["ok"], true, "{g}");
+
+    let s = call(
+        &mut ws,
+        "survey_from_here",
+        json!({"angles_deg": [-45, 0], "include_depth": false, "return_to_start": false}),
+    )
+    .await;
+    assert_eq!(s["ok"], true, "{s}");
+    assert_eq!(s["stops_completed"], 2);
+
+    let posted = server.await.unwrap();
+    let bitmaps: Vec<&Value> = posted
+        .iter()
+        .filter(|b| b.get("bitmap_b64").and_then(Value::as_str).is_some())
+        .collect();
+    // 1 route progress bitmap + 4 survey compass bitmaps (start, stop 1, stop 2, complete) = 5 bitmaps!
+    assert_eq!(bitmaps.len(), 5, "expected 5 OLED bitmaps, got {bitmaps:?}");
+    for b in &bitmaps {
+        assert_eq!(b["source"], "activity");
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b["bitmap_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded.len(), 512);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn step_reverse_dispatches_bounded_move_works_in_sim_and_live_get_retries_transient_drop() {
+    // 1. Live mode: reverse <= 0.20 dispatches POST /step reverse:0.150; > 0.20 rejected.
+    let (mut ws, server) = fixture(vec![
+        status(),
+        status(),
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok":true,"step_id":33,"move":"reverse:0.150"}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode":"idle","last_step":{"step_id":33,"move_spec":"reverse:0.150","stop_reason":"target_reached","settled_at_rest":true,"travel_cm":15.0}}),
+        ),
+    ])
+    .await;
+
+    let too_far = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.25}),
+    )
+    .await;
+    assert_eq!(too_far["ok"], false, "{too_far}");
+
+    let ok = call(
+        &mut ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    let bodies = server.await.unwrap();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b["move"].as_str() == Some("reverse:0.150")),
+        "expected reverse:0.150 in {bodies:?}"
+    );
+
+    // 2. Simulated mode: reverse moves backward along heading without rotating heading_deg.
+    let sim_dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-rev-sim-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig {
+            charging: false,
+            tether_state: "disconnected".into(),
+            ..Default::default()
+        }),
+        true,
+        sim_dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let start_y = sim_ws.sim.as_ref().unwrap().pose.position.y_m;
+    let start_h = sim_ws.sim.as_ref().unwrap().pose.heading_deg;
+    let rev = call(
+        &mut sim_ws,
+        "step",
+        json!({"kind": "reverse", "distance_m": 0.15}),
+    )
+    .await;
+    assert_eq!(rev["ok"], true, "{rev}");
+    assert_eq!(rev["move"], "reverse:0.150");
+    let after = sim_ws.sim.as_ref().unwrap().pose;
+    assert!((after.position.y_m - (start_y - 0.15)).abs() < 1e-6);
+    assert!((after.heading_deg - start_h).abs() < 1e-6);
+    let _ = fs::remove_dir_all(&sim_dir);
+
+    // 3. Transient transport drop on an idempotent GET retries once and succeeds.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // First connection: accept, read request, drop immediately without response (simulating keep-alive EOF).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s1.read(&mut buf).await;
+        drop(s1);
+        // Second connection: return valid 200 JSON.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        let body = r#"{"sectors":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s2.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-get-retry-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let retry_ws = MouseWorkspace::open(
+        MouseTarget::Live {
+            base_url: format!("http://{addr}"),
+        },
+        true,
+        dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let got = retry_ws
+        .live_get_json(
+            "/lidar/sectors",
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("transient GET drop should retry once and succeed");
+    assert_eq!(got["sectors"], json!([]));
+    srv.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    // 4. dispatch_motion survives transient GET /motion transport drops without wedging
+    //    `previous_motion_unconfirmed`.
+    let m_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m_addr = m_listener.local_addr().unwrap();
+    let m_srv = tokio::spawn(async move {
+        let mut motion_polls = 0u8;
+        for _ in 0..8 {
+            let Ok((mut s, _)) = m_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /motion ") {
+                motion_polls += 1;
+                if motion_polls <= 3 {
+                    // Drop the first 3 /motion TCP attempts (exhausting 1 live_get_bytes call
+                    // + triggering dispatch_motion's poll-loop retry!).
+                    drop(s);
+                    continue;
+                }
+                let body = r#"{"mode":"idle","last_step":{"step_id":77,"move_spec":"pivot:30.0","stop_reason":"target_reached","settled_at_rest":true,"travel_cm":0.0,"gyro_deg":29.5}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                break;
+            }
+            let (code, body) = if first.starts_with("GET /status ") {
+                (
+                    "200 OK",
+                    r#"{"hardware":{"camera":{"mount":"fixed"}},"power":{"tether_state":"disconnected","state":"discharging","v_volts":11.9},"motion":{"motion_enabled":true,"mode":"idle","lidar":{"forward_clearance_m":0.9,"forward_coverage_ok":true,"reflex_veto":false}}}"#,
+                )
+            } else if first.starts_with("POST /step ") {
+                (
+                    "202 Accepted",
+                    r#"{"ok":true,"step_id":77,"move":"pivot:30.0"}"#,
+                )
+            } else {
+                ("200 OK", r#"{"ok":true}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+    let m_dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-motion-poll-retry-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let mut m_ws = MouseWorkspace::open(
+        MouseTarget::Live {
+            base_url: format!("http://{m_addr}"),
+        },
+        true,
+        m_dir.join("mouse-notes.md"),
+    )
+    .unwrap();
+    let step_res = call(
+        &mut m_ws,
+        "step",
+        json!({"kind": "pivot", "angle_deg": 30.0}),
+    )
+    .await;
+    assert_eq!(step_res["ok"], true, "{step_res}");
+    assert!(
+        !m_ws.motion_dispatched,
+        "recovered /motion poll must clear motion_dispatched"
+    );
+    m_srv.await.unwrap();
+    let _ = fs::remove_dir_all(&m_dir);
+}
+
+#[tokio::test]
+async fn retrace_loop_pruning_world_heading_landmarks_and_far_viewpoint_truncation() {
+    // 1. Out-and-back loop trail returning close to start:
+    //    (0,0) -> (-0.50, 0.15) -> (-1.00, 0.30) -> (-0.70, 0.36) -> (-0.37, 0.28)
+    let loop_trail = json!([
+        {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+        {"x_m": -0.20, "y_m": 0.06, "heading_deg": 280.0},
+        {"x_m": -0.45, "y_m": 0.13, "heading_deg": 280.0},
+        {"x_m": -0.75, "y_m": 0.22, "heading_deg": 280.0},
+        {"x_m": -1.00, "y_m": 0.30, "heading_deg": 247.0},
+        {"x_m": -0.80, "y_m": 0.35, "heading_deg": 67.0},
+        {"x_m": -0.55, "y_m": 0.35, "heading_deg": 67.0},
+        {"x_m": -0.37, "y_m": 0.34, "heading_deg": 45.0}
+    ]);
+    // 40x40 grid at 0.10 m covering [-2.0, 2.0) x [-2.0, 2.0)
+    let free_cells = ".".repeat(40 * 40);
+    // Add an occupied wall across y in [0.18..0.28], x in [-0.70..0.10] blocking direct return
+    // (including a tight 0.17 m gap between (-0.37, 0.28) and (-0.45, 0.13) across the wall).
+    let mut walled_bytes = vec![b'.'; 40 * 40];
+    for c in 13..=21 {
+        walled_bytes[22 * 40 + c] = b'#';
+    }
+    let walled_cells = String::from_utf8(walled_bytes).unwrap();
+    let end_pose = json!({"x_m": -0.37, "y_m": 0.34, "heading_deg": 45.0});
+    let stop2_pose = json!({"x_m": -1.012, "y_m": 0.299, "heading_deg": 247.4});
+    let origin_pose = json!({"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0});
+    let far_vp = json!({
+        "id": "A",
+        "pose": {"x_m": 0.0, "y_m": 1.45, "heading_deg": 0.0},
+        "path_world": [[0.0, 0.0], [0.0, 0.02], [0.0, 0.60], [0.0, 1.45]],
+        "predicted_unknown_m2": 1.25
+    });
+
+    let make_map = |rev: u64, pose: Value, cells: &str, trail: Value| {
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": rev,
+                "pose": pose,
+                "trail": trail,
+                "grid": {"cols": 40, "rows": 40, "min_x_m": -2.0, "min_y_m": -2.0, "cell_m": 0.1, "cells": cells},
+                "landmarks": []
+            }),
+        )
+    };
+    let make_views = |rev: u64, pose: Value, vps: Value| {
+        reply(
+            "GET /viewpoints",
+            json!({"revision": rev, "pose": pose, "viewpoints": vps}),
+        )
+    };
+
+    let (mut ws, server) = fixture(vec![
+        // (1) Free-space loop shortcut preview -> 1 short leg directly to (0,0)
+        make_map(10, end_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(10, end_pose.clone(), json!([])),
+        // (2) Walled loop preview -> refuses to cut through '#' wall, stays longer than direct 0.46 m
+        make_map(11, end_pose.clone(), &walled_cells, loop_trail.clone()),
+        make_views(11, end_pose.clone(), json!([])),
+        // (3) record_landmark via world_heading_deg vs bearing_deg at heading 247.4°
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "rear_world"}})),
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        reply("POST /landmarks", json!({"ok": true, "landmark": {"name": "rear_rel"}})),
+        // Validation errors (fetch map first)
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        make_map(12, stop2_pose.clone(), &free_cells, loop_trail.clone()),
+        make_views(12, stop2_pose.clone(), json!([])),
+        // (4) Far viewpoint (> 1.2 m) offered as truncated=true, route_available=true, then executed
+        status(),
+        make_map(20, origin_pose.clone(), &free_cells, json!([])),
+        make_views(20, origin_pose.clone(), json!([far_vp.clone()])),
+        reply("GET /lidar/sectors", json!({"scan_age_ms": 15, "sectors": [{"bearing_deg": 0, "min_m": 2.0, "masked": false}]})),
+        make_map(20, origin_pose.clone(), &free_cells, json!([])),
+        make_views(20, origin_pose.clone(), json!([far_vp])),
+        status(),
+        reply("POST /path", json!({"ok": true, "step_id": 88})),
+        reply("GET /motion", json!({"mode": "idle", "last_step": {"step_id": 88, "stop_reason": "target_reached", "settled_at_rest": true, "travel_cm": 118.0}})),
+    ])
+    .await;
+
+    // 1a) Free-space loop shortcut collapses ~2.0 m out-and-back down to ~0.46 m in 1 leg.
+    let free_preview = call(&mut ws, "goto", json!({"target": "start", "dry_run": true})).await;
+    assert_eq!(free_preview["ok"], true, "{free_preview}");
+    assert_eq!(free_preview["legs_planned"], 1, "{free_preview}");
+    assert!(
+        free_preview["total_length_m"].as_f64().unwrap() < 0.55,
+        "expected free-space loop shortcut to avoid out-and-back detour: {free_preview}"
+    );
+
+    // 1b) Wall separating current pose from start prevents cutting through the wall.
+    let wall_preview = call(&mut ws, "goto", json!({"target": "start", "dry_run": true})).await;
+    assert_eq!(wall_preview["ok"], true, "{wall_preview}");
+    assert!(
+        wall_preview["total_length_m"].as_f64().unwrap() > 0.90,
+        "occupied wall must prevent straight shortcut across the wall: {wall_preview}"
+    );
+
+    // 2) world_heading_deg=67.4 at pose heading=247.4° matches bearing_deg=180.0° (+180° rear).
+    let pin_world = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "rear_world", "world_heading_deg": 67.4, "range_m": 0.8, "radius_m": 0.2, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(pin_world["ok"], true, "{pin_world}");
+    assert!(
+        (pin_world["resolved_from_pose"]["world_heading_deg"]
+            .as_f64()
+            .unwrap()
+            - 67.4)
+            .abs()
+            < 0.2,
+        "{pin_world}"
+    );
+    assert!(
+        pin_world["resolved_from_pose"]["bearing_deg"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 179.5,
+        "{pin_world}"
+    );
+
+    let pin_rel = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "rear_rel", "bearing_deg": 180.0, "range_m": 0.8, "radius_m": 0.2, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(pin_rel["ok"], true, "{pin_rel}");
+
+    // Conflicting heading + bearing and range_m-only must fail cleanly.
+    let bad_both = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "bad1", "bearing_deg": 0.0, "world_heading_deg": 90.0, "range_m": 0.5, "radius_m": 0.1, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(bad_both["ok"], false, "{bad_both}");
+    let bad_range = call(
+        &mut ws,
+        "record_landmark",
+        json!({"name": "bad2", "range_m": 0.5, "radius_m": 0.1, "low_obstacle": false}),
+    )
+    .await;
+    assert_eq!(bad_range["ok"], false, "{bad_range}");
+
+    // 3) Far viewpoint (1.45 m) is offered as route_available=true with truncated=true and drives a <= 1.18 m prefix.
+    let map_res = call(&mut ws, "get_map_image", json!({})).await;
+    let vp_a = &map_res["space"]["viewpoints"][0];
+    assert_eq!(vp_a["id"], "A", "{vp_a}");
+    assert_eq!(vp_a["route_available"], true, "{vp_a}");
+    assert_eq!(vp_a["truncated"], true, "{vp_a}");
+    assert!(vp_a["route_error"].is_null(), "{vp_a}");
+
+    let nav_res = call(
+        &mut ws,
+        "navigate_to_viewpoint",
+        json!({"id": "A", "revision": 20}),
+    )
+    .await;
+    assert_eq!(nav_res["ok"], true, "{nav_res}");
+    assert_eq!(nav_res["truncated"], true, "{nav_res}");
+    assert_eq!(nav_res["partial_segment"], true, "{nav_res}");
+    assert_eq!(nav_res["destination_reached"], false, "{nav_res}");
+
+    let posted = server.await.unwrap();
+    // posted[0] = rear_world, posted[1] = rear_rel, posted[2] = /path waypoints
+    assert!(
+        (posted[0]["x_m"].as_f64().unwrap() - posted[1]["x_m"].as_f64().unwrap()).abs() < 1e-6
+            && (posted[0]["y_m"].as_f64().unwrap() - posted[1]["y_m"].as_f64().unwrap()).abs()
+                < 1e-6,
+        "world_heading_deg=67.4 and bearing_deg=180 at heading 247.4 must match: {} vs {}",
+        posted[0],
+        posted[1]
+    );
+    let wps = posted[2]["waypoints"].as_array().unwrap();
+    assert!(!wps.is_empty(), "{posted:?}");
+    let last_wp = wps.last().unwrap();
+    let rad = last_wp["dx_m"]
+        .as_f64()
+        .unwrap()
+        .hypot(last_wp["dy_m"].as_f64().unwrap());
+    assert!(
+        (1.15..=1.20).contains(&rad),
+        "truncated viewpoint path should step ~1.18 m toward 1.45 m goal, got {rad}: {wps:?}"
+    );
+}
+
+#[tokio::test]
+async fn power_off_tool_is_always_confirm_gated_and_refused_in_sim() {
+    // Live workspace: power_off must NEVER POST /shutdown directly; returns pending_confirmation.
+    let (mut ws, server) = fixture(vec![]).await;
+    let res = call(
+        &mut ws,
+        "power_off",
+        json!({"reason": "finished exploring for the evening"}),
+    )
+    .await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["pending_confirmation"], true, "{res}");
+    assert_eq!(res["action"], "power_off");
+    assert_eq!(res["reason"], "finished exploring for the evening");
+    let posted = server.await.unwrap();
+    assert!(
+        posted.is_empty(),
+        "power_off tool must never dispatch POST /shutdown unilaterally: {posted:?}"
+    );
+
+    // Simulated workspace: refused cleanly with simulated_rover.
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        true,
+        "unused".into(),
+    )
+    .unwrap();
+    let sim_res = call(&mut sim_ws, "power_off", json!({})).await;
+    assert_eq!(sim_res["ok"], false, "{sim_res}");
+    assert_eq!(sim_res["reason"], "simulated_rover");
 }

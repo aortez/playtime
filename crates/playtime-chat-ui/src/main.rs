@@ -12,6 +12,7 @@ use std::{path::PathBuf, process::ExitCode};
 enum PresetArg {
     Mouse,
     Spacewars,
+    Pmttm,
     Workshop,
     CodingHost,
     Devbot,
@@ -22,6 +23,7 @@ impl From<PresetArg> for ChatPreset {
         match p {
             PresetArg::Mouse => Self::Mouse,
             PresetArg::Spacewars => Self::Spacewars,
+            PresetArg::Pmttm => Self::Pmttm,
             PresetArg::Workshop => Self::Workshop,
             PresetArg::CodingHost => Self::CodingHost,
             PresetArg::Devbot => Self::Devbot,
@@ -70,6 +72,10 @@ struct Args {
     /// Live Mouse rover HTTP URL (e.g. http://mouse.local:7421).
     #[arg(long, conflicts_with = "mouse_sim")]
     mouse_url: Option<String>,
+
+    /// Local pmttmd HTTP URL (e.g. http://127.0.0.1:7431), for --preset pmttm.
+    #[arg(long)]
+    pmttm_url: Option<String>,
 
     /// Use the deterministic simulated Mouse rover (--preset mouse).
     #[arg(long)]
@@ -182,6 +188,7 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
         Some(p) => ChatPreset::from(p),
         None if args.mouse_url.is_some() || args.mouse_sim => ChatPreset::Mouse,
         None if has_spacewars_flags => ChatPreset::Spacewars,
+        None if args.pmttm_url.is_some() => ChatPreset::Pmttm,
         None => ChatPreset::Workshop,
     };
 
@@ -213,6 +220,12 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
         );
     }
 
+    let mut extra_args = args.extra_args;
+    if let Some(url) = args.pmttm_url {
+        extra_args.push("--pmttm-url".into());
+        extra_args.push(url);
+    }
+
     Ok(RunnerConfig {
         preset,
         endpoint_source,
@@ -242,7 +255,7 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
                 training_mutations: args.allow_training_mutations,
             },
         },
-        extra_args: args.extra_args,
+        extra_args,
         show_close_button: false,
     })
 }

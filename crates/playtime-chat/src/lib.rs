@@ -9,6 +9,7 @@ pub mod lead;
 pub mod mouse;
 pub mod native;
 pub mod output;
+pub mod pmttm;
 pub mod prompt;
 pub mod runtime;
 pub mod sessions;
@@ -20,3 +21,4 @@ pub mod worker;
 
 pub mod native_project;
 pub mod readonly;
+pub mod scratchpad;

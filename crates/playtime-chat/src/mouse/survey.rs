@@ -15,9 +15,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_STOPS: usize = 6;
+const WIDE_FOV_DEFAULT_STOPS: usize = 4;
+const WIDE_FOV_THRESHOLD_DEG: f64 = 95.0;
 const MIN_STOPS: usize = 2;
 const MAX_STOPS: usize = 8;
-const TOF_HFOV_DEG: f64 = 45.0;
+const TOF_HFOV_DEG: f64 = 60.0;
+const SURVEY_HIGH_DRIFT_WARN_M: f64 = 0.10;
+const SURVEY_HIGH_EXCURSION_WARN_M: f64 = 0.12;
+const SURVEY_MAX_EXCURSION_ABORT_M: f64 = 0.20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DepthKind {
@@ -186,7 +191,14 @@ impl SurveyDepth {
             .map(ToOwned::to_owned);
         let nearest_low_mm = summary
             .get("nearest_low_mm")
-            .and_then(Value::as_f64)
+            .and_then(|val| {
+                val.as_f64().or_else(|| {
+                    let arr = val.as_array()?;
+                    let x = arr.first()?.as_f64()?;
+                    let y = arr.get(1)?.as_f64()?;
+                    Some(x.hypot(y))
+                })
+            })
             .filter(|x| x.is_finite() && *x > 0.0)
             .map(|x| x.round().clamp(1.0, f64::from(u16::MAX)) as u16);
         let mut depth = Self::from_grid(raw_mm, kinds, finding, nearest_low_mm);
@@ -399,13 +411,33 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
     let r5_vals: Vec<(f64, f64)> = r5.into_iter().flatten().collect();
     let r5_mean_z = (!r5_vals.is_empty()).then(|| mean_z(&r5_vals));
     let r5_below_cols = r5_vals.iter().filter(|(_, z)| *z <= -20.0).count();
+    let r5_far_min_mm: u64 = match (
+        terrain
+            .pointer("/depth/mount/height_mm")
+            .and_then(Value::as_f64),
+        terrain
+            .pointer("/depth/mount/pitch_down_deg")
+            .and_then(Value::as_f64),
+    ) {
+        (Some(h), Some(p)) if h.is_finite() && h > 10.0 && p.is_finite() => {
+            // Row 5 center sits 1.5 * 7.5° = 11.25° below the ToF optical axis.
+            let (sp, cp) = p.to_radians().sin_cos();
+            let denom = sp + cp * (11.25_f64).to_radians().tan();
+            if denom > 0.05 {
+                ((h / denom).round() as u64 + 50).clamp(340, 600)
+            } else {
+                460
+            }
+        }
+        _ => 460,
+    };
     let r5_far_raw_cols = terrain
         .pointer("/depth/raw_mm/5")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_u64)
-                .filter(|&mm| (460..3900).contains(&mm))
+                .filter(|&mm| (r5_far_min_mm..3900).contains(&mm))
                 .count()
         })
         .unwrap_or(0);
@@ -441,7 +473,7 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
             "step_up_ahead",
             Some(edge_m),
             format!(
-                "Floor rises {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with hardwood-to-carpet lip or threshold).",
+                "Floor rises {:.1} mm between ~{:.0} cm and ~{:.0} cm ahead ({}/{} cols; consistent with hardwood-to-carpet lip or threshold). Traversable floor-edge note — do NOT pin low_obstacle=true unless visibly impassable.",
                 r6_minus_r7,
                 r7_mean_y / 10.0,
                 r6_mean_y / 10.0,
@@ -453,16 +485,26 @@ pub(super) fn floor_transition_from_live_terrain(terrain: &Value) -> Option<Valu
         && r5_mean_z.is_none_or(|z| z <= 5.0)
         && (r5_below_cols >= 2 || (r5_vals.len() <= 4 && r5_far_raw_cols >= 2))
     {
+        let est_edge_m = round2((r6_mean_y / 1000.0 + 0.06).clamp(0.24, 0.45));
         (
             "far_drop_or_specular",
-            Some(0.36),
-            "Near floor (~21-30 cm) is level, but far row (~40-50 cm) shows drop/specular scatter (possible carpet-to-hardwood edge ~34-40 cm ahead).".to_owned(),
+            Some(est_edge_m),
+            format!(
+                "Near floor (~{:.0}-{:.0} cm) is level, but far row shows drop/specular scatter (possible carpet-to-hardwood edge ~{:.0} cm ahead).",
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0,
+                est_edge_m * 100.0
+            ),
         )
     } else {
         (
             "level",
             None,
-            "Near floor rows (~21-30 cm ahead) are level.".to_owned(),
+            format!(
+                "Near floor rows (~{:.0}-{:.0} cm ahead) are level.",
+                r7_mean_y / 10.0,
+                r6_mean_y / 10.0
+            ),
         )
     };
 
@@ -522,7 +564,7 @@ fn pivot_legs(delta_deg: f64) -> Vec<f64> {
     vec![leg; count]
 }
 
-fn parse_status_pose(status: &Value) -> MapPose {
+pub(super) fn parse_status_pose(status: &Value) -> MapPose {
     let p = &status["world"]["pose"];
     let x = p.get("x_m").and_then(Value::as_f64).unwrap_or(0.0);
     let y = p.get("y_m").and_then(Value::as_f64).unwrap_or(0.0);
@@ -533,7 +575,23 @@ fn parse_status_pose(status: &Value) -> MapPose {
     }
 }
 
-fn format_bearing_label(index: usize, deg: f64) -> String {
+fn shortest_angle_delta_deg(from: f64, to: f64) -> f64 {
+    (to - from + 180.0).rem_euclid(360.0) - 180.0
+}
+
+fn format_bearing_label(index: usize, deg: f64, sector_mode: bool) -> String {
+    if sector_mode {
+        let rounded = deg.round() as i32;
+        let tag = match rounded {
+            0 => "0° (start)".to_owned(),
+            90 => "+90° (right)".to_owned(),
+            -90 => "-90° (left)".to_owned(),
+            180 | -180 => "±180° (rear)".to_owned(),
+            n if n > 0 => format!("+{n}°"),
+            n => format!("{n}°"),
+        };
+        return format!("#{index} {tag}");
+    }
     let norm = deg.rem_euclid(360.0).round() as i32;
     let tag = match norm {
         0 | 360 => "0° (start)".to_owned(),
@@ -548,14 +606,29 @@ fn format_bearing_label(index: usize, deg: f64) -> String {
 /// Render all survey frames into a compact, labeled contact-sheet panorama JPEG.
 fn render_survey_panorama(
     stops: &[SurveyStop],
+    sector_mode: bool,
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     let count = stops.len().max(1);
-    let (cols, tile_w, tile_h) = match count {
+    let (cols, tile_w, default_tile_h) = match count {
         1..=3 => (count as u32, 320u32, 240u32),
         4 => (2, 320, 240),
         5..=6 => (3, 320, 240),
         _ => (4, 280, 210),
     };
+    let decoded: Vec<Option<image::DynamicImage>> = stops
+        .iter()
+        .map(|stop| image::load_from_memory(&stop.frame_bytes).ok())
+        .collect();
+    // Preserve native frame aspect ratio (e.g. 768x432 16:9 -> 320x180, 640x480 4:3 -> 320x240).
+    let tile_h = decoded
+        .iter()
+        .flatten()
+        .find(|img| img.width() > 0 && img.height() > 0)
+        .map_or(default_tile_h, |img| {
+            ((tile_w as f32) * (img.height() as f32) / (img.width() as f32))
+                .round()
+                .clamp(160.0, 260.0) as u32
+        });
     let rows = (count as u32).div_ceil(cols);
     let header_h = 26u32;
     let gap = 4u32;
@@ -581,7 +654,7 @@ fn render_survey_panorama(
             header_h as f32,
             [18, 30, 42, 255],
         );
-        let title = format_bearing_label(stop.index, stop.nominal_bearing_deg);
+        let title = format_bearing_label(stop.index, stop.nominal_bearing_deg, sector_mode);
         canvas.text(
             x0 as f32 + 6.0,
             y0 as f32 + 18.0,
@@ -616,16 +689,16 @@ fn render_survey_panorama(
         let rx = (x0 as f32 + cell_w as f32 - approx_w - 6.0).max(x0 as f32 + 125.0);
         canvas.text(rx, y0 as f32 + 18.0, 12.0, &right_label, tof_col);
 
-        // Decode and resize camera image cleanly into the tile body
+        // Resize decoded camera image cleanly into the tile body
         let img_y = y0 + header_h;
-        match image::load_from_memory(&stop.frame_bytes) {
-            Ok(dyn_img) => {
+        match decoded.get(i).and_then(Option::as_ref) {
+            Some(dyn_img) => {
                 let resized = dyn_img
                     .resize_exact(tile_w, tile_h, FilterType::Triangle)
                     .to_rgb8();
                 canvas.blit_rgb(x0, img_y, tile_w, tile_h, resized.as_raw());
             }
-            Err(_) => {
+            None => {
                 canvas.rect(
                     x0 as f32,
                     img_y as f32,
@@ -648,10 +721,96 @@ fn render_survey_panorama(
     Ok((jpeg, width, height))
 }
 
-/// Render a 360° polar radar plot combining ToF 8x8 depth cells and LiDAR
-/// forward clearances around the full survey circle (forward = start heading up).
+fn format_spoke_label(deg: f64, sector_mode: bool) -> String {
+    if sector_mode {
+        let rounded = deg.round() as i32;
+        match rounded {
+            0 => "0°".to_owned(),
+            180 | -180 => "±180°".to_owned(),
+            n if n > 0 => format!("+{n}°"),
+            n => format!("{n}°"),
+        }
+    } else {
+        let norm = deg.rem_euclid(360.0).round() as i32 % 360;
+        if norm == 0 {
+            "0°".to_owned()
+        } else {
+            format!("+{norm}°")
+        }
+    }
+}
+
+/// Choose radial spoke bearings and labels matching the survey's actual stop
+/// geometry (e.g. 4x90° cardinal spokes for wide-lens surveys, 6x60° for
+/// narrow-lens surveys, signed stop bearings for sector surveys).
+fn depth_ring_spokes(stops: &[SurveyStop], sector_mode: bool) -> Vec<(f64, String)> {
+    if sector_mode {
+        let mut spokes: Vec<(f64, String)> = Vec::new();
+        let mut has_zero = false;
+        for stop in stops {
+            let deg = stop.nominal_bearing_deg;
+            if shortest_angle_delta_deg(0.0, deg).abs() < 1.0 {
+                has_zero = true;
+            }
+            if !spokes
+                .iter()
+                .any(|(existing, _)| shortest_angle_delta_deg(*existing, deg).abs() < 1.0)
+            {
+                spokes.push((deg, format_spoke_label(deg, true)));
+            }
+        }
+        if !has_zero {
+            spokes.insert(0, (0.0, "0°".to_owned()));
+        }
+        return spokes;
+    }
+
+    if stops.len() >= 2 {
+        let delta = (stops[1].nominal_bearing_deg - stops[0].nominal_bearing_deg).rem_euclid(360.0);
+        let step = delta.min(360.0 - delta);
+        if step >= 10.0 {
+            let n = (360.0 / step).round() as usize;
+            if n == 2 {
+                return [0.0, 90.0, 180.0, 270.0]
+                    .into_iter()
+                    .map(|d| (d, format_spoke_label(d, false)))
+                    .collect();
+            }
+            if (3..=12).contains(&n) && (360.0 / n as f64 - step).abs() < 2.0 {
+                let even_step = 360.0 / n as f64;
+                return (0..n)
+                    .map(|k| {
+                        let d = k as f64 * even_step;
+                        (d, format_spoke_label(d, false))
+                    })
+                    .collect();
+            }
+        }
+
+        let mut spokes: Vec<(f64, String)> = vec![(0.0, "0°".to_owned())];
+        for stop in stops {
+            let d = stop.nominal_bearing_deg.rem_euclid(360.0);
+            if !spokes
+                .iter()
+                .any(|(existing, _)| shortest_angle_delta_deg(*existing, d).abs() < 1.0)
+            {
+                spokes.push((d, format_spoke_label(d, false)));
+            }
+        }
+        return spokes;
+    }
+
+    [0.0, 90.0, 180.0, 270.0]
+        .into_iter()
+        .map(|d| (d, format_spoke_label(d, false)))
+        .collect()
+}
+
+/// Render a polar radar plot combining ToF 8x8 depth cells and LiDAR
+/// forward clearances around the surveyed headings (forward = start heading up).
 fn render_survey_depth_ring(
     stops: &[SurveyStop],
+    sector_mode: bool,
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     const SIZE: u32 = 560;
     const CX: f32 = 280.0;
@@ -659,6 +818,8 @@ fn render_survey_depth_ring(
     const MAX_R_M: f64 = 2.2;
     const MAX_R_PX: f32 = 215.0;
     const PPM: f32 = MAX_R_PX / MAX_R_M as f32;
+    const SPOKE_END_R: f32 = MAX_R_PX + 8.0;
+    const LABEL_SIZE: f32 = 11.5;
 
     let mut c = Canvas::new(SIZE, SIZE);
     c.rect(0.0, 0.0, SIZE as f32, SIZE as f32, [13, 22, 32, 255]);
@@ -669,7 +830,11 @@ fn render_survey_depth_ring(
         14.0,
         19.0,
         14.0,
-        "360° Survey Depth + LiDAR Ring (start heading UP)",
+        if sector_mode {
+            "Sector Survey Depth + LiDAR Ring (start heading UP)"
+        } else {
+            "360° Survey Depth + LiDAR Ring (start heading UP)"
+        },
         [228, 238, 248, 255],
     );
     c.text(
@@ -693,20 +858,42 @@ fn render_survey_depth_ring(
         );
     }
 
-    // Radial spokes every 60° (or matching stops)
-    for deg in (0..360).step_by(60) {
-        let rad = (deg as f32).to_radians();
-        let ex = CX + rad.sin() * (MAX_R_PX + 8.0);
-        let ey = CY - rad.cos() * (MAX_R_PX + 8.0);
-        c.line((CX, CY), (ex, ey), 1.0, [30, 46, 62, 255]);
-        let lx = CX + rad.sin() * (MAX_R_PX + 22.0) - 14.0;
-        let ly = CY - rad.cos() * (MAX_R_PX + 22.0) + 4.0;
-        let lbl = if deg == 0 {
-            "0°".to_owned()
-        } else {
-            format!("+{deg}°")
-        };
-        c.text(lx, ly, 11.5, &lbl, [160, 184, 204, 255]);
+    // Radial spokes aligned to the survey's actual stop geometry.
+    let spokes = depth_ring_spokes(stops, sector_mode);
+    if sector_mode {
+        // Faint cardinal reference crosshairs behind sector spokes for orientation.
+        for deg in [0.0_f64, 90.0, 180.0, 270.0] {
+            if spokes
+                .iter()
+                .any(|(s, _)| shortest_angle_delta_deg(*s, deg).abs() < 5.0)
+            {
+                continue;
+            }
+            let rad = (deg as f32).to_radians();
+            let ex = CX + rad.sin() * MAX_R_PX;
+            let ey = CY - rad.cos() * MAX_R_PX;
+            c.line((CX, CY), (ex, ey), 1.0, [22, 34, 46, 255]);
+        }
+    }
+    let spoke_col = if sector_mode {
+        [40, 62, 82, 255]
+    } else {
+        [30, 46, 62, 255]
+    };
+    for (deg, lbl) in &spokes {
+        let rad = (*deg as f32).to_radians();
+        let dx = rad.sin();
+        let dy = -rad.cos();
+        let ex = CX + dx * SPOKE_END_R;
+        let ey = CY + dy * SPOKE_END_R;
+        c.line((CX, CY), (ex, ey), 1.0, spoke_col);
+
+        let label_w = c.text_width(LABEL_SIZE, lbl);
+        let cx = CX + dx * (SPOKE_END_R + 8.0 + 0.5 * label_w * dx.abs());
+        let cy = CY + dy * (SPOKE_END_R + 8.0 + 0.5 * LABEL_SIZE * dy.abs());
+        let lx = (cx - 0.5 * label_w).clamp(4.0, SIZE as f32 - label_w - 4.0);
+        let ly = (cy + 4.0).clamp(52.0, SIZE as f32 - 6.0);
+        c.text(lx, ly, LABEL_SIZE, lbl, [160, 184, 204, 255]);
     }
 
     // Plot each stop's ToF depth cells and LiDAR forward clearance arc
@@ -781,27 +968,125 @@ fn render_survey_depth_ring(
 }
 
 impl MouseWorkspace {
+    async fn execute_survey_pivot_delta(
+        &mut self,
+        delta_deg: f64,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        let legs = pivot_legs(delta_deg);
+        if legs.is_empty() {
+            return Ok(None);
+        }
+        // Re-verify safety gates before every pivot sequence.
+        let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+        if let Some(v) = self.motion_veto(&pre_vitals) {
+            return Ok(Some(
+                v["reason"].as_str().unwrap_or("motion_vetoed").to_owned(),
+            ));
+        }
+        for leg_deg in legs {
+            if cancel.is_cancelled() || deadline <= Instant::now() {
+                return Ok(Some("cancelled_or_deadline".into()));
+            }
+            let step_res = if let Some(sim) = self.sim.as_mut() {
+                sim.pivot(leg_deg)
+            } else {
+                let move_spec = format!("pivot:{leg_deg:.1}");
+                match self
+                    .dispatch_motion(
+                        "/step",
+                        json!({"move": move_spec}),
+                        false,
+                        deadline,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return Ok(Some(err.to_string())),
+                }
+            };
+            let ok = step_res["ok"].as_bool().unwrap_or(false);
+            let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
+            if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
+                return Ok(Some(
+                    step_res["stop_reason"]
+                        .as_str()
+                        .or_else(|| step_res["reason"].as_str())
+                        .or_else(|| step_res["error"].as_str())
+                        .unwrap_or("pivot_failed")
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn survey_from_here_tool(
         &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Outcome> {
-        let stops_requested = match args.get("stops") {
-            None => DEFAULT_STOPS,
+        let sector_angles: Option<Vec<f64>> = match args.get("angles_deg") {
+            None => None,
             Some(v) => {
-                let Some(n) = v.as_u64() else {
-                    return Ok(Outcome::Tool(
-                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
-                    ));
-                };
-                let n = n as usize;
-                if !(MIN_STOPS..=MAX_STOPS).contains(&n) {
-                    return Ok(Outcome::Tool(
-                        json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
-                    ));
+                if args.get("stops").is_some() || args.get("clockwise").is_some() {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg cannot be combined with stops or clockwise"
+                    })));
                 }
-                n
+                let Some(arr) = v.as_array() else {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg must be an array of 2..=6 numbers in -180..=180"
+                    })));
+                };
+                if !(2..=6).contains(&arr.len()) {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "error": "angles_deg must contain 2..=6 bearings in -180..=180"
+                    })));
+                }
+                let mut parsed = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(a) = item
+                        .as_f64()
+                        .filter(|x| x.is_finite() && (-180.0..=180.0).contains(x))
+                    else {
+                        return Ok(Outcome::Tool(json!({
+                            "ok": false,
+                            "error": "angles_deg entries must be finite numbers in -180..=180"
+                        })));
+                    };
+                    parsed.push((a * 10.0).round() / 10.0);
+                }
+                Some(parsed)
+            }
+        };
+        let is_sector = sector_angles.is_some();
+
+        let explicit_stops = if sector_angles.is_some() {
+            None
+        } else {
+            match args.get("stops") {
+                None => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return Ok(Outcome::Tool(
+                            json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                        ));
+                    };
+                    let n = n as usize;
+                    if !(MIN_STOPS..=MAX_STOPS).contains(&n) {
+                        return Ok(Outcome::Tool(
+                            json!({"ok": false, "error": "stops must be an integer in 2..=8"}),
+                        ));
+                    }
+                    Some(n)
+                }
             }
         };
         let clockwise = args
@@ -825,9 +1110,26 @@ impl MouseWorkspace {
             return Ok(Outcome::Tool(v));
         }
 
+        let reported_hfov_deg = initial_vitals["horizontal_fov_deg"]
+            .as_f64()
+            .or_else(|| initial_vitals["camera_profile"]["horizontal_fov_deg"].as_f64())
+            .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+        let stops_requested = if let Some(ref angles) = sector_angles {
+            angles.len()
+        } else if let Some(n) = explicit_stops {
+            n
+        } else if reported_hfov_deg.is_some_and(|fov| fov >= WIDE_FOV_THRESHOLD_DEG) {
+            WIDE_FOV_DEFAULT_STOPS
+        } else {
+            DEFAULT_STOPS
+        };
+
         self.offered = None;
-        let step_angle_deg = (360.0 / stops_requested as f64) * if clockwise { 1.0 } else { -1.0 };
-        let legs_per_stop = pivot_legs(step_angle_deg);
+        let step_angle_deg = if is_sector {
+            0.0
+        } else {
+            (360.0 / stops_requested as f64) * if clockwise { 1.0 } else { -1.0 }
+        };
 
         let start_pose = match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => {
@@ -844,13 +1146,52 @@ impl MouseWorkspace {
         let mut max_excursion_m = 0.0_f64;
         let mut aborted_reason: Option<String> = None;
         let mut returned_to_start = false;
+        let mut current_offset_deg = 0.0_f64;
+
+        let planned_world_headings: Vec<f64> = if let Some(ref angles) = sector_angles {
+            angles
+                .iter()
+                .map(|&a| (start_pose.heading_deg + a).rem_euclid(360.0))
+                .collect()
+        } else {
+            (0..stops_requested)
+                .map(|i| (start_pose.heading_deg + i as f64 * step_angle_deg).rem_euclid(360.0))
+                .collect()
+        };
+        let mut recorded_world_headings: Vec<f64> = Vec::with_capacity(stops_requested);
+        if self.oled_supported {
+            let fb = super::oled_viz::render_survey_compass_oled(
+                &planned_world_headings,
+                &recorded_world_headings,
+                start_pose.heading_deg,
+                is_sector,
+                "STARTING",
+                None,
+                None,
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+        }
 
         for idx in 0..stops_requested {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 aborted_reason = Some("cancelled_or_deadline".into());
                 break;
             }
-            let nominal_bearing = (idx as f64 * step_angle_deg).rem_euclid(360.0);
+            let nominal_bearing = if let Some(ref angles) = sector_angles {
+                let target = angles[idx];
+                let delta = shortest_angle_delta_deg(current_offset_deg, target);
+                if let Some(reason) = self
+                    .execute_survey_pivot_delta(delta, deadline, cancel.clone())
+                    .await?
+                {
+                    aborted_reason = Some(reason);
+                    break;
+                }
+                current_offset_deg = target;
+                target
+            } else {
+                (idx as f64 * step_angle_deg).rem_euclid(360.0)
+            };
 
             // Capture settled view + depth + pose/clearance at this stop.
             let stop = match (&self.target, &mut self.sim) {
@@ -917,111 +1258,153 @@ impl MouseWorkspace {
                 _ => return Err("inconsistent mouse workspace state".into()),
             };
 
-            max_excursion_m = max_excursion_m.max(start_pose.position.distance(stop.pose.position));
+            let excursion_m = start_pose.position.distance(stop.pose.position);
+            max_excursion_m = max_excursion_m.max(excursion_m);
+            recorded_world_headings.push(stop.pose.heading_deg);
+            if self.oled_supported {
+                let rel_now =
+                    shortest_angle_delta_deg(start_pose.heading_deg, stop.pose.heading_deg);
+                let low_cm = stop
+                    .depth
+                    .as_ref()
+                    .and_then(|d| d.nearest_low_mm)
+                    .map(|mm| (mm + 5) / 10);
+                let hdg_str = format!("HDG {:+.0}°", rel_now);
+                let fb = super::oled_viz::render_survey_compass_oled(
+                    &planned_world_headings,
+                    &recorded_world_headings,
+                    stop.pose.heading_deg,
+                    is_sector,
+                    &hdg_str,
+                    stop.forward_clearance_m,
+                    low_cm,
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            }
             captured.push(stop);
 
             let is_last = idx + 1 == stops_requested;
-            let should_pivot = !is_last || return_to_start;
-            if !should_pivot {
+            // Guard against excessive skid-steer pivot drift walking the rover into nearby walls.
+            if !is_last && excursion_m >= SURVEY_MAX_EXCURSION_ABORT_M {
+                aborted_reason = Some(format!(
+                    "excessive_pivot_drift ({:.1}cm)",
+                    excursion_m * 100.0
+                ));
                 break;
             }
-
-            // Re-verify safety gates before every pivot leg.
-            let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
-            if let Some(v) = self.motion_veto(&pre_vitals) {
-                aborted_reason = Some(v["reason"].as_str().unwrap_or("motion_vetoed").to_owned());
-                break;
-            }
-
-            let mut leg_failed: Option<String> = None;
-            for &leg_deg in &legs_per_stop {
-                if cancel.is_cancelled() || deadline <= Instant::now() {
-                    leg_failed = Some("cancelled_or_deadline".into());
-                    break;
-                }
-                let step_res = if let Some(sim) = self.sim.as_mut() {
-                    sim.pivot(leg_deg)
-                } else {
-                    let move_spec = format!("pivot:{leg_deg:.1}");
-                    match self
-                        .dispatch_motion(
-                            "/step",
-                            json!({"move": move_spec}),
-                            false,
-                            deadline,
-                            cancel.clone(),
-                        )
-                        .await
+            if is_sector {
+                if is_last && return_to_start {
+                    let return_delta = shortest_angle_delta_deg(current_offset_deg, 0.0);
+                    if let Some(reason) = self
+                        .execute_survey_pivot_delta(return_delta, deadline, cancel.clone())
+                        .await?
                     {
-                        Ok(v) => v,
-                        Err(err) => {
-                            leg_failed = Some(err.to_string());
-                            break;
-                        }
+                        aborted_reason = Some(reason);
+                        break;
                     }
-                };
-                let ok = step_res["ok"].as_bool().unwrap_or(false);
-                let stop_reason = step_res["stop_reason"].as_str().unwrap_or("");
-                if !ok || (!stop_reason.is_empty() && stop_reason != "target_reached") {
-                    leg_failed = Some(
-                        step_res["stop_reason"]
-                            .as_str()
-                            .or_else(|| step_res["reason"].as_str())
-                            .or_else(|| step_res["error"].as_str())
-                            .unwrap_or("pivot_failed")
-                            .to_owned(),
-                    );
+                    returned_to_start = true;
+                }
+            } else {
+                let should_pivot = !is_last || return_to_start;
+                if !should_pivot {
                     break;
                 }
-            }
-            if let Some(reason) = leg_failed {
-                aborted_reason = Some(reason);
-                break;
-            }
-            if is_last && return_to_start {
-                returned_to_start = true;
+                if let Some(reason) = self
+                    .execute_survey_pivot_delta(step_angle_deg, deadline, cancel.clone())
+                    .await?
+                {
+                    aborted_reason = Some(reason);
+                    break;
+                }
+                if is_last && return_to_start {
+                    returned_to_start = true;
+                }
             }
         }
 
         let end_pose = match (&self.target, &self.sim) {
             (MouseTarget::Live { .. }, _) => self
-                .live_get_json("/status", deadline, cancel)
+                .live_get_json("/status", deadline, cancel.clone())
                 .await
                 .map(|s| parse_status_pose(&s))
                 .unwrap_or_else(|_| captured.last().map_or(start_pose, |s| s.pose)),
             (MouseTarget::Simulated(_), Some(sim)) => sim.pose,
             _ => start_pose,
         };
+        if self.oled_supported && !captured.is_empty() {
+            let fb = super::oled_viz::render_survey_compass_oled(
+                &planned_world_headings,
+                &recorded_world_headings,
+                end_pose.heading_deg,
+                is_sector,
+                if aborted_reason.is_some() {
+                    "STOPPED"
+                } else {
+                    "COMPLETE"
+                },
+                captured.last().and_then(|s| s.forward_clearance_m),
+                None,
+            );
+            self.push_oled_bitmap(&fb, deadline, cancel).await;
+        }
         let net_drift_m = start_pose.position.distance(end_pose.position);
         max_excursion_m = max_excursion_m.max(net_drift_m);
 
         let mut images = Vec::new();
         let mut panorama_sha256 = None;
         let mut depth_ring_sha256 = None;
+        let mut view_id = None;
         if !captured.is_empty() {
-            let (pano_jpeg, pw, ph) = render_survey_panorama(&captured)?;
-            let pano_label = format!(
-                "360° Survey Panorama ({}/{} stops, {:.0}° steps)",
-                captured.len(),
-                stops_requested,
-                step_angle_deg.abs()
-            );
+            let (pano_jpeg, pw, ph) = render_survey_panorama(&captured, is_sector)?;
+            let pano_label = if is_sector {
+                format!(
+                    "Sector Survey Panorama ({}/{} stops)",
+                    captured.len(),
+                    stops_requested,
+                )
+            } else {
+                format!(
+                    "360° Survey Panorama ({}/{} stops, {:.0}° steps)",
+                    captured.len(),
+                    stops_requested,
+                    step_angle_deg.abs()
+                )
+            };
             let pano_img = ImageAttachment::from_bytes(
                 "image/jpeg",
                 &pano_jpeg,
                 Some(pw),
                 Some(ph),
-                Some(pano_label),
+                Some(pano_label.clone()),
             )
             .map_err(|e| e.0)?;
             panorama_sha256 = Some(pano_img.sha256.clone());
             self.save_tool_image(&pano_img.sha256, "jpg", &pano_jpeg);
+            self.publish_scratch_bytes("latest_survey_pano.jpg", &pano_jpeg);
+            let recorded_id = self.views.record(
+                if is_sector {
+                    "sector_survey"
+                } else {
+                    "survey_360"
+                },
+                start_pose,
+                captured.first().and_then(|s| s.forward_clearance_m),
+                "image/jpeg",
+                "jpg",
+                Some(pw),
+                Some(ph),
+                pano_img.sha256.clone(),
+                pano_label,
+            );
+            self.views.save_for_notes(&self.notes_path);
+            view_id = Some(recorded_id);
             images.push(pano_img);
 
             if include_depth {
-                let (ring_png, rw, rh) = render_survey_depth_ring(&captured)?;
+                let (ring_png, rw, rh) = render_survey_depth_ring(&captured, is_sector)?;
                 let ring_label = format!(
-                    "360° Polar ToF Depth + LiDAR Ring ({}/{} stops)",
+                    "{} Polar ToF Depth + LiDAR Ring ({}/{} stops)",
+                    if is_sector { "Sector" } else { "360°" },
                     captured.len(),
                     stops_requested
                 );
@@ -1035,6 +1418,7 @@ impl MouseWorkspace {
                 .map_err(|e| e.0)?;
                 depth_ring_sha256 = Some(ring_img.sha256.clone());
                 self.save_tool_image(&ring_img.sha256, "png", &ring_png);
+                self.publish_scratch_bytes("latest_survey_depth.png", &ring_png);
                 images.push(ring_img);
             }
         }
@@ -1097,17 +1481,18 @@ impl MouseWorkspace {
             })
             .collect();
 
-        let completed_full_circle = captured.len() == stops_requested && aborted_reason.is_none();
+        let completed_full_circle =
+            !is_sector && captured.len() == stops_requested && aborted_reason.is_none();
         let source = match self.target {
             MouseTarget::Live { .. } => "live",
             MouseTarget::Simulated(_) => "simulated",
         };
-        let result = json!({
+        let mut result = json!({
             "ok": !captured.is_empty() && aborted_reason.is_none(),
+            "mode": if is_sector { "sector" } else { "full_360" },
             "source": source,
             "stops_requested": stops_requested,
             "stops_completed": captured.len(),
-            "step_angle_deg": (step_angle_deg * 10.0).round() / 10.0,
             "completed_full_circle": completed_full_circle,
             "returned_to_start": returned_to_start,
             "aborted_reason": aborted_reason,
@@ -1121,6 +1506,24 @@ impl MouseWorkspace {
             "floor_transitions": floor_transitions,
             "stops": stops_json,
         });
+        if let Some(angles) = sector_angles {
+            result["angles_deg"] = json!(angles);
+        } else {
+            result["step_angle_deg"] = json!((step_angle_deg * 10.0).round() / 10.0);
+        }
+        if let Some(vid) = view_id {
+            result["view_id"] = json!(vid);
+        }
+        if net_drift_m >= SURVEY_HIGH_DRIFT_WARN_M
+            || max_excursion_m >= SURVEY_HIGH_EXCURSION_WARN_M
+        {
+            result["drift_warning"] = json!(format!(
+                "High pivot drift ({:.1} cm net, {:.1} cm max excursion) — in-place turns shifted the chassis; refresh get_map_image and check flank clearance before pivoting again.",
+                net_drift_m * 100.0,
+                max_excursion_m * 100.0
+            ));
+        }
+        self.publish_scratch_json("latest_survey.json", &result);
 
         if images.is_empty() {
             Ok(Outcome::Tool(result))
@@ -1285,7 +1688,7 @@ mod tests {
                 );
                 assert_eq!(images[0].media_type, "image/jpeg");
                 assert_eq!(images[0].width, Some(976));
-                assert_eq!(images[0].height, Some(544));
+                assert_eq!(images[0].height, Some(490));
                 assert_eq!(images[1].media_type, "image/png");
                 assert_eq!(images[1].width, Some(560));
                 assert_eq!(images[1].height, Some(560));
@@ -1312,6 +1715,65 @@ mod tests {
                 );
             }
             other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sim_sector_survey_peeks_angles_returns_to_start_and_records_recallable_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-sector-sim-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let notes = dir.join("mouse-notes.md");
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                fixed_camera: true,
+                ..Default::default()
+            }),
+            true,
+            notes,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"angles_deg": [-45, 0, 45], "return_to_start": true}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(result["mode"], "sector");
+                assert_eq!(result["stops_requested"], 3);
+                assert_eq!(result["stops_completed"], 3);
+                assert_eq!(result["completed_full_circle"], false);
+                assert_eq!(result["returned_to_start"], true);
+                assert_eq!(result["angles_deg"], json!([-45.0, 0.0, 45.0]));
+                assert_eq!(result["view_id"], "v1");
+                assert_eq!(images.len(), 2);
+                let end_h = result["end_pose"]["heading_deg"].as_f64().unwrap();
+                assert!(
+                    end_h.abs() < 1e-6 || (end_h - 360.0).abs() < 1e-6,
+                    "expected return to 0 deg, got {end_h}"
+                );
+            }
+            other => panic!("expected sector ToolWithImages, got {other:?}"),
+        }
+        let recalled = ws.tool_recall_view(&json!({"view_id": "v1"}));
+        match recalled {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["source"], "sector_survey");
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("expected recalled sector pano, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1495,6 +1957,448 @@ mod tests {
                 assert_eq!(hazards[0]["nearest_low_m"], 0.34);
             }
             other => panic!("expected partial ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_survey_aborts_and_warns_on_excessive_pivot_drift() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let mut jpeg_buf = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(64, 48, image::Rgb([60, 70, 80]));
+            let mut cursor = std::io::Cursor::new(&mut jpeg_buf);
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let steps_seen = Arc::new(AtomicU64::new(0));
+        let srv_steps = steps_seen.clone();
+        let srv_jpeg = jpeg_buf.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let step_no = srv_steps.load(Ordering::Relaxed);
+                let (ct, body) = if first_line.starts_with("GET /status ") {
+                    // Simulate 11 cm backward drift per pivot -> 22 cm by stop 2 (>= 20 cm abort).
+                    let drift = (step_no as f64) * 0.11;
+                    let j = json!({
+                        "hardware": {"camera": {"mount": "fixed"}},
+                        "power": {"tether_state": "disconnected", "state": "discharging", "v_volts": 11.9},
+                        "motion": {
+                            "mode": "idle",
+                            "motion_enabled": true,
+                            "lidar": {"forward_clearance_m": 0.90, "forward_coverage_ok": true, "reflex_veto": false}
+                        },
+                        "world": {"pose": {"x_m": -drift, "y_m": 0.0, "heading_deg": (step_no as f64) * 60.0}}
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /motion ") {
+                    let j = json!({
+                        "motion_enabled": true,
+                        "mode": "idle",
+                        "active_step_id": null,
+                        "last_step": {
+                            "step_id": step_no,
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 15.0,
+                            "gyro_deg": 59.0
+                        }
+                    });
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else if first_line.starts_with("GET /snapshot.jpg ") {
+                    ("image/jpeg", srv_jpeg.clone())
+                } else if first_line.starts_with("POST /step ") {
+                    let call = srv_steps.fetch_add(1, Ordering::Relaxed) + 1;
+                    let j = json!({"ok": true, "accepted": true, "step_id": call});
+                    ("application/json", serde_json::to_vec(&j).unwrap())
+                } else {
+                    ("application/json", b"{\"ok\":true}".to_vec())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-drift-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Live {
+                base_url: format!("http://{addr}"),
+            },
+            true,
+            dir.join("mouse-notes.md"),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"angles_deg": [-60, 0, 60], "include_depth": false}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, .. } => {
+                assert_eq!(result["stops_completed"], 2);
+                assert!(
+                    result["aborted_reason"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("excessive_pivot_drift"),
+                    "got: {result}"
+                );
+                assert!(
+                    result["drift_warning"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("High pivot drift"),
+                    "expected drift_warning, got: {result}"
+                );
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn survey_panorama_preserves_16x9_and_4x3_frame_aspect_ratios() {
+        let make_stop = |w: u32, h: u32| -> SurveyStop {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb([40, 80, 120]));
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Jpeg,
+                )
+                .unwrap();
+            SurveyStop {
+                index: 1,
+                nominal_bearing_deg: 0.0,
+                pose: MapPose::default(),
+                forward_clearance_m: Some(0.8),
+                forward_zones_m: None,
+                reflex_veto: false,
+                frame_bytes: bytes,
+                depth: None,
+            }
+        };
+
+        // 16:9 (768x432) -> 320x180 tile + 26px header + 8px vertical gaps = 214px tall
+        let (_, w16, h16) = render_survey_panorama(&[make_stop(768, 432)], false).unwrap();
+        assert_eq!((w16, h16), (328, 214));
+
+        // 4:3 (640x480) -> 320x240 tile + 26px header + 8px vertical gaps = 274px tall
+        let (_, w43, h43) = render_survey_panorama(&[make_stop(640, 480)], false).unwrap();
+        assert_eq!((w43, h43), (328, 274));
+    }
+
+    #[test]
+    fn depth_ring_spokes_match_survey_stop_geometry() {
+        let stop_at = |idx: usize, bearing: f64| SurveyStop {
+            index: idx,
+            nominal_bearing_deg: bearing,
+            pose: MapPose::default(),
+            forward_clearance_m: Some(0.9),
+            forward_zones_m: None,
+            reflex_veto: false,
+            frame_bytes: Vec::new(),
+            depth: None,
+        };
+
+        // 4-stop wide-lens 360° survey -> cardinal 90° spokes
+        let wide_stops: Vec<_> = [0.0, 90.0, 180.0, 270.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| stop_at(i + 1, b))
+            .collect();
+        let wide_spokes = depth_ring_spokes(&wide_stops, false);
+        assert_eq!(
+            wide_spokes,
+            vec![
+                (0.0, "0°".into()),
+                (90.0, "+90°".into()),
+                (180.0, "+180°".into()),
+                (270.0, "+270°".into()),
+            ]
+        );
+        let (png4, w4, h4) = render_survey_depth_ring(&wide_stops, false).unwrap();
+        assert_eq!((w4, h4), (560, 560));
+        assert!(png4.starts_with(b"\x89PNG"));
+
+        // 4-stop aborted after 2 stops (or CCW) still recovers all 4 cardinal spokes
+        let aborted_ccw = vec![stop_at(1, 0.0), stop_at(2, 270.0)];
+        assert_eq!(depth_ring_spokes(&aborted_ccw, false), wide_spokes);
+
+        // 6-stop standard 360° survey -> 60° spokes
+        let six_stops: Vec<_> = (0..6).map(|i| stop_at(i + 1, (i * 60) as f64)).collect();
+        let six_spokes = depth_ring_spokes(&six_stops, false);
+        assert_eq!(
+            six_spokes,
+            vec![
+                (0.0, "0°".into()),
+                (60.0, "+60°".into()),
+                (120.0, "+120°".into()),
+                (180.0, "+180°".into()),
+                (240.0, "+240°".into()),
+                (300.0, "+300°".into()),
+            ]
+        );
+        let (png6, w6, h6) = render_survey_depth_ring(&six_stops, false).unwrap();
+        assert_eq!((w6, h6), (560, 560));
+        assert!(png6.starts_with(b"\x89PNG"));
+
+        // Sector survey -> signed stop bearings + guaranteed 0° reference
+        let sector_stops = vec![stop_at(1, -45.0), stop_at(2, 45.0)];
+        assert_eq!(
+            depth_ring_spokes(&sector_stops, true),
+            vec![
+                (0.0, "0°".into()),
+                (-45.0, "-45°".into()),
+                (45.0, "+45°".into()),
+            ]
+        );
+        let (png_sec, ws, hs) = render_survey_depth_ring(&sector_stops, true).unwrap();
+        assert_eq!((ws, hs), (560, 560));
+        assert!(png_sec.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn live_terrain_parses_xyz_nearest_low_and_r06_far_row_threshold() {
+        let terrain = json!({
+            "summary": {
+                "finding": "level",
+                "tilt": {"pitch_deg": 0.0, "roll_deg": -0.1},
+                "nearest_low_mm": [30.0, 240.0, 35.0],
+                "low": 1,
+                "raised": 0,
+                "supported": 20
+            },
+            "depth": {
+                "mount": {"forward_mm": 101.5, "height_mm": 107.0, "pitch_down_deg": 8.5},
+                "raw_mm": [
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000],
+                    [390, 410, 420, 4000, 4000, 4000, 4000, 4000],
+                    [230, 230, 230, 230, 230, 230, 230, 230],
+                    [170, 170, 170, 170, 170, 170, 170, 170]
+                ]
+            },
+            "observation": {
+                "estimate": {
+                    "cells": [
+                        [null, null, null, null, null, null, null, null],
+                        [
+                            {"xyz_mm": [-120.0, 315.0, -2.0]},
+                            {"xyz_mm": [-85.0, 315.0, -2.0]},
+                            {"xyz_mm": [-50.0, 315.0, -2.0]},
+                            {"xyz_mm": [-15.0, 315.0, -2.0]},
+                            {"xyz_mm": [15.0, 315.0, -2.0]},
+                            {"xyz_mm": [50.0, 315.0, -2.0]},
+                            {"xyz_mm": [85.0, 315.0, -2.0]},
+                            {"xyz_mm": [120.0, 315.0, -2.0]}
+                        ],
+                        [
+                            {"xyz_mm": [-100.0, 255.0, -1.0]},
+                            {"xyz_mm": [-70.0, 255.0, -1.0]},
+                            {"xyz_mm": [-40.0, 255.0, -1.0]},
+                            {"xyz_mm": [-12.0, 255.0, -1.0]},
+                            {"xyz_mm": [12.0, 255.0, -1.0]},
+                            {"xyz_mm": [40.0, 255.0, -1.0]},
+                            {"xyz_mm": [70.0, 255.0, -1.0]},
+                            {"xyz_mm": [100.0, 255.0, -1.0]}
+                        ]
+                    ]
+                }
+            }
+        });
+        let depth = SurveyDepth::from_live_terrain(&terrain);
+        assert_eq!(depth.nearest_low_mm, Some(242));
+        let ft = depth.floor_transition.expect("expected floor transition");
+        assert_eq!(ft["status"], "far_drop_or_specular");
+        assert_eq!(ft["tilt_untrusted"], false);
+        assert!(
+            ft["note"].as_str().unwrap().contains("15-21 cm"),
+            "expected actual r06 near-row cm in note, got: {}",
+            ft["note"]
+        );
+    }
+
+    #[tokio::test]
+    async fn wide_camera_profile_defaults_survey_from_here_to_4_stops_90_deg() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let img = image::RgbImage::from_pixel(64, 36, image::Rgb([30, 60, 90]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let jpeg = std::sync::Arc::new(jpeg);
+
+        tokio::spawn(async move {
+            let mut heading = 0.0_f64;
+            let mut step_id = 0_u64;
+            let mut seq = 1_u64;
+            for _ in 0..80 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /status ") {
+                    let body = json!({
+                        "hardware": {
+                            "camera": {
+                                "mount": "fixed",
+                                "profile_label": "r06-wide-25",
+                                "horizontal_fov_deg": 102.0,
+                                "vertical_fov_deg": 67.0,
+                                "pose": {"forward_mm": 98.9, "right_mm": 0.0, "height_mm": 124.6, "pitch_deg": -25.0},
+                                "projection_calibrated": false
+                            },
+                            "front_depth": {"enabled": false}
+                        },
+                        "power": {"tether_state": "disconnected", "charging_estimate": "discharging", "v_volts": 11.8},
+                        "world": {"pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": heading}},
+                        "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 0.85, "forward_coverage_ok": true, "reflex_veto": false}}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /snapshot.jpg") {
+                    seq += 1;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nX-Frame-Seq: {seq}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        jpeg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&jpeg).await;
+                } else if first_line.starts_with("GET /lidar/sectors") {
+                    let body = json!({"sectors": []}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("POST /step ") {
+                    step_id += 1;
+                    heading = (heading + 90.0).rem_euclid(360.0);
+                    let body = json!({"ok": true, "step_id": step_id}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /motion ") {
+                    let body = json!({
+                        "mode": "idle",
+                        "last_step": {
+                            "step_id": step_id,
+                            "move_spec": "pivot:90.0",
+                            "stop_reason": "target_reached",
+                            "settled_at_rest": true,
+                            "travel_cm": 0.0,
+                            "gyro_deg": 90.0
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = json!({"ok": true}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-survey-wide-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Live {
+                base_url: format!("http://{addr}"),
+            },
+            true,
+            dir.join("mouse-notes.md"),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = ws
+            .survey_from_here_tool(
+                &json!({"include_depth": false, "return_to_start": false}),
+                deadline,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            Outcome::ToolWithImages { result, .. } => {
+                assert_eq!(
+                    result["stops_requested"], 4,
+                    "wide 102° camera should default to 4x90° stops: {result}"
+                );
+                assert_eq!(result["stops_completed"], 4);
+                assert_eq!(result["step_angle_deg"], 90.0);
+                assert_eq!(result["completed_full_circle"], true);
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

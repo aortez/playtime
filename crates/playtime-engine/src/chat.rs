@@ -2,7 +2,7 @@
 //! still owns inference, tool admission, compaction, deadlines and cleanup.
 
 use playtime_core::{InvalidValue, RunMode, Sha256Digest};
-pub use playtime_protocol::conversation::ConversationCheckpoint;
+pub use playtime_protocol::conversation::{ContextCalibration, ConversationCheckpoint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -65,6 +65,7 @@ pub(crate) struct Boundary {
     pub configuration: Sha256Digest,
     pub next_sequence: u64,
     pub request_offset: u64,
+    pub calibration: Option<crate::context::Calibration>,
 }
 
 impl ConversationConfig {
@@ -73,6 +74,9 @@ impl ConversationConfig {
             .execution
             .tool_profile
             .tools(self.compaction.allow_finish_run);
+        if self.execution.scratchpad {
+            tools.extend(playtime_protocol::scratchpad::scratchpad_tool_schemas());
+        }
         if self.compaction.long_work.is_some() {
             tools.push(playtime_protocol::long_work::update_ledger_tool_schema());
         }
@@ -94,13 +98,15 @@ impl ConversationConfig {
         self.execution.validate()?;
         self.compaction.validate_limits(&self.execution.limits)?;
         if !matches!(self.schema_version, 1 | 2)
-            || (self.schema_version == 1 && self.execution.workshop.is_none())
+            || (self.schema_version == 1
+                && (self.execution.workshop.is_none() || self.execution.scratchpad))
             || (self.schema_version == 2
                 && matches!(
                     self.execution.tool_profile,
                     crate::execution::ToolProfile::HostV1
                         | crate::execution::ToolProfile::MouseV1
                         | crate::execution::ToolProfile::SpacewarsV1
+                        | crate::execution::ToolProfile::PmttmV1
                 )
                 && self.execution.workshop.is_some())
             || self.instructions.trim().is_empty()
@@ -137,6 +143,9 @@ impl ConversationConfig {
             || saved.next_sequence == 0
             || saved.next_request == 0
             || saved.next_request > saved.next_sequence
+            || saved
+                .calibration
+                .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
             || saved.history.compactions >= saved.next_sequence
             || saved
                 .next_sequence
@@ -197,6 +206,7 @@ impl ConversationConfig {
             workspace: None,
             compaction: Some(PolicyConfig {
                 tool_profile: self.execution.tool_profile,
+                scratchpad: self.execution.scratchpad,
                 legacy_host_settings: self.schema_version == 1
                     && !self.execution.tool_profile.is_workshop(),
                 parameters: self.execution.controller_parameters(),
@@ -212,6 +222,12 @@ impl ConversationConfig {
                 configuration: self.fingerprint()?,
                 next_sequence: saved.map_or(1, |s| s.next_sequence),
                 request_offset: saved.map_or(0, |s| s.next_request - 1),
+                calibration: saved.and_then(|s| s.calibration).map(|c| {
+                    crate::context::Calibration {
+                        tokens: c.tokens,
+                        bytes: c.bytes,
+                    }
+                }),
             }),
         })
     }

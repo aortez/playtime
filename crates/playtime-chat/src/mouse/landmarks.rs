@@ -83,7 +83,26 @@ impl Landmark {
         Ok(())
     }
     pub fn blocks(&self, start: Point, end: Point, clearance_m: f64) -> bool {
-        self.keep_out && self.position.segment_distance(start, end) <= self.radius_m + clearance_m
+        if !self.keep_out {
+            return false;
+        }
+        let r_eff = self.radius_m + clearance_m;
+        let dx = end.x_m - start.x_m;
+        let dy = end.y_m - start.y_m;
+        let d2 = dx * dx + dy * dy;
+        if d2 > 1e-12 {
+            let d_start = self.position.distance(start);
+            if d_start <= r_eff {
+                // Already inside this keep-out's margin: allow moving strictly away from its center
+                // so a bad/close pin or pivot drift cannot trap the rover forever.
+                let toward =
+                    (self.position.x_m - start.x_m) * dx + (self.position.y_m - start.y_m) * dy;
+                if toward <= 0.0 && self.position.distance(end) > d_start + 1e-6 {
+                    return false;
+                }
+            }
+        }
+        self.position.segment_distance(start, end) <= r_eff
     }
 }
 
@@ -113,11 +132,15 @@ pub struct SpatialMap {
     pub cells: Vec<u8>,
     pub pan_deg: Option<f64>,
     pub camera_fov_deg: Option<f64>,
+    #[serde(default)]
+    pub camera_fov_calibrated: bool,
     pub trail: Vec<Point>,
     #[serde(default)]
     pub trail_headings_deg: Vec<Option<f64>>,
     #[serde(default)]
     pub trail_saved_to_disk: bool,
+    #[serde(default)]
+    pub sightings: Vec<MapPose>,
     pub viewpoints: Vec<Viewpoint>,
     pub landmarks: Vec<Landmark>,
 }
@@ -149,6 +172,11 @@ impl SpatialMap {
                 .iter()
                 .flatten()
                 .any(|h| !h.is_finite())
+            || self.sightings.len() > 64
+            || self
+                .sightings
+                .iter()
+                .any(|p| !p.position.finite() || !p.heading_deg.is_finite())
         {
             return Err("invalid map overlays");
         }
@@ -219,5 +247,30 @@ mod tests {
         };
         assert!(pin.blocks(p.position, target, 0.145));
         assert!(!pin.blocks(p.position, p.position, 0.145));
+    }
+
+    #[test]
+    fn keep_out_allows_strictly_escaping_away_when_already_inside_margin() {
+        let pin = Landmark {
+            label: "rear_lip".into(),
+            position: Point::new(0.0, -0.18),
+            radius_m: 0.15,
+            keep_out: true,
+            visual_only: true,
+        };
+        let clearance = 0.262;
+        let start = Point::new(0.0, 0.0); // distance 0.18 <= 0.412 (inside margin)
+        // Moving strictly away (+Y) escapes the keep-out -> allowed.
+        assert!(!pin.blocks(start, Point::new(0.0, 0.40), clearance));
+        // Diagonal away (+X, +Y) also moves strictly farther at every point -> allowed.
+        assert!(!pin.blocks(start, Point::new(0.30, 0.20), clearance));
+        // Pure sideways (+X, same Y) starts perpendicular (toward == 0) and strictly increases distance -> allowed.
+        assert!(!pin.blocks(start, Point::new(0.30, 0.0), clearance));
+        // Moving deeper toward the pin (-Y) -> still blocked.
+        assert!(pin.blocks(start, Point::new(0.0, -0.30), clearance));
+        // Moving diagonally closer first (+X, -Y) -> still blocked.
+        assert!(pin.blocks(start, Point::new(0.20, -0.10), clearance));
+        // Stationary zero-length check while inside keep-out -> still blocked.
+        assert!(pin.blocks(start, start, clearance));
     }
 }

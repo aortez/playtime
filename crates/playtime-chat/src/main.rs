@@ -76,6 +76,7 @@ enum Preset {
     CodingHost,
     Mouse,
     Spacewars,
+    Pmttm,
 }
 
 #[derive(Parser)]
@@ -111,7 +112,13 @@ struct Args {
     /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
     #[arg(long)]
     allow_motion: bool,
-    /// Persistent Markdown notes path for --preset mouse or --preset spacewars.
+    /// Local pmttmd HTTP URL (e.g. http://127.0.0.1:7431), for --preset pmttm.
+    #[arg(long)]
+    pmttm_url: Option<String>,
+    /// Explicitly arm print start/pause/resume/stop controls for --preset pmttm.
+    #[arg(long)]
+    allow_print: bool,
+    /// Persistent Markdown notes path for --preset mouse, --preset spacewars, or --preset pmttm.
     #[arg(long)]
     notes_file: Option<PathBuf>,
     /// Durable cross-session JSON memory file for --preset mouse (read-only by tools; changes are confirm-gated).
@@ -138,6 +145,16 @@ struct Args {
     /// Allow training queue mutations without confirmation (--preset spacewars; default off).
     #[arg(long)]
     allow_training_mutations: bool,
+    /// Enable the per-session sandboxed Python 3 scratchpad (`scratch_run`, `scratch_files`).
+    /// Enabled automatically for `--preset mouse` unless `--no-scratchpad` is passed.
+    #[arg(long, conflicts_with = "no_scratchpad")]
+    scratchpad: bool,
+    /// Disable the per-session sandboxed Python 3 scratchpad (for `--preset mouse`).
+    #[arg(long)]
+    no_scratchpad: bool,
+    /// Explicit per-session scratchpad root directory (default: `<notes_dir>/scratchpad` or `<session>/scratchpad`).
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     /// Private state outside the workspace (default: ~/.local/state/playtime-chat).
@@ -203,6 +220,14 @@ struct Args {
     #[arg(long, default_value_t = 16384)]
     output_bytes: u32,
 }
+fn scratchpad_enabled(args: &Args) -> bool {
+    if args.no_scratchpad {
+        false
+    } else {
+        args.scratchpad || args.preset == Preset::Mouse
+    }
+}
+
 fn config(
     args: &Args,
     lock: &ModelLock,
@@ -220,11 +245,13 @@ fn config(
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
     )?;
+    let use_scratchpad = scratchpad_enabled(args);
     let config = ConversationConfig {
         schema_version: if matches!(
             args.preset,
-            Preset::CodingHost | Preset::Mouse | Preset::Spacewars
-        ) {
+            Preset::CodingHost | Preset::Mouse | Preset::Spacewars | Preset::Pmttm
+        ) || use_scratchpad
+        {
             2
         } else {
             1
@@ -235,6 +262,7 @@ fn config(
             Preset::CodingHost => args.agent_prompt.host_instructions(),
             Preset::Mouse => args.agent_prompt.mouse_instructions(),
             Preset::Spacewars => args.agent_prompt.spacewars_instructions(),
+            Preset::Pmttm => args.agent_prompt.pmttm_instructions(),
             Preset::Workshop => args.agent_prompt.instructions(),
         },
         inventory,
@@ -250,6 +278,7 @@ fn config(
                 Preset::CodingHost => ToolProfile::HostV1,
                 Preset::Mouse => ToolProfile::MouseV1,
                 Preset::Spacewars => ToolProfile::SpacewarsV1,
+                Preset::Pmttm => ToolProfile::PmttmV1,
                 Preset::Workshop => ToolProfile::Workshop,
             },
             tool_policy: if (args.preset == Preset::Mouse && args.mouse_sim)
@@ -275,6 +304,7 @@ fn config(
                     Preset::CodingHost => 300,
                     Preset::Mouse => 120,
                     Preset::Spacewars => 180,
+                    Preset::Pmttm => 120,
                     Preset::Workshop => 90,
                 })
                 .try_into()?,
@@ -292,6 +322,7 @@ fn config(
                     })
                 })
                 .transpose()?,
+            scratchpad: use_scratchpad,
         },
         compaction: CompactionSettings {
             allow_finish_run: false,
@@ -458,8 +489,22 @@ async fn main_run(mut args: Args) -> Result<i32> {
     {
         return Err("spacewars flags require --preset spacewars".into());
     }
-    if args.notes_file.is_some() && !matches!(args.preset, Preset::Mouse | Preset::Spacewars) {
-        return Err("--notes-file requires --preset mouse or --preset spacewars".into());
+    if args.preset == Preset::Pmttm {
+        if args.image_lock.is_some() {
+            return Err("pmttm preset does not use a Docker image lock".into());
+        }
+    } else if args.pmttm_url.is_some() || args.allow_print {
+        return Err("pmttm flags require --preset pmttm".into());
+    }
+    if args.notes_file.is_some()
+        && !matches!(
+            args.preset,
+            Preset::Mouse | Preset::Spacewars | Preset::Pmttm
+        )
+    {
+        return Err(
+            "--notes-file requires --preset mouse, --preset spacewars, or --preset pmttm".into(),
+        );
     }
     let image_path = args.image_lock.clone().unwrap_or_else(|| {
         PathBuf::from(concat!(
@@ -518,6 +563,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
     let mut host = None;
     let mut mouse = None;
     let mut spacewars = None;
+    let mut pmttm = None;
+    let mut standalone_scratchpad = None;
+    let use_scratchpad = scratchpad_enabled(&args);
     let root;
     if args.preset == Preset::CodingHost {
         let output_bytes = args.output_bytes;
@@ -546,9 +594,33 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ..Default::default()
             })
         };
-        let workspace =
-            playtime_chat::mouse::MouseWorkspace::open(target, args.allow_motion, notes_path)?
-                .with_memory_file(args.memory_file.clone());
+        let mut workspace = playtime_chat::mouse::MouseWorkspace::open(
+            target,
+            args.allow_motion,
+            notes_path.clone(),
+        )?
+        .with_memory_file(args.memory_file.clone());
+        if use_scratchpad {
+            if local_selection {
+                workspace = workspace.with_scratchpad_enabled(true);
+            } else {
+                let scratch_root = args.scratch_dir.clone().unwrap_or_else(|| {
+                    notes_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(&session_path)
+                        .join("scratchpad")
+                });
+                let preview_dir = notes_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("tool-images"));
+                let scratch = playtime_chat::scratchpad::Scratchpad::open(
+                    playtime_chat::scratchpad::ScratchpadConfig::new(scratch_root, preview_dir),
+                )?;
+                workspace = workspace.with_scratchpad(Some(scratch));
+            }
+        }
         root = PathBuf::from(workspace.target_label());
         mouse = Some(Arc::new(Mutex::new(workspace)));
     } else if args.preset == Preset::Spacewars {
@@ -574,6 +646,19 @@ async fn main_run(mut args: Args) -> Result<i32> {
         )?;
         root = PathBuf::from(workspace.target_label());
         spacewars = Some(Arc::new(Mutex::new(workspace)));
+    } else if args.preset == Preset::Pmttm {
+        let notes_path = args
+            .notes_file
+            .clone()
+            .unwrap_or_else(|| session_path.join("pmttm-notes.md"));
+        let base_url = args
+            .pmttm_url
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:7431".into());
+        let workspace =
+            playtime_chat::pmttm::PmttmWorkspace::open(base_url, args.allow_print, notes_path)?;
+        root = PathBuf::from(workspace.target_label());
+        pmttm = Some(Arc::new(Mutex::new(workspace)));
     } else {
         let opened = tokio::task::spawn_blocking(move || {
             ProjectDirectory::open(&project, &state, &protected)
@@ -581,6 +666,23 @@ async fn main_run(mut args: Args) -> Result<i32> {
         .await??;
         root = opened.root().path().to_owned();
         directory = Some(Arc::new(opened));
+    }
+    if use_scratchpad && args.preset != Preset::Mouse && !local_selection {
+        let scratch_root = args
+            .scratch_dir
+            .clone()
+            .unwrap_or_else(|| session_path.join("scratchpad"));
+        let preview_dir = Some(
+            scratch_root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&session_path)
+                .join("tool-images"),
+        );
+        let scratch = playtime_chat::scratchpad::Scratchpad::open(
+            playtime_chat::scratchpad::ScratchpadConfig::new(scratch_root, preview_dir),
+        )?;
+        standalone_scratchpad = Some(Arc::new(Mutex::new(scratch)));
     }
     let lock: ModelLock = serde_json::from_slice(&std::fs::read(&args.model_lock)?)?;
     let uses_docker = args.preset == Preset::Workshop;
@@ -605,7 +707,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
         pids: 256,
         seed: 1042,
     });
-    let (binding, inventory) = if let Some(host) = &host {
+    let (binding, mut inventory) = if let Some(host) = &host {
         let workspace = host.lock().await;
         (workspace.binding(), workspace.inventory())
     } else if let Some(mouse) = &mouse {
@@ -614,12 +716,20 @@ async fn main_run(mut args: Args) -> Result<i32> {
     } else if let Some(spacewars) = &spacewars {
         let workspace = spacewars.lock().await;
         (workspace.binding(), workspace.inventory())
+    } else if let Some(pmttm) = &pmttm {
+        let workspace = pmttm.lock().await;
+        (workspace.binding(), workspace.inventory())
     } else {
         (
             json!({"profile":"project-docker-v1","root":directory.as_ref().unwrap().root(),"limits":limits,"image":image,"bridge":docker::BRIDGE_SHA256,"project_disk_quota":null}),
             playtime_chat::environment::inventory(&image, &root)?,
         )
     };
+    if use_scratchpad && args.preset != Preset::Mouse {
+        inventory.push_str(
+            " Sandboxed Python 3 scratchpad enabled (`scratch_run`, `scratch_files`; /scratch RW, /in RO; no network).",
+        );
+    }
     let config = config(&args, &lock, &binding, inventory, limits.as_ref())?;
     let earlier = lock.earlier_fingerprint()?;
     let overrides = explicit_limits(&args)?;
@@ -665,6 +775,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
                     Preset::CodingHost => "coding-host",
                     Preset::Mouse => "mouse",
                     Preset::Spacewars => "spacewars",
+                    Preset::Pmttm => "pmttm",
                     Preset::Workshop => "workshop",
                 }
             );
@@ -752,6 +863,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         } else if spacewars.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("spacewars-execution.json", &serde_json::to_vec(&binding)?)?;
+        } else if pmttm.is_some() {
+            PrivateDirectory::open(&session_path, false)?
+                .write_new("pmttm-execution.json", &serde_json::to_vec(&binding)?)?;
         } else {
             playtime_chat::environment::save(&session_path, &image_bytes)?;
         }
@@ -772,6 +886,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
             Preset::CodingHost => "coding-host",
             Preset::Mouse => "mouse",
             Preset::Spacewars => "spacewars",
+            Preset::Pmttm => "pmttm",
             Preset::Workshop => "workshop",
         },
         config.execution.limits.context_tokens,
@@ -779,6 +894,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
             Preset::CodingHost => "host coding; normal user filesystem/network access",
             Preset::Mouse => "Mouse rover multimodal tools (motion gated)",
             Preset::Spacewars => "Space Wars CLI & training tools (app/training mutations gated)",
+            Preset::Pmttm => "Prusa CORE One+ multimodal tools via pmttmd (print control gated)",
             Preset::Workshop => "Docker, no network",
         }
     );
@@ -824,6 +940,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ChatEffects::Mouse(playtime_chat::mouse::MouseEffects { inner: ModelEffects(model.clone()), workspace: mouse.clone() })
             } else if let Some(spacewars) = &spacewars {
                 ChatEffects::Spacewars(playtime_chat::spacewars::SpacewarsEffects { inner: ModelEffects(model.clone()), workspace: spacewars.clone() })
+            } else if let Some(pmttm) = &pmttm {
+                ChatEffects::Pmttm(playtime_chat::pmttm::PmttmEffects { inner: ModelEffects(model.clone()), workspace: pmttm.clone() })
             } else {
             let (engine, ready) = docker_backend.as_ref().unwrap();
             let directory = directory.as_ref().unwrap();
@@ -859,6 +977,14 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 output_bytes: args.output_bytes,
                 return_overhead: Duration::from_secs(1),
             }))
+            };
+            let effects = if let Some(scratch) = &standalone_scratchpad {
+                ChatEffects::Scratchpad(playtime_chat::scratchpad::ScratchpadEffects {
+                    inner: Box::new(effects),
+                    scratchpad: scratch.clone(),
+                })
+            } else {
+                effects
             };
             let effects = Arc::new(Mutex::new(effects));
             let (tx, mut rx) = runtime::events();
@@ -1023,6 +1149,8 @@ enum ChatEffects {
     Host(playtime_chat::host::HostEffects<ModelEffects>),
     Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
     Spacewars(playtime_chat::spacewars::SpacewarsEffects<ModelEffects>),
+    Pmttm(playtime_chat::pmttm::PmttmEffects<ModelEffects>),
+    Scratchpad(playtime_chat::scratchpad::ScratchpadEffects<Box<ChatEffects>>),
 }
 #[async_trait::async_trait]
 impl Effects for ChatEffects {
@@ -1038,6 +1166,8 @@ impl Effects for ChatEffects {
             Self::Host(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Spacewars(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Pmttm(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Scratchpad(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
     }
     async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
@@ -1046,6 +1176,8 @@ impl Effects for ChatEffects {
             Self::Host(e) => e.cleanup(deadline).await,
             Self::Mouse(e) => e.cleanup(deadline).await,
             Self::Spacewars(e) => e.cleanup(deadline).await,
+            Self::Pmttm(e) => e.cleanup(deadline).await,
+            Self::Scratchpad(e) => e.cleanup(deadline).await,
         }
     }
 }

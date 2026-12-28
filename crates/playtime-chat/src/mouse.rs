@@ -12,9 +12,11 @@ mod draw;
 mod inspection;
 mod landmarks;
 pub mod memory;
+mod oled_viz;
 mod sim;
 mod spatial;
 mod survey;
+mod views;
 use crate::{Result, runtime::Effects};
 use landmarks::{Landmark, MapPose, Point, SpatialMap};
 use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest};
@@ -40,6 +42,7 @@ const TILT_MIN_DEG: f64 = -20.0;
 const TILT_MAX_DEG: f64 = 45.0;
 const STEP_DIST_MIN_M: f64 = 0.05;
 const STEP_DIST_MAX_M: f64 = 0.25;
+const STEP_REVERSE_MAX_M: f64 = 0.20;
 const STEP_ANGLE_MIN_DEG: f64 = -90.0;
 const STEP_ANGLE_MAX_DEG: f64 = 90.0;
 
@@ -129,10 +132,13 @@ pub struct MouseWorkspace {
     allow_motion: bool,
     notes_path: PathBuf,
     memory_path: Option<PathBuf>,
+    scratchpad: Option<crate::scratchpad::Scratchpad>,
+    scratchpad_enabled: bool,
     oled_supported: bool,
     motion_dispatched: bool,
     mission: String,
     recent: std::collections::VecDeque<Value>,
+    views: views::ViewStore,
     offered: Option<SpatialMap>,
 }
 
@@ -161,12 +167,7 @@ impl MouseWorkspace {
         let (target, http, sim) = match target {
             MouseTarget::Live { base_url } => {
                 let normalized = normalize_rover_url(&base_url)?;
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .http1_only()
-                    .connect_timeout(Duration::from_secs(5))
-                    .build()?;
+                let client = build_rover_http_client(&normalized)?;
                 (
                     MouseTarget::Live {
                         base_url: normalized,
@@ -205,6 +206,7 @@ impl MouseWorkspace {
             }
         };
         let recent = load_persisted_experience(&notes_path);
+        let views = views::ViewStore::load_for_notes(&notes_path);
         Ok(Self {
             target,
             http,
@@ -212,10 +214,13 @@ impl MouseWorkspace {
             allow_motion,
             notes_path,
             memory_path: None,
+            scratchpad: None,
+            scratchpad_enabled: false,
             oled_supported: false,
             motion_dispatched: false,
             mission: String::new(),
             recent,
+            views,
             offered: None,
         })
     }
@@ -223,6 +228,31 @@ impl MouseWorkspace {
     pub fn with_memory_file(mut self, memory_path: Option<PathBuf>) -> Self {
         self.memory_path = memory_path;
         self
+    }
+
+    pub fn with_scratchpad(mut self, scratchpad: Option<crate::scratchpad::Scratchpad>) -> Self {
+        self.scratchpad_enabled = scratchpad.is_some();
+        self.scratchpad = scratchpad;
+        self
+    }
+
+    /// Record scratchpad availability for fingerprint/inventory matching during
+    /// read-only session listing without creating scratch directories on disk.
+    pub fn with_scratchpad_enabled(mut self, enabled: bool) -> Self {
+        self.scratchpad_enabled = enabled;
+        self
+    }
+
+    pub(super) fn publish_scratch_bytes(&self, rel: &str, bytes: &[u8]) {
+        if let Some(scratch) = &self.scratchpad {
+            let _ = scratch.publish_input_bytes(rel, bytes);
+        }
+    }
+
+    pub(super) fn publish_scratch_json(&self, rel: &str, value: &Value) {
+        if let Some(scratch) = &self.scratchpad {
+            let _ = scratch.publish_input_json(rel, value);
+        }
     }
 
     pub fn set_mission(&mut self, prompt: &str) {
@@ -262,8 +292,13 @@ impl MouseWorkspace {
             }
             MouseTarget::Simulated(_) => "Simulated Mouse rover.".into(),
         };
+        let scratch_hint = if self.scratchpad_enabled {
+            " Sandboxed Python 3 scratchpad enabled (/scratch RW, /in RO sensor snapshots)."
+        } else {
+            ""
+        };
         format!(
-            "{mode} Operator toggles motion_armed live; call get_vitals before wheel moves. Notes: {}.",
+            "{mode} Operator toggles motion_armed live; call get_vitals before wheel moves. Notes: {}.{scratch_hint}",
             self.notes_path.display()
         )
     }
@@ -365,16 +400,42 @@ impl MouseWorkspace {
         };
         let client = self.http.as_ref().ok_or("missing HTTP client")?;
         let url = format!("{base_url}{path}");
-        let fut = async {
-            let resp = client.get(&url).send().await?;
-            let status = resp.status();
-            let body = resp.bytes().await?;
-            if !status.is_success() {
-                return Err(format!("GET {path} returned HTTP {status}").into());
+        let mut attempt = 0u8;
+        loop {
+            let fut = async {
+                let resp = client.get(&url).send().await?;
+                let status = resp.status();
+                let body = resp.bytes().await?;
+                if !status.is_success() {
+                    return Err(format!("GET {path} returned HTTP {status}").into());
+                }
+                Ok::<Vec<u8>, crate::Error>(body.to_vec())
+            };
+            match bounded(deadline, &cancel, fut).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    // Retry idempotent GET up to twice on transient transport/connect/timeout errors
+                    // (never retry POST motion requests or HTTP 4xx/5xx error statuses).
+                    let retryable = attempt < 2
+                        && !cancel.is_cancelled()
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(350)
+                        && err.downcast_ref::<reqwest::Error>().is_some_and(|re| {
+                            re.is_connect() || re.is_request() || re.is_body() || re.is_timeout()
+                        });
+                    if retryable {
+                        attempt += 1;
+                        let _ = bounded(deadline, &cancel, async {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok(())
+                        })
+                        .await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            Ok::<Vec<u8>, crate::Error>(body.to_vec())
-        };
-        bounded(deadline, &cancel, fut).await
+        }
     }
 
     pub(super) async fn live_post_motion(
@@ -556,6 +617,16 @@ impl MouseWorkspace {
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
                     "allow_motion_flag": self.allow_motion,
                 });
+                if status["hardware"]["camera"]["projection_calibrated"] == true
+                    && let Some(fov) = status["hardware"]["camera"]["horizontal_fov_deg"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && (1.0..180.0).contains(v))
+                {
+                    out["horizontal_fov_deg"] = json!(fov);
+                }
+                if let Some(cam_profile) = compact_camera_profile(&status) {
+                    out["camera_profile"] = cam_profile;
+                }
                 if let Some(identity) = compact_hardware_identity(&status, mount) {
                     out["identity"] = identity;
                 }
@@ -650,6 +721,7 @@ impl MouseWorkspace {
                 if include_terrain {
                     match self.live_get_json("/terrain", deadline, cancel).await {
                         Ok(terrain) => {
+                            self.publish_scratch_json("terrain.json", &terrain);
                             out["front_terrain"] = compact_terrain_telemetry(&terrain);
                         }
                         Err(err) => {
@@ -660,6 +732,7 @@ impl MouseWorkspace {
                         }
                     }
                 }
+                self.publish_scratch_json("vitals.json", &out);
                 Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
@@ -668,7 +741,7 @@ impl MouseWorkspace {
                 } else {
                     "discharging"
                 };
-                Ok(json!({
+                let out = json!({
                     "ok": true,
                     "source": "simulated",
                     "battery_v": sim.battery_v,
@@ -694,7 +767,9 @@ impl MouseWorkspace {
                     "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
-                }))
+                });
+                self.publish_scratch_json("vitals.json", &out);
+                Ok(out)
             }
             _ => Err("inconsistent mouse workspace state".into()),
         }
@@ -750,18 +825,19 @@ impl MouseWorkspace {
         tilt: Option<f64>,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<(CameraMount, Option<(f64, f64)>, u64, Option<f64>)> {
+    ) -> Result<(CameraMount, Option<(f64, f64)>, u64, Option<f64>, MapPose)> {
         let status = self
             .live_get_json("/status", deadline, cancel.clone())
             .await?;
         let mount = CameraMount::from_status(&status);
+        let world_pose = survey::parse_status_pose(&status);
         let forward_clearance_m = status["motion"]["lidar"]["forward_clearance_m"]
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| (v * 1000.0).round() / 1000.0);
         if pan.is_none() && tilt.is_none() {
             let pose = mount.gimbal(&status).and_then(|g| gimbal_pose(g).ok());
-            return Ok((mount, pose, 0, forward_clearance_m));
+            return Ok((mount, pose, 0, forward_clearance_m, world_pose));
         }
         mount.require_gimbal()?;
         let old = gimbal_pose(&status["motion"])?;
@@ -780,7 +856,7 @@ impl MouseWorkspace {
             Ok(())
         })
         .await?;
-        Ok((mount, Some(pos), ms, forward_clearance_m))
+        Ok((mount, Some(pos), ms, forward_clearance_m, world_pose))
     }
 
     // The first JPEG can be from the stream cache, even once the servo is still.
@@ -837,14 +913,18 @@ impl MouseWorkspace {
         &mut self,
         pan_deg: Option<f64>,
         tilt_deg: Option<f64>,
+        source_tag: &str,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<(Value, ImageAttachment)> {
         match &self.target {
             MouseTarget::Live { .. } => {
-                let (mount, pose, wait_ms, forward_clearance_m) = self
+                let (mount, pose, wait_ms, forward_clearance_m, mut view_pose) = self
                     .point_camera(pan_deg, tilt_deg, deadline, cancel.clone())
                     .await?;
+                if let Some((pan, _)) = pose {
+                    view_pose.heading_deg = (view_pose.heading_deg + pan).rem_euclid(360.0);
+                }
                 let jpeg = self.fresh_frame(deadline, cancel).await?;
                 let (w, h) = jpeg_dimensions(&jpeg)
                     .map(|(w, h)| (Some(w), Some(h)))
@@ -854,12 +934,26 @@ impl MouseWorkspace {
                     None if mount == CameraMount::Fixed => "Fixed front camera".into(),
                     None => "Current camera view".into(),
                 };
-                let img = ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label))
-                    .map_err(|e| e.0)?;
+                let img =
+                    ImageAttachment::from_bytes("image/jpeg", &jpeg, w, h, Some(label.clone()))
+                        .map_err(|e| e.0)?;
                 self.save_tool_image(&img.sha256, "jpg", &jpeg);
+                let view_id = self.views.record(
+                    source_tag,
+                    view_pose,
+                    forward_clearance_m,
+                    "image/jpeg",
+                    "jpg",
+                    w,
+                    h,
+                    img.sha256.clone(),
+                    label,
+                );
+                self.views.save_for_notes(&self.notes_path);
                 let mut meta = json!({
                     "ok": true,
                     "source": "live",
+                    "view_id": view_id,
                     "camera_mount": mount,
                     "pan_deg": pose.map(|p| p.0),
                     "tilt_deg": pose.map(|p| p.1),
@@ -872,66 +966,282 @@ impl MouseWorkspace {
                 if let Some(clr) = forward_clearance_m {
                     meta["forward_clearance_m"] = json!(clr);
                 }
+                self.publish_scratch_bytes("latest_camera.jpg", &jpeg);
+                self.publish_scratch_json("latest_camera.json", &meta);
                 Ok((meta, img))
             }
             MouseTarget::Simulated(_) => {
-                let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
-                if pan_deg.is_some() || tilt_deg.is_some() {
-                    sim.camera_mount.require_gimbal()?;
-                }
-                if let Some(p) = pan_deg {
-                    sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
-                }
-                if let Some(t) = tilt_deg {
-                    sim.tilt_deg = t.clamp(TILT_MIN_DEG, TILT_MAX_DEG);
-                }
-                let pan = sim.pan_deg;
-                let tilt = sim.tilt_deg;
-                let frame = sim.optics();
-                let png = sim.camera(frame)?;
-                sim.frame_id += 1;
-                let id = sim.frame_id;
-                let movable = sim.camera_mount == CameraMount::PanTilt;
-                let label = if movable {
-                    format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}")
-                } else {
-                    format!("sim fixed forward frame_id={id}")
+                let (mut meta, img, png_copy, view_pose, forward_clearance_m, label) = {
+                    let sim = self.sim.as_mut().ok_or("missing simulated rover state")?;
+                    if pan_deg.is_some() || tilt_deg.is_some() {
+                        sim.camera_mount.require_gimbal()?;
+                    }
+                    if let Some(p) = pan_deg {
+                        sim.pan_deg = p.clamp(PAN_MIN_DEG, PAN_MAX_DEG);
+                    }
+                    if let Some(t) = tilt_deg {
+                        sim.tilt_deg = t.clamp(TILT_MIN_DEG, TILT_MAX_DEG);
+                    }
+                    let pan = sim.pan_deg;
+                    let tilt = sim.tilt_deg;
+                    let frame = sim.optics();
+                    let png = sim.camera(frame)?;
+                    sim.frame_id += 1;
+                    let id = sim.frame_id;
+                    let movable = sim.camera_mount == CameraMount::PanTilt;
+                    let label = if movable {
+                        format!("sim pan={pan:+.0}deg tilt={tilt:+.0}deg frame_id={id}")
+                    } else {
+                        format!("sim fixed forward frame_id={id}")
+                    };
+                    let img = ImageAttachment::from_bytes(
+                        "image/png",
+                        &png,
+                        Some(sim::CAM_W),
+                        Some(sim::CAM_H),
+                        Some(label.clone()),
+                    )
+                    .map_err(|e| e.0)?;
+                    let pixels = tiny_skia::Pixmap::decode_png(&png)?;
+                    let edges = sim.inspection.observe(id, frame, &pixels);
+                    let (raw_mm, kind_strs) = sim.depth_frame();
+                    let forward_zones_m =
+                        survey::forward_zones_from_sim(raw_mm, kind_strs, &sim.sectors);
+                    let mut meta = json!({
+                        "ok": true,
+                        "source": "simulated",
+                        "frame_id":id,
+                        "floor_edges_px":edges,
+                        "camera_mount":sim.camera_mount,
+                        "pan_deg": movable.then_some(pan),
+                        "tilt_deg": movable.then_some(tilt),
+                        "width": sim::CAM_W,
+                        "height": sim::CAM_H,
+                        "bytes": png.len(),
+                        "sha256": img.sha256,
+                    });
+                    if let Some(zones) = forward_zones_m {
+                        meta["forward_zones_m"] = zones;
+                    }
+                    let mut view_pose = sim.pose;
+                    if movable {
+                        view_pose.heading_deg = (view_pose.heading_deg + pan).rem_euclid(360.0);
+                    }
+                    let forward_clearance_m = Some(sim.forward_clearance_m);
+                    let png_copy = png.clone();
+                    sim.frames.push(sim::Exposure { id, frame, png });
+                    (meta, img, png_copy, view_pose, forward_clearance_m, label)
                 };
-                let img = ImageAttachment::from_bytes(
+                self.save_tool_image(&img.sha256, "png", &png_copy);
+                let view_id = self.views.record(
+                    source_tag,
+                    view_pose,
+                    forward_clearance_m,
                     "image/png",
-                    &png,
+                    "png",
                     Some(sim::CAM_W),
                     Some(sim::CAM_H),
-                    Some(label),
-                )
-                .map_err(|e| e.0)?;
-                let pixels = tiny_skia::Pixmap::decode_png(&png)?;
-                let edges = sim.inspection.observe(id, frame, &pixels);
-                let (raw_mm, kind_strs) = sim.depth_frame();
-                let forward_zones_m =
-                    survey::forward_zones_from_sim(raw_mm, kind_strs, &sim.sectors);
-                let mut meta = json!({
-                    "ok": true,
-                    "source": "simulated",
-                    "frame_id":id,
-                    "floor_edges_px":edges,
-                    "camera_mount":sim.camera_mount,
-                    "pan_deg": movable.then_some(pan),
-                    "tilt_deg": movable.then_some(tilt),
-                    "width": sim::CAM_W,
-                    "height": sim::CAM_H,
-                    "bytes": png.len(),
-                    "sha256": img.sha256,
-                });
-                if let Some(zones) = forward_zones_m {
-                    meta["forward_zones_m"] = zones;
-                }
-
-                let png_copy = png.clone();
-                sim.frames.push(sim::Exposure { id, frame, png });
-                self.save_tool_image(&img.sha256, "png", &png_copy);
+                    img.sha256.clone(),
+                    label,
+                );
+                self.views.save_for_notes(&self.notes_path);
+                meta["view_id"] = json!(view_id);
+                self.publish_scratch_bytes("latest_camera.png", &png_copy);
+                self.publish_scratch_json("latest_camera.json", &meta);
                 Ok((meta, img))
             }
+        }
+    }
+
+    async fn finalize_motion_outcome(
+        &mut self,
+        mut result: Value,
+        look_after: bool,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        if !look_after
+            || result["dry_run"] == true
+            || result["vetoed"] == true
+            || (result["ok"] != true && result["settled"] != true)
+        {
+            return Ok(Outcome::Tool(result));
+        }
+        if let Some(sim) = &mut self.sim {
+            sim.frames.clear();
+        }
+        match self
+            .capture_view(None, None, "look_after", deadline, cancel)
+            .await
+        {
+            Ok((meta, img)) => {
+                let ext = if meta["source"].as_str() == Some("simulated") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let mut digest = json!({
+                    "ok": true,
+                    "view_id": meta["view_id"],
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "sha256": meta["sha256"],
+                    "ext": ext,
+                });
+                if let Some(clr) = meta.get("forward_clearance_m").filter(|v| !v.is_null()) {
+                    digest["forward_clearance_m"] = clr.clone();
+                }
+                if let Some(zones) = meta.get("forward_zones_m").filter(|v| !v.is_null()) {
+                    digest["forward_zones_m"] = zones.clone();
+                }
+                if let Some(fid) = meta.get("frame_id").filter(|v| !v.is_null()) {
+                    digest["frame_id"] = fid.clone();
+                }
+                result["look_after"] = digest;
+                Ok(Outcome::ToolWithImages {
+                    result,
+                    images: vec![img],
+                })
+            }
+            Err(err) => {
+                result["look_after"] = json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                Ok(Outcome::Tool(result))
+            }
+        }
+    }
+
+    fn tool_recall_view(&self, args: &Value) -> Outcome {
+        let view_id = args
+            .get("view_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let landmark = args
+            .get("landmark")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if view_id.is_some() && landmark.is_some() {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "recall_view accepts either view_id or landmark, not both",
+            }));
+        }
+        let view = if let Some(vid) = view_id {
+            match self.views.get_by_id(vid) {
+                Some(v) => v,
+                None => {
+                    return Outcome::Tool(json!({
+                        "ok": false,
+                        "error": format!("unknown view_id '{vid}'; call recall_view with no args to list saved views"),
+                        "total_views": self.views.total_count(),
+                    }));
+                }
+            }
+        } else if let Some(lm) = landmark {
+            match self.views.get_by_landmark(lm) {
+                Some(v) => v,
+                None => {
+                    return Outcome::Tool(json!({
+                        "ok": false,
+                        "error": format!("no saved view linked to landmark '{lm}'; link via record_landmark(view_id=\"latest\") or list via recall_view"),
+                        "total_views": self.views.total_count(),
+                    }));
+                }
+            }
+        } else {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(12)
+                .clamp(1, 24) as usize;
+            return Outcome::Tool(json!({
+                "ok": true,
+                "mode": "list",
+                "total_views": self.views.total_count(),
+                "views": self.views.list_recent(limit),
+            }));
+        };
+
+        let valid_sha =
+            !view.sha256.is_empty() && view.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_ext = matches!(view.ext.as_str(), "jpg" | "png");
+        let Some(parent) = self
+            .notes_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "session image cache unavailable for this workspace",
+                "view": view.compact_json(),
+            }));
+        };
+        if !valid_sha || !valid_ext {
+            return Outcome::Tool(json!({
+                "ok": false,
+                "error": "corrupted view image reference",
+                "view": view.compact_json(),
+            }));
+        }
+        let path = parent
+            .join("tool-images")
+            .join(format!("{}.{}", view.sha256, view.ext));
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                return Outcome::Tool(json!({
+                    "ok": false,
+                    "error": format!("saved image not found on disk: {err}"),
+                    "view": view.compact_json(),
+                }));
+            }
+        };
+        let label = format!("Recalled {} ({})", view.view_id, view.label);
+        let img = match ImageAttachment::from_bytes(
+            &view.media_type,
+            &bytes,
+            view.width,
+            view.height,
+            Some(label),
+        ) {
+            Ok(img) => img,
+            Err(e) => {
+                return Outcome::Tool(json!({
+                    "ok": false,
+                    "error": e.0,
+                    "view": view.compact_json(),
+                }));
+            }
+        };
+        let compact = view.compact_json();
+        let mut result = json!({
+            "ok": true,
+            "mode": "recall",
+            "view_id": view.view_id,
+            "source": view.source,
+            "pose": compact["pose"],
+            "label": view.label,
+            "width": view.width,
+            "height": view.height,
+            "sha256": view.sha256,
+            "ext": view.ext,
+        });
+        if let Some(clr) = view.forward_clearance_m {
+            result["forward_clearance_m"] = json!((clr * 1000.0).round() / 1000.0);
+        }
+        if !view.landmarks.is_empty() {
+            result["landmarks"] = json!(view.landmarks);
+        }
+        if let Some(note) = &view.note {
+            result["note"] = json!(note);
+        }
+        Outcome::ToolWithImages {
+            result,
+            images: vec![img],
         }
     }
 
@@ -968,13 +1278,14 @@ impl MouseWorkspace {
                 let tilt = request.arguments.get("tilt_deg").and_then(Value::as_f64);
                 self.push_oled_activity("Looking ahead", "curious", deadline, cancel.clone())
                     .await;
-                self.capture_view(pan, tilt, deadline, cancel)
+                self.capture_view(pan, tilt, "look", deadline, cancel)
                     .await
                     .map(|(meta, img)| Outcome::ToolWithImages {
                         result: meta,
                         images: vec![img],
                     })
             }
+            "recall_view" => Ok(self.tool_recall_view(&request.arguments)),
             "panorama" => {
                 self.tool_panorama(&request.arguments, deadline, cancel)
                     .await
@@ -988,11 +1299,26 @@ impl MouseWorkspace {
                 .record_landmark(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
-            "move_path" | "navigate_to_viewpoint" => self
-                .path_tool(request, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "move_path" | "navigate_to_viewpoint" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self.path_tool(request, deadline, cancel.clone()).await {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "goto" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if request.arguments.get("dry_run").and_then(Value::as_bool) != Some(true) {
                     let msg = if request.arguments.get("target").and_then(Value::as_str)
                         == Some("start")
@@ -1004,14 +1330,34 @@ impl MouseWorkspace {
                     self.push_oled_activity(msg, "scurry", deadline, cancel.clone())
                         .await;
                 }
-                self.goto_tool(&request.arguments, deadline, cancel)
+                match self
+                    .goto_tool(&request.arguments, deadline, cancel.clone())
                     .await
-                    .map(Outcome::Tool)
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            "orbit_landmark" => self
-                .orbit_tool(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "orbit_landmark" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .orbit_tool(&request.arguments, deadline, cancel.clone())
+                    .await
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "drive_around" => {
                 let mode = request
                     .arguments
@@ -1030,7 +1376,12 @@ impl MouseWorkspace {
                     .map(Outcome::Tool)
             }
             "survey_from_here" => {
-                self.push_oled_activity("Surveying 360...", "curious", deadline, cancel.clone())
+                let msg = if request.arguments.get("angles_deg").is_some() {
+                    "Peeking sector..."
+                } else {
+                    "Surveying 360..."
+                };
+                self.push_oled_activity(msg, "curious", deadline, cancel.clone())
                     .await;
                 self.survey_from_here_tool(&request.arguments, deadline, cancel)
                     .await
@@ -1045,11 +1396,32 @@ impl MouseWorkspace {
                 .tool_set_display(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
-            "step" => self
-                .tool_step(&request.arguments, deadline, cancel)
-                .await
-                .map(Outcome::Tool),
+            "scratch_run" | "scratch_files" => match self.scratchpad.as_mut() {
+                Some(scratch) => Ok(scratch.execute_tool(request, deadline, cancel).await),
+                None => Ok(Outcome::Tool(json!({
+                    "ok": false,
+                    "error": "scratchpad is disabled for this session",
+                }))),
+            },
+            "step" => {
+                let look_after = request
+                    .arguments
+                    .get("look_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .tool_step(&request.arguments, deadline, cancel.clone())
+                    .await
+                {
+                    Ok(v) => {
+                        self.finalize_motion_outcome(v, look_after, deadline, cancel)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "stop" => self.tool_stop(deadline, cancel).await.map(Outcome::Tool),
+            "power_off" => Ok(Outcome::Tool(self.tool_power_off(&request.arguments))),
             other => Ok(Outcome::Tool(json!({
                 "ok": false,
                 "error": format!("unknown mouse tool: {other}"),
@@ -1124,7 +1496,13 @@ impl MouseWorkspace {
         let sweep = async {
             for angle in angles {
                 let (meta, img) = self
-                    .capture_view(Some(angle), Some(tilt), deadline, cancel.clone())
+                    .capture_view(
+                        Some(angle),
+                        Some(tilt),
+                        "panorama",
+                        deadline,
+                        cancel.clone(),
+                    )
                     .await?;
                 frames.push(meta);
                 images.push(img);
@@ -1209,23 +1587,28 @@ impl MouseWorkspace {
                 if let Some(world) = status.get("world").filter(|v| v.is_object()) {
                     out["world"] = world.clone();
                 }
+                self.publish_scratch_json("map_state.json", &out);
                 Ok(out)
             }
-            (MouseTarget::Simulated(_), Some(sim)) => Ok(json!({
-                "ok": true,
-                "source": "simulated",
-                "pose": sim.pose,
-                "lidar": {
-                    "forward_clearance_m": sim.forward_clearance_m,
-                    "forward_coverage_ok": true,
-                    "reflex_veto": sim.forward_clearance_m < 0.25,
-                },
-                "camera_mount": sim.camera_mount,
-                "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
-                "steps_executed": sim.steps_executed,
-                "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
-                "trail_summary": spatial::summarize_trail(&sim.trail, &[], false),
-            })),
+            (MouseTarget::Simulated(_), Some(sim)) => {
+                let out = json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "pose": sim.pose,
+                    "lidar": {
+                        "forward_clearance_m": sim.forward_clearance_m,
+                        "forward_coverage_ok": true,
+                        "reflex_veto": sim.forward_clearance_m < 0.25,
+                    },
+                    "camera_mount": sim.camera_mount,
+                    "gimbal": (sim.camera_mount == CameraMount::PanTilt).then(|| json!({"pan_deg": sim.pan_deg, "tilt_deg": sim.tilt_deg})),
+                    "steps_executed": sim.steps_executed,
+                    "last_step":self.recent.iter().rev().find(|e|e.get("step_id").is_some()),
+                    "trail_summary": spatial::summarize_trail(&sim.trail, &[], false),
+                });
+                self.publish_scratch_json("map_state.json", &out);
+                Ok(out)
+            }
             _ => Err("inconsistent mouse workspace state".into()),
         }
     }
@@ -1305,6 +1688,18 @@ impl MouseWorkspace {
                 }
                 format!("forward:{dist:.3}")
             }
+            "reverse" => {
+                let Some(dist) = args.get("distance_m").and_then(Value::as_f64) else {
+                    return Ok(json!({"ok": false, "error": "reverse step requires distance_m"}));
+                };
+                if !dist.is_finite() || !(STEP_DIST_MIN_M..=STEP_REVERSE_MAX_M).contains(&dist) {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("reverse distance_m must be between {STEP_DIST_MIN_M} and {STEP_REVERSE_MAX_M}"),
+                    }));
+                }
+                format!("reverse:{dist:.3}")
+            }
             "pivot" => {
                 let Some(angle) = args.get("angle_deg").and_then(Value::as_f64) else {
                     return Ok(json!({"ok": false, "error": "pivot step requires angle_deg"}));
@@ -1321,7 +1716,9 @@ impl MouseWorkspace {
                 format!("pivot:{angle:.1}")
             }
             _ => {
-                return Ok(json!({"ok": false, "error": "kind must be 'forward' or 'pivot'"}));
+                return Ok(
+                    json!({"ok": false, "error": "kind must be 'forward', 'reverse', or 'pivot'"}),
+                );
             }
         };
 
@@ -1329,6 +1726,9 @@ impl MouseWorkspace {
         if let Some(sim) = self.sim.as_mut() {
             if kind == "pivot" {
                 return Ok(sim.pivot(args["angle_deg"].as_f64().unwrap()));
+            }
+            if kind == "reverse" {
+                return Ok(sim.reverse(args["distance_m"].as_f64().unwrap()));
             }
             return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
         }
@@ -1359,6 +1759,28 @@ impl MouseWorkspace {
             .await;
     }
 
+    pub(super) async fn push_oled_bitmap(
+        &self,
+        fb: &[u8; OLED_BYTES],
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) {
+        if !matches!(self.target, MouseTarget::Live { .. }) || !self.oled_supported {
+            return;
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(fb);
+        let short_deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+        let payload = json!({
+            "bitmap_b64": b64,
+            "ttl_s": 30.0,
+            "source": "activity",
+        });
+        let _ = self
+            .live_post_json("/oled", Some(&payload), short_deadline, cancel)
+            .await;
+    }
+
     async fn tool_set_display(
         &mut self,
         args: &Value,
@@ -1369,6 +1791,150 @@ impl MouseWorkspace {
         for key in ["text", "lines", "mood", "show_header", "ttl_s"] {
             if let Some(v) = args.get(key) {
                 oled_body.insert(key.into(), v.clone());
+            }
+        }
+        let mut bitmap_meta: Option<Value> = None;
+        let mut animation_meta: Option<Value> = None;
+        let mut oled_preview_sha: Option<String> = None;
+        let bitmap_file = args.get("bitmap_file").and_then(Value::as_str);
+        let bitmap_files = args.get("bitmap_files").and_then(Value::as_array);
+        if bitmap_file.is_some() && bitmap_files.is_some() {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_display cannot combine bitmap_file and bitmap_files",
+            }));
+        }
+        if bitmap_file.is_some() || bitmap_files.is_some() {
+            if oled_body.contains_key("text")
+                || oled_body.contains_key("lines")
+                || oled_body.contains_key("mood")
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "set_display bitmap_file/bitmap_files cannot be combined with text, lines, or mood",
+                }));
+            }
+            let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+            let requested_fps = args.get("fps").and_then(Value::as_f64);
+            let loop_anim = args.get("loop").and_then(Value::as_bool);
+            let Some(scratch) = self.scratchpad.as_ref() else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "bitmap_file/bitmap_files requires an active session scratchpad",
+                }));
+            };
+
+            let (frames, delays_ms, meta) = if let Some(rel) = bitmap_file {
+                let raw = match scratch
+                    .read_work_file_bytes(rel, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("failed to read /scratch/{rel}: {err}"),
+                        }));
+                    }
+                };
+                match encode_oled_frames_from_raw(&raw, rel, invert) {
+                    Ok(decoded) => decoded,
+                    Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                }
+            } else {
+                let list = bitmap_files.unwrap();
+                if list.len() < 2 || list.len() > OLED_MAX_ANIM_FRAMES {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("bitmap_files must contain 2..={OLED_MAX_ANIM_FRAMES} paths"),
+                    }));
+                }
+                let mut frames = Vec::with_capacity(list.len());
+                let mut file_names = Vec::with_capacity(list.len());
+                for item in list {
+                    let Some(rel) = item.as_str() else {
+                        return Ok(
+                            json!({"ok": false, "error": "bitmap_files entries must be strings"}),
+                        );
+                    };
+                    let raw = match scratch
+                        .read_work_file_bytes(rel, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": format!("failed to read /scratch/{rel}: {err}"),
+                            }));
+                        }
+                    };
+                    match encode_oled_framebuffer(&raw, rel, invert) {
+                        Ok((fb, _)) => {
+                            frames.push(fb);
+                            file_names.push(rel.to_owned());
+                        }
+                        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                let delays = vec![OLED_DEFAULT_FRAME_MS; frames.len()];
+                let meta = json!({
+                    "files": file_names,
+                    "format": "frame_list",
+                    "width": OLED_W,
+                    "height": OLED_H,
+                    "frame_count": frames.len(),
+                    "inverted": invert,
+                });
+                (frames, delays, meta)
+            };
+
+            use base64::Engine as _;
+            if frames.len() == 1 {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(frames[0]);
+                oled_body.insert("bitmap_b64".into(), json!(b64));
+                if let Ok(preview_png) = render_oled_preview_png(&frames[0]) {
+                    let sha = sha256_hex(&preview_png);
+                    self.save_tool_image(&sha, "png", &preview_png);
+                    oled_preview_sha = Some(sha);
+                }
+                bitmap_meta = Some(meta);
+            } else {
+                let encoded_rle: Vec<String> = frames
+                    .iter()
+                    .map(|fb| {
+                        base64::engine::general_purpose::STANDARD.encode(encode_packbits_rle(fb))
+                    })
+                    .collect();
+                let rle_wire_bytes: usize = encoded_rle.iter().map(String::len).sum();
+                oled_body.insert("frames_rle_b64".into(), json!(encoded_rle));
+                let eff_delays: Vec<u64> = if let Some(fps) = requested_fps {
+                    oled_body.insert("fps".into(), json!(fps));
+                    let ms = (1000.0 / fps).round().clamp(100.0, 2000.0) as u64;
+                    vec![ms; frames.len()]
+                } else {
+                    let all_equal = delays_ms.iter().all(|&d| d == delays_ms[0]);
+                    if all_equal {
+                        oled_body.insert("frame_ms".into(), json!(delays_ms[0]));
+                    } else {
+                        oled_body.insert("frame_delays_ms".into(), json!(delays_ms));
+                    }
+                    delays_ms
+                };
+                let eff_loop = loop_anim.unwrap_or(true);
+                oled_body.insert("loop".into(), json!(eff_loop));
+                if let Ok(preview_png) = render_oled_storyboard_png(&frames) {
+                    let sha = sha256_hex(&preview_png);
+                    self.save_tool_image(&sha, "png", &preview_png);
+                    oled_preview_sha = Some(sha);
+                }
+                let avg_ms = eff_delays.iter().sum::<u64>() / eff_delays.len().max(1) as u64;
+                animation_meta = Some(json!({
+                    "frame_count": frames.len(),
+                    "loop": eff_loop,
+                    "avg_frame_ms": avg_ms,
+                    "fps": ((1000.0 / avg_ms.max(1) as f64) * 10.0).round() / 10.0,
+                    "rle_b64_bytes": rle_wire_bytes,
+                }));
+                bitmap_meta = Some(meta);
             }
         }
         let has_oled = !oled_body.is_empty();
@@ -1388,7 +1954,7 @@ impl MouseWorkspace {
         if !has_oled && !has_led {
             return Ok(json!({
                 "ok": false,
-                "error": "set_display requires at least one of text, lines, mood, led_chassis, or led_head",
+                "error": "set_display requires at least one of text, lines, mood, bitmap_file, bitmap_files, led_chassis, or led_head",
             }));
         }
 
@@ -1405,7 +1971,13 @@ impl MouseWorkspace {
                         )
                         .await
                     {
-                        Ok(resp) => out["oled"] = resp,
+                        Ok(mut resp) => {
+                            if let Some(obj) = resp.as_object_mut() {
+                                // Avoid echoing 700+ chars of raw framebuffer base64 back into LLM context.
+                                obj.remove("bitmap_b64");
+                            }
+                            out["oled"] = resp;
+                        }
                         Err(err) => {
                             return Ok(json!({
                                 "ok": false,
@@ -1413,6 +1985,15 @@ impl MouseWorkspace {
                             }));
                         }
                     }
+                }
+                if let Some(meta) = bitmap_meta {
+                    out["bitmap"] = meta;
+                }
+                if let Some(anim) = animation_meta {
+                    out["animation"] = anim;
+                }
+                if let Some(sha) = oled_preview_sha {
+                    out["oled_preview_sha256"] = json!(sha);
                 }
                 if has_led {
                     match self
@@ -1433,7 +2014,22 @@ impl MouseWorkspace {
             MouseTarget::Simulated(_) => {
                 let mut out = json!({"ok": true, "source": "simulated"});
                 if has_oled {
-                    out["oled"] = Value::Object(oled_body);
+                    let mut sim_oled = oled_body;
+                    if sim_oled.remove("bitmap_b64").is_some()
+                        || sim_oled.remove("frames_rle_b64").is_some()
+                    {
+                        sim_oled.insert("custom_bitmap".into(), json!(true));
+                    }
+                    out["oled"] = Value::Object(sim_oled);
+                }
+                if let Some(meta) = bitmap_meta {
+                    out["bitmap"] = meta;
+                }
+                if let Some(anim) = animation_meta {
+                    out["animation"] = anim;
+                }
+                if let Some(sha) = oled_preview_sha {
+                    out["oled_preview_sha256"] = json!(sha);
                 }
                 if has_led {
                     out["leds"] = Value::Object(led_body);
@@ -1454,6 +2050,35 @@ impl MouseWorkspace {
                 Ok(json!({"ok": true, "source": "simulated", "stopped": true}))
             }
         }
+    }
+
+    fn tool_power_off(&self, args: &Value) -> Value {
+        if matches!(self.target, MouseTarget::Simulated(_)) {
+            return json!({
+                "ok": false,
+                "reason": "simulated_rover",
+                "error": "Host power_off is only available on a live Mouse rover.",
+            });
+        }
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "operator_request".to_owned());
+        json!({
+            "ok": true,
+            "pending_confirmation": true,
+            "action": "power_off",
+            "reason": reason,
+            "note": "Queued a Confirm & Power Off card for the operator. Do not claim Mouse is powered off until the operator clicks Confirm & Power Off.",
+        })
     }
 
     pub async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
@@ -1567,8 +2192,331 @@ fn normalize_rover_url(raw: &str) -> Result<String> {
     Ok(with_scheme)
 }
 
+/// Build the HTTP/1.1 client for `moused`.
+///
+/// `moused` replies with `Connection: close`, so disable idle keep-alive pooling and
+/// resolve DNS hostnames (such as `.local` mDNS names) once up front preferring IPv4
+/// so per-request `AF_UNSPEC` / IPv6 `AAAA` lookups cannot intermittently stall `GET /motion` polls.
+fn build_rover_http_client(normalized_url: &str) -> Result<reqwest::Client> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_millis(2500));
+    if let Ok(parsed) = reqwest::Url::parse(normalized_url)
+        && let Some(host) = parsed.host_str()
+        && host.parse::<IpAddr>().is_err()
+        && let Some(port) = parsed.port_or_known_default()
+        && let Ok(addrs) = (host, port).to_socket_addrs()
+    {
+        let mut chosen: Option<SocketAddr> = None;
+        for addr in addrs {
+            if addr.is_ipv4() {
+                chosen = Some(addr);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(addr);
+            }
+        }
+        if let Some(addr) = chosen {
+            builder = builder.resolve(host, addr);
+        }
+    }
+    Ok(builder.build()?)
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+const OLED_W: u32 = 128;
+const OLED_H: u32 = 32;
+const OLED_BYTES: usize = 512;
+const OLED_MAX_ANIM_FRAMES: usize = 32;
+const OLED_MIN_FRAME_MS: u64 = 100;
+const OLED_MAX_FRAME_MS: u64 = 2_000;
+const OLED_DEFAULT_FRAME_MS: u64 = 200;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// PackBits RLE encoder matching `moused`'s `T=31` / `frames_rle_b64` decoder.
+fn encode_packbits_rle(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 2);
+    let mut i = 0;
+    while i < data.len() {
+        let mut run = 1;
+        while i + run < data.len() && run < 128 && data[i + run] == data[i] {
+            run += 1;
+        }
+        if run >= 3 {
+            out.push((257 - run) as u8);
+            out.push(data[i]);
+            i += run;
+        } else {
+            let start = i;
+            let mut lit = 0;
+            while i < data.len() && lit < 128 {
+                let mut ahead = 1;
+                while i + ahead < data.len() && ahead < 3 && data[i + ahead] == data[i] {
+                    ahead += 1;
+                }
+                if ahead >= 3 {
+                    break;
+                }
+                i += 1;
+                lit += 1;
+            }
+            out.push((lit - 1) as u8);
+            out.extend_from_slice(&data[start..start + lit]);
+        }
+    }
+    out
+}
+
+fn image_to_oled_framebuffer(
+    img: image::DynamicImage,
+    invert: bool,
+) -> ([u8; OLED_BYTES], u32, u32, u32, bool) {
+    let orig_w = img.width();
+    let orig_h = img.height();
+    let resized = orig_w != OLED_W || orig_h != OLED_H;
+    let fitted = if resized {
+        let filter = if orig_w.is_multiple_of(OLED_W) && orig_h.is_multiple_of(OLED_H) {
+            image::imageops::FilterType::Nearest
+        } else {
+            image::imageops::FilterType::Triangle
+        };
+        img.resize_exact(OLED_W, OLED_H, filter)
+    } else {
+        img
+    };
+    let gray = fitted.to_luma8();
+    let mut fb = [0u8; OLED_BYTES];
+    let mut lit_pixels = 0u32;
+    for y in 0..OLED_H {
+        for x in 0..OLED_W {
+            let on = (gray.get_pixel(x, y)[0] >= 128) ^ invert;
+            if on {
+                fb[((y >> 3) * OLED_W + x) as usize] |= 1u8 << (y & 7);
+                lit_pixels += 1;
+            }
+        }
+    }
+    (fb, orig_w, orig_h, lit_pixels, resized)
+}
+
+/// Decode a `/scratch` file into 1..=32 OLED framebuffers + per-frame delays.
+/// Automatically expands multi-frame animated GIFs while preserving static PNG/JPEG/raw .bin.
+fn encode_oled_frames_from_raw(
+    raw: &[u8],
+    rel: &str,
+    invert: bool,
+) -> Result<(Vec<[u8; OLED_BYTES]>, Vec<u64>, Value)> {
+    if matches!(image::guess_format(raw), Ok(image::ImageFormat::Gif)) {
+        use image::AnimationDecoder as _;
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(raw))
+            .map_err(|e| format!("invalid GIF {rel}: {e}"))?;
+        let mut frames = Vec::new();
+        let mut delays_ms = Vec::new();
+        let mut source_size = (OLED_W, OLED_H);
+        let mut any_resized = false;
+        for frame_res in decoder.into_frames() {
+            let frame = frame_res.map_err(|e| format!("invalid GIF frame in {rel}: {e}"))?;
+            if frames.len() >= OLED_MAX_ANIM_FRAMES {
+                return Err(format!(
+                    "{rel} exceeds {OLED_MAX_ANIM_FRAMES} frames; keep OLED animations <= {OLED_MAX_ANIM_FRAMES} frames"
+                )
+                .into());
+            }
+            let (numer, denom) = frame.delay().numer_denom_ms();
+            let raw_ms = if denom == 0 {
+                0
+            } else {
+                u64::from(numer) / u64::from(denom)
+            };
+            let delay = if raw_ms == 0 {
+                OLED_DEFAULT_FRAME_MS
+            } else {
+                raw_ms.clamp(OLED_MIN_FRAME_MS, OLED_MAX_FRAME_MS)
+            };
+            let (fb, w, h, _, resized) = image_to_oled_framebuffer(
+                image::DynamicImage::ImageRgba8(frame.into_buffer()),
+                invert,
+            );
+            source_size = (w, h);
+            any_resized |= resized;
+            frames.push(fb);
+            delays_ms.push(delay);
+        }
+        if frames.is_empty() {
+            return Err(format!("{rel} contains no GIF frames").into());
+        }
+        let mut meta = json!({
+            "file": rel,
+            "format": if frames.len() > 1 { "gif_animation" } else { "image" },
+            "source_width": source_size.0,
+            "source_height": source_size.1,
+            "width": OLED_W,
+            "height": OLED_H,
+            "frame_count": frames.len(),
+            "inverted": invert,
+        });
+        if any_resized {
+            meta["resized"] = json!(true);
+        }
+        return Ok((frames, delays_ms, meta));
+    }
+    let (fb, meta) = encode_oled_framebuffer(raw, rel, invert)?;
+    Ok((vec![fb], vec![OLED_DEFAULT_FRAME_MS], meta))
+}
+
+/// Convert a `/scratch` image (PNG/JPEG/BMP/GIF) or raw 512-byte SSD1306
+/// page-major framebuffer into the 512-byte framebuffer expected by `moused /oled`.
+fn encode_oled_framebuffer(
+    raw: &[u8],
+    rel: &str,
+    invert: bool,
+) -> Result<([u8; OLED_BYTES], Value)> {
+    if let Ok(img) = image::load_from_memory(raw) {
+        let (fb, orig_w, orig_h, lit_pixels, resized) = image_to_oled_framebuffer(img, invert);
+        let mut meta = json!({
+            "file": rel,
+            "format": "image",
+            "source_width": orig_w,
+            "source_height": orig_h,
+            "width": OLED_W,
+            "height": OLED_H,
+            "lit_pixels": lit_pixels,
+            "inverted": invert,
+        });
+        if resized {
+            meta["resized"] = json!(true);
+        }
+        return Ok((fb, meta));
+    }
+    if raw.len() == OLED_BYTES {
+        let mut fb = [0u8; OLED_BYTES];
+        let mut lit_pixels = 0u32;
+        for (dst, &src) in fb.iter_mut().zip(raw.iter()) {
+            let b = if invert { !src } else { src };
+            *dst = b;
+            lit_pixels += b.count_ones();
+        }
+        return Ok((
+            fb,
+            json!({
+                "file": rel,
+                "format": "raw_ssd1306",
+                "width": OLED_W,
+                "height": OLED_H,
+                "lit_pixels": lit_pixels,
+                "inverted": invert,
+            }),
+        ));
+    }
+    Err(format!(
+        "{rel} must be a PNG/JPEG/BMP/GIF image or a raw 512-byte SSD1306 framebuffer ({} B)",
+        raw.len()
+    )
+    .into())
+}
+
+fn blit_oled_fb(img: &mut image::RgbImage, fb: &[u8; OLED_BYTES], ox: u32, oy: u32, scale: u32) {
+    let border = image::Rgb([32, 46, 68]);
+    let w_px = OLED_W * scale;
+    let h_px = OLED_H * scale;
+    for x in (ox.saturating_sub(1))..=(ox + w_px) {
+        if x < img.width() {
+            if oy > 0 {
+                img.put_pixel(x, oy - 1, border);
+            }
+            if oy + h_px < img.height() {
+                img.put_pixel(x, oy + h_px, border);
+            }
+        }
+    }
+    for y in (oy.saturating_sub(1))..=(oy + h_px) {
+        if y < img.height() {
+            if ox > 0 {
+                img.put_pixel(ox - 1, y, border);
+            }
+            if ox + w_px < img.width() {
+                img.put_pixel(ox + w_px, y, border);
+            }
+        }
+    }
+    let lit = image::Rgb([232, 244, 255]);
+    let off = image::Rgb([12, 19, 32]);
+    for y in 0..OLED_H {
+        for x in 0..OLED_W {
+            let on = (fb[((y >> 3) * OLED_W + x) as usize] >> (y & 7)) & 1 != 0;
+            let px = if on { lit } else { off };
+            let bx = ox + x * scale;
+            let by = oy + y * scale;
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    img.put_pixel(bx + dx, by + dy, px);
+                }
+            }
+        }
+    }
+}
+
+/// Render a crisp 4x upscaled preview PNG (520x136 with dark bezel) of a
+/// 128x32 SSD1306 framebuffer for inline chat display.
+fn render_oled_preview_png(fb: &[u8; OLED_BYTES]) -> Result<Vec<u8>> {
+    const SCALE: u32 = 4;
+    const PAD: u32 = 4;
+    let out_w = OLED_W * SCALE + PAD * 2;
+    let out_h = OLED_H * SCALE + PAD * 2;
+    let mut img = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([7, 11, 18]));
+    blit_oled_fb(&mut img, fb, PAD, PAD, SCALE);
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
+}
+
+/// Render a compact 2-column OLED storyboard contact sheet (up to 8 sampled frames
+/// at 2x pixel scale) for inline chat display of custom animations.
+fn render_oled_storyboard_png(frames: &[[u8; OLED_BYTES]]) -> Result<Vec<u8>> {
+    const SCALE: u32 = 2;
+    const PAD: u32 = 6;
+    const GAP: u32 = 8;
+    const MAX_TILES: usize = 8;
+    let count = frames.len().min(MAX_TILES);
+    let cols = if count <= 1 { 1 } else { 2 };
+    let rows = count.div_ceil(cols);
+    let tile_w = OLED_W * SCALE;
+    let tile_h = OLED_H * SCALE;
+    let out_w = PAD * 2 + (cols as u32) * tile_w + ((cols - 1) as u32) * GAP;
+    let out_h = PAD * 2 + (rows as u32) * tile_h + ((rows - 1) as u32) * GAP;
+    let mut img = image::RgbImage::from_pixel(out_w, out_h, image::Rgb([7, 11, 18]));
+    for i in 0..count {
+        let src_idx = if frames.len() <= MAX_TILES {
+            i
+        } else {
+            (i * (frames.len() - 1)) / (MAX_TILES - 1)
+        };
+        let c = (i % cols) as u32;
+        let r = (i / cols) as u32;
+        let ox = PAD + c * (tile_w + GAP);
+        let oy = PAD + r * (tile_h + GAP);
+        blit_oled_fb(&mut img, &frames[src_idx], ox, oy, SCALE);
+    }
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
 }
 
 fn round2(v: f64) -> f64 {
@@ -1814,6 +2762,52 @@ fn compact_acoustic_telemetry(status: &Value) -> Option<Value> {
     (!obj.is_empty()).then_some(Value::Object(obj))
 }
 
+fn compact_camera_profile(status: &Value) -> Option<Value> {
+    let cam = status
+        .get("hardware")
+        .and_then(|h| h.get("camera"))
+        .and_then(Value::as_object)?;
+    let hfov = cam
+        .get("horizontal_fov_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+    let vfov = cam
+        .get("vertical_fov_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (1.0..180.0).contains(v));
+    let label = cam
+        .get("profile_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let pitch = cam
+        .get("pose")
+        .and_then(|p| p.get("pitch_deg"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    if hfov.is_none() && vfov.is_none() && label.is_none() && pitch.is_none() {
+        return None;
+    }
+    let calibrated = cam
+        .get("projection_calibrated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut obj = serde_json::Map::new();
+    if let Some(l) = label {
+        obj.insert("label".into(), json!(l));
+    }
+    if let Some(h) = hfov {
+        obj.insert("horizontal_fov_deg".into(), json!(h));
+    }
+    if let Some(v) = vfov {
+        obj.insert("vertical_fov_deg".into(), json!(v));
+    }
+    if let Some(p) = pitch {
+        obj.insert("pitch_deg".into(), json!(p));
+    }
+    obj.insert("projection_calibrated".into(), json!(calibrated));
+    Some(Value::Object(obj))
+}
+
 fn compact_front_depth_capability(status: &Value) -> Option<Value> {
     let fd = status
         .get("hardware")
@@ -1931,12 +2925,14 @@ fn compact_step_summary(step: &serde_json::Map<String, Value>) -> Option<Value> 
     Some(summary)
 }
 
+const MAX_COMPACT_RECENT_STEPS: usize = 6;
+
 fn compact_recent_steps(motion: &Value) -> Option<Value> {
     let arr = motion.get("recent_steps")?.as_array()?;
     if arr.is_empty() {
         return None;
     }
-    let skip = arr.len().saturating_sub(32);
+    let skip = arr.len().saturating_sub(MAX_COMPACT_RECENT_STEPS);
     let items: Vec<Value> = arr
         .iter()
         .skip(skip)
@@ -2329,6 +3325,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
@@ -2487,6 +3484,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
@@ -2592,6 +3590,7 @@ mod tests {
                     log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
                 },
                 workshop: None,
+                scratchpad: false,
             },
             compaction: CompactionSettings {
                 allow_finish_run: false,
@@ -2701,5 +3700,25 @@ mod tests {
         assert_eq!(ws2.lock().await.sim.as_ref().unwrap().steps_executed, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_recent_steps_caps_to_latest_six_entries() {
+        let steps: Vec<Value> = (1..=20)
+            .map(|id| {
+                json!({
+                    "step_id": id,
+                    "move_spec": format!("forward:0.{id:02}"),
+                    "stop_reason": "target_reached",
+                    "travel_cm": id as f64,
+                })
+            })
+            .collect();
+        let compact = compact_recent_steps(&json!({"recent_steps": steps}))
+            .expect("expected compacted recent_steps");
+        let arr = compact.as_array().unwrap();
+        assert_eq!(arr.len(), MAX_COMPACT_RECENT_STEPS);
+        assert_eq!(arr.first().unwrap()["step_id"], 15);
+        assert_eq!(arr.last().unwrap()["step_id"], 20);
     }
 }

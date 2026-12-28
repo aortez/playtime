@@ -5,14 +5,17 @@
 //! and cancellation via `rustix::process::kill_process_group`).
 
 use crate::{
+    autonomy::{BehaviorConfig, MissionSnapshot, MissionState, MissionStatus, StepDecision},
+    journal::{JournalSnapshot, JournalStore},
     memory::{
         DurableMemoryStore, build_snapshot, compose_prompt_with_memory,
         fixtures_dir_for_memory_file, load_fixture_entries, save_custom_fixture,
     },
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
-        MouseSpatialAnnotation, ProposalCard, ProposalStatus, SpacewarsAuthority,
-        SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnUsage,
+        MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
+        SpacewarsAuthority, SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus,
+        TurnTelemetry, TurnUsage,
     },
     panel::{ChatBackend, ChatCommand, ChatEvent},
 };
@@ -49,6 +52,7 @@ const HOLD_RELEASE: &[u8] = b"release\n";
 pub enum ChatPreset {
     Mouse,
     Spacewars,
+    Pmttm,
     Workshop,
     CodingHost,
     Devbot,
@@ -59,6 +63,7 @@ impl ChatPreset {
         match self {
             Self::Mouse => "mouse",
             Self::Spacewars => "spacewars",
+            Self::Pmttm => "pmttm",
             Self::Workshop => "workshop",
             Self::CodingHost => "coding-host",
             Self::Devbot => "devbot",
@@ -69,6 +74,7 @@ impl ChatPreset {
         match self {
             Self::Mouse => "Mouse Chat",
             Self::Spacewars => "Space Wars Chat",
+            Self::Pmttm => "PMTTM Printer Chat",
             Self::Workshop => "Workshop Chat",
             Self::CodingHost => "Coding Chat",
             Self::Devbot => "Operator Chat",
@@ -79,6 +85,7 @@ impl ChatPreset {
         match self {
             Self::Mouse => "Mouse",
             Self::Spacewars => "Space Wars",
+            Self::Pmttm => "PMTTM",
             Self::Workshop => "Playtime Workshop",
             Self::CodingHost => "Playtime Coding",
             Self::Devbot => "Devbot Advisor",
@@ -148,6 +155,27 @@ pub struct RunnerConfig {
     pub spacewars: SpacewarsRunnerConfig,
     pub extra_args: Vec<String>,
     pub show_close_button: bool,
+}
+
+impl RunnerConfig {
+    /// Extract `--pmttm-url <url>` from `extra_args` (defaults to local `pmttmd`).
+    pub fn pmttm_url(&self) -> String {
+        let mut iter = self.extra_args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--pmttm-url"
+                && let Some(val) = iter.next()
+                && !val.trim().is_empty()
+            {
+                return val.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(rest) = arg.strip_prefix("--pmttm-url=")
+                && !rest.trim().is_empty()
+            {
+                return rest.trim().trim_end_matches('/').to_owned();
+            }
+        }
+        "http://127.0.0.1:7431".to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,6 +265,12 @@ enum WorkerMsg {
         card: ProposalCard,
     },
     EmergencyStopResult(Result<String, String>),
+    ConfirmUnpluggedResult {
+        result: Result<String, String>,
+        confirmed: bool,
+    },
+    ClearPinsResult(Result<String, String>),
+    PowerOffResult(Result<String, String>),
 }
 
 /// Local `playtime-chat --json` backend implementing [`ChatBackend`].
@@ -407,6 +441,24 @@ impl PlaytimeRunner {
                     let note = format!("{target_desc} · {app_txt} · {train_txt}");
                     (title, note, None, Some(auth), false)
                 }
+                ChatPreset::Pmttm => {
+                    let target = self.config.pmttm_url();
+                    let note = match self.motion_mode {
+                        MotionMode::ReadOnly => format!(
+                            "Prusa CORE One+ ({target}) · Read-only (click Read-only above to arm print controls)."
+                        ),
+                        MotionMode::Armed => format!(
+                            "Prusa CORE One+ ({target}) · Print control armed via pmttmd safety gates."
+                        ),
+                    };
+                    (
+                        self.config.preset.display_title().to_owned(),
+                        note,
+                        Some(self.motion_mode),
+                        None,
+                        true,
+                    )
+                }
                 ChatPreset::Devbot => (
                     self.config.preset.display_title().to_owned(),
                     "Read + preview only. Every action needs your Confirm & Run.".into(),
@@ -435,7 +487,11 @@ impl PlaytimeRunner {
                     .into()
             }
             ChatPreset::Spacewars => {
-                "Ask Space Wars to inspect training runs, take a screenshot, check Clock events, or propose queue/app actions…"
+                "Ask Space Wars to inspect training runs, take a screenshot, check Clock events, direct live actors, or propose queue/app actions…"
+                    .into()
+            }
+            ChatPreset::Pmttm => {
+                "Ask PMTTM to check the camera, inspect temps/progress, review runs, or start a print…"
                     .into()
             }
             ChatPreset::Devbot => {
@@ -449,7 +505,11 @@ impl PlaytimeRunner {
                     .into()
             }
             ChatPreset::Spacewars => {
-                "Inspect live Space Wars screenshots, Clock events, or remote training queues. Mutating actions queue Confirm & Run cards until toggled in the header."
+                "Inspect live Space Wars screenshots, Clock events, live actors/leases, or remote training queues. Mutating actions queue Confirm & Run cards until toggled in the header."
+                    .into()
+            }
+            ChatPreset::Pmttm => {
+                "Ask PMTTM to inspect the CORE One+ build plate, check print progress, review past runs, or kick off a job."
                     .into()
             }
             _ => "Start a conversation below. Tool calls, thinking, and context usage stream live."
@@ -458,6 +518,7 @@ impl PlaytimeRunner {
         let notes_filename = match self.config.preset {
             ChatPreset::Mouse => Some("mouse-notes.md".into()),
             ChatPreset::Spacewars => Some("spacewars-notes.md".into()),
+            ChatPreset::Pmttm => Some("pmttm-notes.md".into()),
             _ => None,
         };
         ChatConfigView {
@@ -474,11 +535,27 @@ impl PlaytimeRunner {
             emergency_stop_available,
             notes_available: matches!(
                 self.config.preset,
-                ChatPreset::Mouse | ChatPreset::Spacewars
+                ChatPreset::Mouse | ChatPreset::Spacewars | ChatPreset::Pmttm
             ),
             notes_filename,
             memory_available: self.config.preset == ChatPreset::Mouse,
+            scratch_available: self.scratchpad_enabled(),
+            journal_available: true,
+            behaviors_available: self.config.preset == ChatPreset::Mouse,
         }
+    }
+
+    fn scratchpad_enabled(&self) -> bool {
+        if self
+            .config
+            .extra_args
+            .iter()
+            .any(|a| a == "--no-scratchpad")
+        {
+            return false;
+        }
+        self.config.preset == ChatPreset::Mouse
+            || self.config.extra_args.iter().any(|a| a == "--scratchpad")
     }
 
     fn push_config_event(&mut self) {
@@ -661,12 +738,15 @@ impl PlaytimeRunner {
     fn session_notes_path(&self, sid: &str) -> Option<PathBuf> {
         if !matches!(
             self.config.preset,
-            ChatPreset::Mouse | ChatPreset::Spacewars
+            ChatPreset::Mouse | ChatPreset::Spacewars | ChatPreset::Pmttm
         ) {
             return None;
         }
         let meta = self.sessions.iter().find(|s| s.id == sid)?;
         let sdir = self.session_dir(sid);
+        if self.config.preset == ChatPreset::Pmttm {
+            return Some(sdir.join("pmttm-notes.md"));
+        }
         let pt_dir = sdir.join(&meta.playtime_dir);
         let recover_src = meta
             .recover_from_playtime_dir
@@ -687,6 +767,83 @@ impl PlaytimeRunner {
                 session_id: sid.to_owned(),
                 content,
             });
+        }
+    }
+
+    fn session_scratch_root(&self, sid: &str) -> Option<PathBuf> {
+        if !self.scratchpad_enabled() {
+            return None;
+        }
+        if self.config.preset == ChatPreset::Mouse {
+            let notes = self.session_notes_path(sid)?;
+            Some(notes.parent()?.join("scratchpad"))
+        } else {
+            Some(self.session_dir(sid).join("scratchpad"))
+        }
+    }
+
+    fn push_scratch_event(
+        &mut self,
+        sid: &str,
+        preview_path: Option<String>,
+        preview_content: Option<String>,
+    ) {
+        let Some(root) = self.session_scratch_root(sid) else {
+            return;
+        };
+        let files = collect_scratch_entries(&root.join("work"));
+        let input_files = collect_scratch_entries(&root.join("in"));
+        let total_bytes = files.iter().map(|f| f.bytes).sum();
+        self.pending_events
+            .push(ChatEvent::ScratchUpdated(ScratchSnapshot {
+                session_id: sid.to_owned(),
+                files,
+                input_files,
+                total_bytes,
+                preview_path,
+                preview_content,
+            }));
+    }
+
+    fn session_journal_dir(&self, sid: &str) -> PathBuf {
+        self.session_dir(sid).join("journal")
+    }
+
+    fn push_journal_event(&mut self, sid: &str) {
+        let dir = self.session_journal_dir(sid);
+        let store = JournalStore::load(&dir);
+        let journal_dir = dir.is_dir().then(|| dir.display().to_string());
+        self.pending_events
+            .push(ChatEvent::JournalUpdated(JournalSnapshot {
+                session_id: sid.to_owned(),
+                journal_dir,
+                entries: store.entries,
+            }));
+    }
+
+    fn push_mission_event(&mut self, sid: &str) {
+        let dir = self.session_journal_dir(sid);
+        let snap = MissionState::load(&dir)
+            .map(|m| m.snapshot(sid))
+            .unwrap_or_else(|| MissionSnapshot {
+                session_id: sid.to_owned(),
+                ..Default::default()
+            });
+        self.pending_events.push(ChatEvent::MissionUpdated(snap));
+    }
+
+    fn stop_active_mission_if_any(&mut self, sid: &str, note: &str) {
+        let jdir = self.session_journal_dir(sid);
+        if let Some(mut mission) = MissionState::load(&jdir)
+            && matches!(
+                mission.status,
+                MissionStatus::Running | MissionStatus::Paused | MissionStatus::WaitingConfirmation
+            )
+        {
+            mission.status = MissionStatus::Stopped;
+            mission.last_note = Some(note.to_owned());
+            let _ = mission.save(&jdir);
+            self.push_mission_event(sid);
         }
     }
 
@@ -721,12 +878,14 @@ impl PlaytimeRunner {
             active_turn: None,
         });
         self.push_notes_event(sid);
+        self.push_scratch_event(sid, None, None);
+        self.push_journal_event(sid);
+        self.push_mission_event(sid);
     }
 
     fn seed_demo_session(&mut self) {
-        let Ok(mut meta) = self.create_session(
-            (self.config.preset == ChatPreset::Mouse).then_some(MotionMode::ReadOnly),
-        ) else {
+        let has_mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm);
+        let Ok(mut meta) = self.create_session(has_mode.then_some(MotionMode::ReadOnly)) else {
             return;
         };
         if self.config.preset == ChatPreset::Spacewars {
@@ -819,6 +978,88 @@ impl PlaytimeRunner {
                     elapsed_ms: Some(3_200),
                     compacted: false,
                 }),
+                telemetry: None,
+            };
+            meta.turns.push(tid.clone());
+            let _ = write_atomic_private(
+                &self.turn_path(&meta.id, &tid),
+                &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+            );
+            let _ = write_atomic_private(
+                &self.meta_path(&meta.id),
+                &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+            );
+            if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == meta.id) {
+                *slot = meta;
+            }
+            return;
+        }
+        if self.config.preset == ChatPreset::Pmttm {
+            meta.title = "Demo: bed check & print prep".into();
+            let tid = new_unique_id("turn");
+            let turn = ChatTurn {
+                id: tid.clone(),
+                prompt: "Check the CORE One+ status and camera, then prepare to print the Mouse sensor mount.".into(),
+                status: TurnStatus::Completed,
+                started_at: now_rfc3339(),
+                finished_at: Some(now_rfc3339()),
+                thinking_text: "Checking printer status via get_status and inspecting the smooth PEI sheet via look before preparing a start_print card.".into(),
+                assistant_text: "## CORE One+ Status\n- State: **IDLE** (nozzle `26.5 °C`, bed `24.8 °C`, USB available)\n- Smooth PEI sheet looks clear in the Buddy3D camera view\n\n### Ready to print\nI prepared — but did not start — a **Start print** action card for `SPATUL~1.BGC` (`bed_clear: true`).\n\nClick **Confirm & Run** to start, or toggle **Read-only → Armed** in the header.".into(),
+                tools: vec![
+                    ToolTrace {
+                        index: 1,
+                        name: "get_status".into(),
+                        status: ToolStatus::Done,
+                        summary: Some("IDLE · nozzle 26.5 C · bed 24.8 C".into()),
+                        ..Default::default()
+                    },
+                    ToolTrace {
+                        index: 2,
+                        name: "look".into(),
+                        status: ToolStatus::Done,
+                        summary: Some("1280x720 JPEG · Buddy3D camera".into()),
+                        ..Default::default()
+                    },
+                    ToolTrace {
+                        index: 3,
+                        name: "start_print".into(),
+                        status: ToolStatus::Error,
+                        summary: Some("print_control_disabled — queued for operator confirmation".into()),
+                        ..Default::default()
+                    },
+                ],
+                images: Vec::new(),
+                proposals: vec![ProposalCard {
+                    id: "demo-pmttm-1".into(),
+                    action: "pmttm_start_print".into(),
+                    label: "Start print: SPATUL~1.BGC".into(),
+                    rationale: "Build plate verified clear; ready to launch print via pmttmd.".into(),
+                    fields: vec![
+                        ("File".into(), "SPATUL~1.BGC".into()),
+                        ("Bed clear".into(), "confirmed".into()),
+                    ],
+                    effects: vec![
+                        "Arms pmttmd safety and sends POST /api/v1/print/start".into(),
+                        "pmttmd automatically records telemetry, layer frames, and timelapse.mp4".into(),
+                    ],
+                    status: ProposalStatus::Pending,
+                    progress_phase: None,
+                    error: None,
+                    can_refresh: false,
+                    payload: json!({"action": "start_print", "path": "SPATUL~1.BGC", "bed_clear": true}),
+                }],
+                stop_reason: Some("agent_finished".into()),
+                error: None,
+                needs_recovery: false,
+                usage: Some(TurnUsage {
+                    context_input_tokens: Some(8_400),
+                    context_tokens: Some(131_072),
+                    generated_tokens: Some(420),
+                    model_calls: Some(3),
+                    elapsed_ms: Some(4_200),
+                    compacted: false,
+                }),
+                telemetry: None,
             };
             meta.turns.push(tid.clone());
             let _ = write_atomic_private(
@@ -901,6 +1142,7 @@ impl PlaytimeRunner {
                 elapsed_ms: Some(9_400),
                 compacted: false,
             }),
+            telemetry: None,
         };
         meta.turns.push(tid.clone());
         let _ = write_atomic_private(
@@ -927,23 +1169,23 @@ impl PlaytimeRunner {
             return;
         };
 
-        let meta = match session_id
-            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
-        {
-            Some(m) => m,
-            None => {
-                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
-                match self.create_session(mode) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        self.pending_events.push(ChatEvent::Error(Some(format!(
-                            "create session failed: {err}"
-                        ))));
-                        return;
+        let meta =
+            match session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned()) {
+                Some(m) => m,
+                None => {
+                    let mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                        .then_some(self.motion_mode);
+                    match self.create_session(mode) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "create session failed: {err}"
+                            ))));
+                            return;
+                        }
                     }
                 }
-            }
-        };
+            };
 
         let sid = meta.id.clone();
         let tid = new_unique_id("turn");
@@ -951,7 +1193,7 @@ impl PlaytimeRunner {
         if updated_meta.turns.is_empty() {
             updated_meta.title = derive_session_title(&prompt);
         }
-        if self.config.preset == ChatPreset::Mouse {
+        if matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm) {
             updated_meta.motion_mode = Some(self.motion_mode);
         }
         if self.config.preset == ChatPreset::Spacewars {
@@ -1194,6 +1436,9 @@ impl PlaytimeRunner {
             self.push_memory_event();
             return;
         }
+        if card.action == "power_off" {
+            self.stop_active_mission_if_any(&session_id, "Powering off rover");
+        }
         card.status = ProposalStatus::Running;
         card.progress_phase = Some("Executing confirmed command…".into());
         let running_card = card.clone();
@@ -1209,6 +1454,7 @@ impl PlaytimeRunner {
 
         let mouse_url = self.config.mouse.url.clone();
         let spacewars_cfg = self.config.spacewars.clone();
+        let pmttm_url = (self.config.preset == ChatPreset::Pmttm).then(|| self.config.pmttm_url());
         let demo = matches!(self.config.endpoint_source, EndpointSource::Demo);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -1241,6 +1487,19 @@ impl PlaytimeRunner {
                             finished.progress_phase = None;
                             finished.error = Some(err);
                         }
+                    }
+                }
+            } else if let Some(base_url) = pmttm_url {
+                match execute_pmttm_proposal(&base_url, &finished) {
+                    Ok(summary) => {
+                        finished.status = ProposalStatus::Completed;
+                        finished.progress_phase = Some(summary);
+                        finished.error = None;
+                    }
+                    Err(err) => {
+                        finished.status = ProposalStatus::Failed;
+                        finished.progress_phase = None;
+                        finished.error = Some(err);
                     }
                 }
             } else if let Some(base_url) = mouse_url {
@@ -1306,6 +1565,22 @@ impl PlaytimeRunner {
     }
 
     fn trigger_emergency_stop(&mut self, ctx: &egui::Context) {
+        if self.config.preset == ChatPreset::Pmttm {
+            let base_url = self.config.pmttm_url();
+            self.pending_events.push(ChatEvent::StatusBanner(Some(
+                "Sending POST /api/v1/job/stop…".into(),
+            )));
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let res =
+                    http_post_json(&base_url, "/api/v1/job/stop", None, Duration::from_secs(5))
+                        .map(|(code, _)| format!("Print stopped (HTTP {code})"));
+                let _ = tx.send(WorkerMsg::EmergencyStopResult(res));
+                ctx.request_repaint();
+            });
+            return;
+        }
         let Some(base_url) = self.config.mouse.url.clone() else {
             return;
         };
@@ -1317,6 +1592,137 @@ impl PlaytimeRunner {
             let res = http_post_json(&base_url, "/stop", None, Duration::from_secs(2))
                 .map(|(code, _)| format!("Rover stopped (HTTP {code})"));
             let _ = tx.send(WorkerMsg::EmergencyStopResult(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_confirm_unplugged(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Confirming tether unplugged…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let payload = json!({"state": "disconnected"});
+            let (result, confirmed) = match http_post_json(
+                &base_url,
+                "/tether",
+                Some(&payload),
+                Duration::from_secs(3),
+            ) {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    let state = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["tether_state"].as_str().map(str::to_owned));
+                    let ok_unplugged = state.as_deref().is_none_or(|s| s == "disconnected");
+                    if ok_unplugged {
+                        (
+                            Ok("Tether confirmed unplugged — ready to drive".into()),
+                            true,
+                        )
+                    } else {
+                        (
+                            Err(format!(
+                                "rover still reports tether '{}'",
+                                state.unwrap_or_default()
+                            )),
+                            false,
+                        )
+                    }
+                }
+                Ok((code, body)) => {
+                    let detail = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    (Err(detail), false)
+                }
+                Err(err) => (Err(err), false),
+            };
+            let _ = tx.send(WorkerMsg::ConfirmUnpluggedResult { result, confirmed });
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_clear_pins(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Clearing rover landmark pins…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = match http_delete_json(&base_url, "/landmarks?all=1", Duration::from_secs(3))
+            {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    let removed = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["removed"].as_u64());
+                    match removed {
+                        Some(0) => Ok("No rover landmark pins to clear".into()),
+                        Some(n) => Ok(format!("Cleared {n} rover landmark pin(s)")),
+                        None => Ok(format!("Cleared rover landmark pins (HTTP {code})")),
+                    }
+                }
+                Ok((code, body)) => {
+                    let detail = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    Err(detail)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(WorkerMsg::ClearPinsResult(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_power_off(&mut self, ctx: &egui::Context) {
+        let Some(base_url) = self.config.mouse.url.clone() else {
+            return;
+        };
+        self.pending_events.push(ChatEvent::StatusBanner(Some(
+            "Requesting clean Pi poweroff…".into(),
+        )));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let body = json!({
+                "confirm": true,
+                "reason": "operator_chat_ui",
+            });
+            let res = match http_post_json(
+                &base_url,
+                "/shutdown",
+                Some(&body),
+                Duration::from_secs(5),
+            ) {
+                Ok((code, resp)) if (200..300).contains(&code) => {
+                    let msg = serde_json::from_str::<Value>(&resp)
+                            .ok()
+                            .and_then(|v| v["message"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| {
+                                "Pi shutting down — wait ~10s (solid red LED) before flipping the main switch."
+                                    .into()
+                            });
+                    Ok(msg)
+                }
+                Ok((code, resp)) => {
+                    let detail = serde_json::from_str::<Value>(&resp)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    Err(detail)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(WorkerMsg::PowerOffResult(res));
             ctx.request_repaint();
         });
     }
@@ -1334,7 +1740,7 @@ impl Drop for PlaytimeRunner {
 }
 
 impl ChatBackend for PlaytimeRunner {
-    fn poll(&mut self, _ctx: &egui::Context) -> Vec<ChatEvent> {
+    fn poll(&mut self, ctx: &egui::Context) -> Vec<ChatEvent> {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 WorkerMsg::HoldReady { resolved, hold } => {
@@ -1391,6 +1797,7 @@ impl ChatBackend for PlaytimeRunner {
                             &serde_json::to_vec_pretty(&snapshot).unwrap_or_default(),
                         );
                     }
+                    let finished_turn = turn.clone();
                     self.push_sessions_event();
                     self.pending_events.push(ChatEvent::TurnFinished {
                         session_id: session_id.clone(),
@@ -1398,17 +1805,54 @@ impl ChatBackend for PlaytimeRunner {
                         context,
                     });
                     self.push_notes_event(&session_id);
+                    self.push_scratch_event(&session_id, None, None);
+
+                    // Advance active autonomous mission cleanly between bounded phase turns.
+                    let jdir = self.session_journal_dir(&session_id);
+                    if let Some(mut mission) = MissionState::load(&jdir)
+                        && mission.status == MissionStatus::Running
+                    {
+                        let scratch_work = self
+                            .session_scratch_root(&session_id)
+                            .map(|r| r.join("work"));
+                        let mut journal = JournalStore::load(&jdir);
+                        let decision = mission.advance_after_turn(
+                            &finished_turn,
+                            self.motion_mode,
+                            &jdir,
+                            scratch_work.as_deref(),
+                            &mut journal,
+                        );
+                        self.push_journal_event(&session_id);
+                        self.push_mission_event(&session_id);
+                        if let StepDecision::ContinueWithPrompt(next_prompt) = decision {
+                            self.start_turn(ctx, Some(session_id.clone()), next_prompt);
+                        }
+                    }
                 }
                 WorkerMsg::ProposalStatus {
                     session_id,
                     turn_id,
                     card,
                 } => {
+                    let completed = card.status == ProposalStatus::Completed;
                     self.pending_events.push(ChatEvent::ProposalUpdated {
-                        session_id,
+                        session_id: session_id.clone(),
                         turn_id,
                         card,
                     });
+                    if completed {
+                        let jdir = self.session_journal_dir(&session_id);
+                        if let Some(mut mission) = MissionState::load(&jdir)
+                            && mission.status == MissionStatus::WaitingConfirmation
+                        {
+                            mission.last_note = Some(
+                                "Confirmed move ran — click Resume to continue behavior".into(),
+                            );
+                            let _ = mission.save(&jdir);
+                            self.push_mission_event(&session_id);
+                        }
+                    }
                 }
                 WorkerMsg::EmergencyStopResult(res) => match res {
                     Ok(msg) => {
@@ -1424,6 +1868,65 @@ impl ChatBackend for PlaytimeRunner {
                             .push(ChatEvent::Error(Some(format!("POST /stop failed: {err}"))));
                     }
                 },
+                WorkerMsg::ConfirmUnpluggedResult { result, confirmed } => match result {
+                    Ok(msg) => {
+                        if confirmed {
+                            self.pending_events
+                                .push(ChatEvent::RoverTetherState(Some("disconnected".into())));
+                            if let Some(sid) = self.selected_session.clone() {
+                                let jdir = self.session_journal_dir(&sid);
+                                if let Some(mut mission) = MissionState::load(&jdir)
+                                    && mission.status == MissionStatus::Paused
+                                {
+                                    mission.last_tether_state = Some("disconnected".into());
+                                    mission.last_motion_armed = None;
+                                    if mission.last_note.as_deref().is_some_and(|n| {
+                                        n.contains("Confirm Unplugged") || n.contains("tether")
+                                    }) {
+                                        mission.last_note = Some(
+                                            "Tether confirmed unplugged — click Resume".into(),
+                                        );
+                                    }
+                                    let _ = mission.save(&jdir);
+                                    self.push_mission_event(&sid);
+                                }
+                            }
+                        }
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events.push(ChatEvent::Error(Some(format!(
+                            "Confirm Unplugged failed: {err}"
+                        ))));
+                    }
+                },
+                WorkerMsg::ClearPinsResult(res) => match res {
+                    Ok(msg) => {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("Clear Pins failed: {err}"))));
+                    }
+                },
+                WorkerMsg::PowerOffResult(res) => match res {
+                    Ok(msg) => {
+                        self.pending_events.push(ChatEvent::Error(None));
+                        self.pending_events.push(ChatEvent::StatusBanner(Some(msg)));
+                    }
+                    Err(err) => {
+                        self.pending_events
+                            .push(ChatEvent::StatusBanner(self.hold_banner.clone()));
+                        self.pending_events
+                            .push(ChatEvent::Error(Some(format!("Power Off failed: {err}"))));
+                    }
+                },
             }
         }
         std::mem::take(&mut self.pending_events)
@@ -1435,7 +1938,8 @@ impl ChatBackend for PlaytimeRunner {
                 if self.active_turn.is_some() {
                     return;
                 }
-                let mode = (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                let mode = matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                    .then_some(self.motion_mode);
                 match self.create_session(mode) {
                     Ok(meta) => {
                         let sid = meta.id;
@@ -1459,10 +1963,11 @@ impl ChatBackend for PlaytimeRunner {
             ChatCommand::SendPrompt { session_id, prompt } => {
                 self.start_turn(ctx, session_id, prompt);
             }
-            ChatCommand::StopTurn { .. } => {
+            ChatCommand::StopTurn { session_id, .. } => {
                 if let Some(turn) = &self.active_turn {
                     turn.cancel.store(true, Ordering::Release);
                 }
+                self.stop_active_mission_if_any(&session_id, "Stopped by operator");
             }
             ChatCommand::RecoverSession { session_id } => {
                 if self.active_turn.is_none() {
@@ -1470,7 +1975,9 @@ impl ChatBackend for PlaytimeRunner {
                 }
             }
             ChatCommand::SetMotionMode(next_mode) => {
-                if self.active_turn.is_some() || self.config.preset != ChatPreset::Mouse {
+                if self.active_turn.is_some()
+                    || !matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm)
+                {
                     return;
                 }
                 self.motion_mode = next_mode;
@@ -1536,7 +2043,22 @@ impl ChatBackend for PlaytimeRunner {
                 self.handle_proposal_discard(&session_id, &turn_id, &card_id);
             }
             ChatCommand::EmergencyStopRover => {
+                if let Some(sid) = self.selected_session.clone() {
+                    self.stop_active_mission_if_any(&sid, "Halted via STOP Rover");
+                }
                 self.trigger_emergency_stop(ctx);
+            }
+            ChatCommand::ConfirmRoverUnplugged => {
+                self.trigger_confirm_unplugged(ctx);
+            }
+            ChatCommand::ClearRoverPins => {
+                self.trigger_clear_pins(ctx);
+            }
+            ChatCommand::PowerOffRover => {
+                if let Some(sid) = self.selected_session.clone() {
+                    self.stop_active_mission_if_any(&sid, "Powering off rover");
+                }
+                self.trigger_power_off(ctx);
             }
             ChatCommand::SaveNotes {
                 session_id,
@@ -1581,6 +2103,33 @@ impl ChatBackend for PlaytimeRunner {
                         Err(err) => {
                             self.pending_events.push(ChatEvent::Error(Some(format!(
                                 "Failed to clear notes: {err}"
+                            ))));
+                        }
+                    }
+                }
+            }
+            ChatCommand::RefreshScratch { session_id } => {
+                self.push_scratch_event(&session_id, None, None);
+            }
+            ChatCommand::ReadScratchFile { session_id, path } => {
+                if let Some(root) = self.session_scratch_root(&session_id) {
+                    let preview = read_scratch_preview(&root.join("work"), &path);
+                    self.push_scratch_event(&session_id, Some(path), Some(preview));
+                }
+            }
+            ChatCommand::ClearScratch { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                if let Some(root) = self.session_scratch_root(&session_id) {
+                    match clear_scratch_work_dir(&root.join("work")) {
+                        Ok(()) => {
+                            self.pending_events.push(ChatEvent::Error(None));
+                            self.push_scratch_event(&session_id, None, None);
+                        }
+                        Err(err) => {
+                            self.pending_events.push(ChatEvent::Error(Some(format!(
+                                "Failed to clear scratchpad: {err}"
                             ))));
                         }
                     }
@@ -1725,6 +2274,120 @@ impl ChatBackend for PlaytimeRunner {
                             self.pending_events.push(ChatEvent::Error(Some(err)));
                         }
                     }
+                }
+            }
+            ChatCommand::StartBehavior {
+                session_id,
+                behavior,
+                max_stops,
+                return_home,
+            } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let sid = match session_id.or_else(|| self.selected_session.clone()) {
+                    Some(existing) if self.sessions.iter().any(|s| s.id == existing) => existing,
+                    _ => {
+                        let mode =
+                            (self.config.preset == ChatPreset::Mouse).then_some(self.motion_mode);
+                        match self.create_session(mode) {
+                            Ok(meta) => {
+                                let id = meta.id;
+                                self.push_sessions_event();
+                                self.push_history_event(&id);
+                                id
+                            }
+                            Err(err) => {
+                                self.pending_events.push(ChatEvent::Error(Some(format!(
+                                    "create session failed: {err}"
+                                ))));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let jdir = self.session_journal_dir(&sid);
+                let cfg = BehaviorConfig {
+                    max_stops: max_stops.clamp(1, 8),
+                    return_home,
+                    ..Default::default()
+                };
+                let mission = MissionState::start(behavior, cfg);
+                let prompt = mission.build_phase_prompt(self.motion_mode);
+                if let Err(err) = mission.save(&jdir) {
+                    self.pending_events.push(ChatEvent::Error(Some(format!(
+                        "Failed to start behavior: {err}"
+                    ))));
+                    return;
+                }
+                self.pending_events.push(ChatEvent::Error(None));
+                self.push_mission_event(&sid);
+                self.start_turn(ctx, Some(sid), prompt);
+            }
+            ChatCommand::PauseBehavior { session_id } => {
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir)
+                    && mission.status == MissionStatus::Running
+                {
+                    mission.status = MissionStatus::Paused;
+                    mission.last_note =
+                        Some("Paused after current step — steer via chat or click Resume".into());
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                }
+            }
+            ChatCommand::ResumeBehavior { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir)
+                    && matches!(
+                        mission.status,
+                        MissionStatus::Paused | MissionStatus::WaitingConfirmation
+                    )
+                {
+                    mission.status = MissionStatus::Running;
+                    mission.last_note = None;
+                    mission.last_tether_state = None;
+                    mission.last_motion_armed = None;
+                    let prompt = mission.build_phase_prompt(self.motion_mode);
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                    self.start_turn(ctx, Some(session_id), prompt);
+                }
+            }
+            ChatCommand::StopBehavior { session_id } => {
+                if let Some(turn) = &self.active_turn {
+                    turn.cancel.store(true, Ordering::Release);
+                }
+                self.stop_active_mission_if_any(&session_id, "Stopped by operator");
+            }
+            ChatCommand::DismissBehavior { session_id } => {
+                let jdir = self.session_journal_dir(&session_id);
+                if let Some(mut mission) = MissionState::load(&jdir) {
+                    mission.status = MissionStatus::Idle;
+                    mission.last_note = None;
+                    let _ = mission.save(&jdir);
+                    self.push_mission_event(&session_id);
+                }
+            }
+            ChatCommand::RefreshJournal { session_id } => {
+                self.push_journal_event(&session_id);
+            }
+            ChatCommand::ClearJournal { session_id } => {
+                if self.active_turn.is_some() {
+                    return;
+                }
+                let jdir = self.session_journal_dir(&session_id);
+                let mut store = JournalStore::load(&jdir);
+                if let Err(err) = store.clear(&jdir) {
+                    self.pending_events.push(ChatEvent::Error(Some(format!(
+                        "Failed to clear journal: {err}"
+                    ))));
+                } else {
+                    self.pending_events.push(ChatEvent::Error(None));
+                    self.push_journal_event(&session_id);
                 }
             }
             ChatCommand::ClosePanel => {}
@@ -1933,10 +2596,105 @@ impl TurnStreamReducer {
                         });
                     }
                 }
+                if tool_name.as_deref() == Some("scratch_run")
+                    && let Some(previews) = val["preview_images"].as_array()
+                {
+                    let refs: Vec<MouseImageRef> = previews
+                        .iter()
+                        .filter_map(|p| {
+                            let sha = p["sha256"].as_str()?.to_owned();
+                            let ext = match p["ext"].as_str() {
+                                Some("jpg" | "jpeg") => "jpg",
+                                _ => "png",
+                            };
+                            let path = p["path"].as_str().unwrap_or("preview");
+                            Some(MouseImageRef {
+                                sha256: Some(sha),
+                                ext,
+                                label: format!("Scratch: {path}"),
+                                fallback_snapshot: false,
+                            })
+                        })
+                        .collect();
+                    if !refs.is_empty() {
+                        return Some(StreamHook::AttachMouseImages(refs));
+                    }
+                }
+                if self.preset == ChatPreset::Pmttm {
+                    if self.motion_mode == MotionMode::ReadOnly
+                        && val["reason"].as_str() == Some("print_control_disabled")
+                        && let Some(card) =
+                            build_pmttm_proposal(&self.turn.id, self.turn.proposals.len() + 1, val)
+                    {
+                        self.turn.proposals.push(card);
+                    }
+                    if ok && tool_name.as_deref() == Some("look") {
+                        let sha256 = val["sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "jpg",
+                                label: "CORE One+ camera".into(),
+                                fallback_snapshot: false,
+                            }]));
+                        }
+                    }
+                    if ok && tool_name.as_deref() == Some("get_run") {
+                        let sha256 = val["frame_sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            let label = val["frame_attached"]
+                                .as_str()
+                                .map(|f| format!("Run frame · {f}"))
+                                .unwrap_or_else(|| "Run frame".into());
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "jpg",
+                                label,
+                                fallback_snapshot: false,
+                            }]));
+                        }
+                    }
+                }
                 if self.preset == ChatPreset::Mouse {
+                    merge_mouse_telemetry(
+                        self.turn.telemetry.get_or_insert_with(Default::default),
+                        tool_name.as_deref(),
+                        tool_args.as_ref(),
+                        val,
+                        ok,
+                    );
+                    if ok
+                        && tool_name.as_deref() == Some("set_display")
+                        && let Some(sha) = val["oled_preview_sha256"].as_str()
+                    {
+                        let label = if let Some(n) = val["animation"]["frame_count"]
+                            .as_u64()
+                            .or_else(|| val["oled"]["animation"]["frame_count"].as_u64())
+                        {
+                            format!("OLED animation ({n} frames)")
+                        } else {
+                            "OLED bitmap (128×32)".into()
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext: "png",
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
                     if tool_name.as_deref() == Some("memory")
                         && val["pending_confirmation"] == true
                         && let Some(card) = build_mouse_memory_proposal(
+                            &self.turn.id,
+                            self.turn.proposals.len() + 1,
+                            val,
+                        )
+                    {
+                        self.turn.proposals.push(card);
+                    }
+                    if tool_name.as_deref() == Some("power_off")
+                        && val["pending_confirmation"] == true
+                        && let Some(card) = build_mouse_power_off_proposal(
                             &self.turn.id,
                             self.turn.proposals.len() + 1,
                             val,
@@ -2019,8 +2777,62 @@ impl TurnStreamReducer {
                             }]));
                         }
                     }
+                    if ok
+                        && tool_name.as_deref() == Some("recall_view")
+                        && val["mode"].as_str() == Some("recall")
+                        && let Some(sha) = val["sha256"].as_str()
+                    {
+                        let ext = match val["ext"].as_str() {
+                            Some("jpg" | "jpeg") => "jpg",
+                            _ => "png",
+                        };
+                        let vid = val["view_id"].as_str().unwrap_or("view");
+                        let lbl = val["label"].as_str().unwrap_or("");
+                        let label = if lbl.is_empty() {
+                            format!("Recalled {vid}")
+                        } else {
+                            format!("Recalled {vid} · {lbl}")
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext,
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
+                    if matches!(
+                        tool_name.as_deref(),
+                        Some(
+                            "step"
+                                | "move_path"
+                                | "navigate_to_viewpoint"
+                                | "goto"
+                                | "orbit_landmark"
+                        )
+                    ) && val["look_after"]["ok"] == true
+                        && let Some(sha) = val["look_after"]["sha256"].as_str()
+                    {
+                        let ext = match val["look_after"]["ext"].as_str() {
+                            Some("jpg" | "jpeg") => "jpg",
+                            _ => "png",
+                        };
+                        let vid = val["look_after"]["view_id"].as_str();
+                        let label = match (tool_name.as_deref(), vid) {
+                            (Some(t), Some(v)) => format!("After {t} ({v})"),
+                            (Some(t), None) => format!("After {t}"),
+                            _ => "Post-move look".into(),
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext,
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
                     if tool_name.as_deref() == Some("survey_from_here") {
                         let mut refs = Vec::new();
+                        let is_sector = val["mode"].as_str() == Some("sector");
+                        let prefix = if is_sector { "Sector" } else { "360°" };
                         let suffix = match (
                             val["stops_completed"].as_u64(),
                             val["stops_requested"].as_u64(),
@@ -2032,7 +2844,7 @@ impl TurnStreamReducer {
                             refs.push(MouseImageRef {
                                 sha256: Some(sha.to_owned()),
                                 ext: "jpg",
-                                label: format!("360° Survey Panorama{suffix}"),
+                                label: format!("{prefix} Survey Panorama{suffix}"),
                                 fallback_snapshot: false,
                             });
                         }
@@ -2040,7 +2852,7 @@ impl TurnStreamReducer {
                             refs.push(MouseImageRef {
                                 sha256: Some(sha.to_owned()),
                                 ext: "png",
-                                label: format!("360° Depth + LiDAR Ring{suffix}"),
+                                label: format!("{prefix} Depth + LiDAR Ring{suffix}"),
                                 fallback_snapshot: false,
                             });
                         }
@@ -2103,6 +2915,95 @@ impl TurnStreamReducer {
             }
             _ => None,
         }
+    }
+}
+
+fn merge_mouse_telemetry(
+    tel: &mut TurnTelemetry,
+    tool_name: Option<&str>,
+    tool_args: Option<&Value>,
+    val: &Value,
+    ok: bool,
+) {
+    if let Some(v) = val["battery_v"]
+        .as_f64()
+        .or_else(|| val["body"]["battery_v"].as_f64())
+        .filter(|v| v.is_finite())
+    {
+        tel.battery_v = Some(v);
+    }
+    if let Some(s) = val["soc_pct"]
+        .as_f64()
+        .or_else(|| val["body"]["soc_pct"].as_f64())
+        .filter(|v| v.is_finite())
+    {
+        tel.soc_pct = Some(s);
+    }
+    if let Some(t) = val["tether_state"]
+        .as_str()
+        .or_else(|| val["body"]["tether_state"].as_str())
+    {
+        tel.tether_state = Some(t.to_owned());
+    }
+    if let Some(armed) = val["motion_armed"]
+        .as_bool()
+        .or_else(|| val["body"]["motion_armed"].as_bool())
+    {
+        tel.motion_armed = Some(armed);
+    }
+    for pose_val in [
+        &val["end_pose"],
+        &val["pose"],
+        &val["space"]["pose"],
+        &val["world"]["pose"],
+        &val["body"]["world"]["pose"],
+    ] {
+        if let (Some(x), Some(y)) = (
+            pose_val.get("x_m").and_then(Value::as_f64),
+            pose_val.get("y_m").and_then(Value::as_f64),
+        ) && x.is_finite()
+            && y.is_finite()
+        {
+            tel.x_m = Some(x);
+            tel.y_m = Some(y);
+            if let Some(h) = pose_val
+                .get("heading_deg")
+                .or_else(|| pose_val.get("yaw_deg"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                tel.heading_deg = Some(h);
+            }
+        }
+    }
+    if let Some(vid) = val["view_id"]
+        .as_str()
+        .or_else(|| val["look_after"]["view_id"].as_str())
+    {
+        tel.view_id = Some(vid.to_owned());
+    }
+    if val["reason"].as_str() == Some("tether_not_disconnected") {
+        tel.tether_blocked = true;
+    }
+    let is_pivot_step = tool_name == Some("step")
+        && (tool_args.and_then(|a| a["kind"].as_str()) == Some("pivot")
+            || val["move"]
+                .as_str()
+                .or_else(|| val["move_spec"].as_str())
+                .is_some_and(|m| m.starts_with("pivot:"))
+            || (val["travel_cm"].as_f64() == Some(0.0)
+                && val["gyro_deg"]
+                    .as_f64()
+                    .is_some_and(|g| g.is_finite() && g.abs() >= 1.0)));
+    if matches!(
+        tool_name,
+        Some("goto" | "navigate_to_viewpoint" | "move_path" | "step" | "orbit_landmark")
+    ) && ok
+        && !is_pivot_step
+        && val["dry_run"] != true
+        && val["ok"] == true
+    {
+        tel.motion_succeeded = true;
     }
 }
 
@@ -2243,6 +3144,9 @@ fn summarize_tool_result(val: &Value) -> String {
         return truncate_chars(err, 120);
     }
     if val["pending_confirmation"] == true {
+        if val["action"].as_str() == Some("power_off") {
+            return "queued Confirm & Power Off".into();
+        }
         let key = val["key"].as_str().unwrap_or("memory");
         return match val["action"].as_str() {
             Some("remember") => format!("queued Confirm & Save: {key}"),
@@ -2261,12 +3165,91 @@ fn summarize_tool_result(val: &Value) -> String {
             if count == 1 { "y" } else { "ies" }
         );
     }
+    if val
+        .get("runtime")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.starts_with("scratchpad-"))
+    {
+        if val["timed_out"] == true {
+            return "python · timed out".into();
+        }
+        let code = val["exit_code"].as_i64().unwrap_or(-1);
+        let ms = val["duration_ms"].as_u64().unwrap_or(0);
+        let mut s = format!("python · exit {code} · {ms} ms");
+        if let Some(previews) = val["preview_images"].as_array()
+            && !previews.is_empty()
+        {
+            s.push_str(&format!(" · {} preview(s)", previews.len()));
+        } else if let Some(files) = val["files"].as_array()
+            && !files.is_empty()
+        {
+            s.push_str(&format!(" · {} file(s)", files.len()));
+        }
+        return s;
+    }
+    if let Some(root) = val["root"].as_str()
+        && matches!(root, "scratch" | "in")
+        && let Some(action) = val["action"].as_str()
+    {
+        return match action {
+            "list" => {
+                let count = val["count"].as_u64().unwrap_or(0);
+                let total = val["total_bytes"].as_u64().unwrap_or(0);
+                format!("/{root}: {count} file(s) ({total} B)")
+            }
+            "read" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                let bytes = val["bytes"].as_u64().unwrap_or(0);
+                format!("read /{root}/{path} ({bytes} B)")
+            }
+            "write" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                let bytes = val["bytes_written"].as_u64().unwrap_or(0);
+                format!("wrote /scratch/{path} ({bytes} B)")
+            }
+            "delete" => {
+                let path = val["path"].as_str().unwrap_or("file");
+                format!("deleted /scratch/{path}")
+            }
+            _ => format!("/{root} {action}"),
+        };
+    }
+    if val["mode"].as_str() == Some("list") && val.get("views").and_then(Value::as_array).is_some()
+    {
+        let total = val["total_views"].as_u64().unwrap_or(0);
+        return format!("{total} saved view(s)");
+    }
+    if val["mode"].as_str() == Some("recall")
+        && let Some(vid) = val["view_id"].as_str()
+    {
+        let mut s = format!("recalled {vid}");
+        if let Some(lms) = val["landmarks"].as_array()
+            && !lms.is_empty()
+        {
+            let names: Vec<&str> = lms.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                s.push_str(&format!(" · {}", names.join(", ")));
+            }
+        }
+        return s;
+    }
     let mut parts = Vec::new();
     if val.get("oled").is_some() || val.get("leds").is_some() {
         let mut bits = Vec::new();
         if let Some(oled) = val.get("oled") {
             if oled["cleared"] == true {
                 bits.push("OLED cleared".into());
+            } else if let Some(n) = val["animation"]["frame_count"]
+                .as_u64()
+                .or_else(|| oled["animation"]["frame_count"].as_u64())
+            {
+                if let Some(fps) = val["animation"]["fps"].as_f64() {
+                    bits.push(format!("OLED (anim · {n}f · {fps:.1} fps)"));
+                } else {
+                    bits.push(format!("OLED (anim · {n} frames)"));
+                }
+            } else if oled["custom_bitmap"] == true || val.get("bitmap").is_some() {
+                bits.push("OLED (128×32 bitmap)".into());
             } else if let Some(mood) = oled["mood"].as_str() {
                 bits.push(format!("OLED ({mood})"));
             } else {
@@ -2317,10 +3300,36 @@ fn summarize_tool_result(val: &Value) -> String {
         val["stops_requested"].as_u64(),
     ) {
         let hazards = val["low_hazards"].as_array().map_or(0, Vec::len);
-        if hazards > 0 {
-            parts.push(format!("{done}/{req} stops · {hazards} low hazard(s)"));
+        let kind = if val["mode"].as_str() == Some("sector") {
+            "sector"
         } else {
-            parts.push(format!("{done}/{req} stops · 360° pano + depth"));
+            "360°"
+        };
+        let mut s = if hazards > 0 {
+            format!("{done}/{req} stops · {hazards} low hazard(s)")
+        } else {
+            format!("{done}/{req} stops · {kind} pano + depth")
+        };
+        if let Some(drift_m) = val["net_drift_m"].as_f64()
+            && (drift_m >= 0.10 || val["drift_warning"].is_string())
+        {
+            s.push_str(&format!(" · drift {:.0}cm", drift_m * 100.0));
+        }
+        if let Some(abort) = val["aborted_reason"].as_str()
+            && !abort.is_empty()
+        {
+            s.push_str(&format!(" · {abort}"));
+        }
+        parts.push(s);
+    }
+    if let Some(vid) = val["linked_view_id"].as_str() {
+        parts.push(format!("linked {vid}"));
+    }
+    if val["look_after"]["ok"] == true {
+        if let Some(vid) = val["look_after"]["view_id"].as_str() {
+            parts.push(format!("+look ({vid})"));
+        } else {
+            parts.push("+look".into());
         }
     }
     if let Some(items) = val["data"]["items"]
@@ -2485,6 +3494,39 @@ pub fn build_mouse_memory_proposal(
     }
 }
 
+/// Build an operator confirmation card for a confirm-gated `power_off` tool call.
+pub fn build_mouse_power_off_proposal(
+    turn_id: &str,
+    index: usize,
+    val: &Value,
+) -> Option<ProposalCard> {
+    let reason = val["reason"].as_str().unwrap_or("operator_request");
+    let id = format!("{turn_id}-poweroff-{index}");
+    Some(ProposalCard {
+        id,
+        action: "power_off".into(),
+        label: "Power off Mouse (clean Pi shutdown)".into(),
+        rationale: "Mouse queued a clean Raspberry Pi shutdown — confirm to execute.".into(),
+        fields: vec![("Reason".into(), reason.to_owned())],
+        effects: vec![
+            "Stops active motion, shows shutdown notice on OLED, and runs systemctl poweroff"
+                .into(),
+            "Wait ~10s until the Pi LED turns solid red before flipping the main switch".into(),
+        ],
+        status: ProposalStatus::Pending,
+        progress_phase: None,
+        error: None,
+        can_refresh: false,
+        payload: json!({
+            "endpoint": "/shutdown",
+            "body": {
+                "confirm": true,
+                "reason": reason,
+            },
+        }),
+    })
+}
+
 /// Build an operator confirmation card for a Mouse motion tool refused in
 /// read-only mode (`reason == "motion_disabled"`).
 pub fn build_mouse_motion_proposal(
@@ -2503,6 +3545,13 @@ pub fn build_mouse_motion_proposal(
                     format!("Step: pivot {deg:+.0}°"),
                     format!("{deg:+.1}°"),
                     format!("pivot:{deg:.1}"),
+                )
+            } else if kind == "reverse" {
+                let dist = args["distance_m"].as_f64().unwrap_or(0.10);
+                (
+                    format!("Step: reverse {dist:.2} m"),
+                    format!("{dist:.3} m"),
+                    format!("reverse:{dist:.3}"),
                 )
             } else {
                 let dist = args["distance_m"].as_f64().unwrap_or(0.10);
@@ -2587,6 +3636,130 @@ pub fn build_mouse_motion_proposal(
     }
 }
 
+fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<ProposalCard> {
+    let action = val["action"].as_str()?;
+    let rationale = val["rationale"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Requested while PMTTM chat is in Read-only mode.")
+        .to_owned();
+    let id = format!("{turn_id}-pmttm-{index}");
+    match action {
+        "start_print" => {
+            let path = val["path"].as_str()?;
+            Some(ProposalCard {
+                id,
+                action: "pmttm_start_print".into(),
+                label: format!("Start print: {path}"),
+                rationale,
+                fields: vec![
+                    ("File".into(), path.to_owned()),
+                    ("Bed clear".into(), "confirmed".into()),
+                ],
+                effects: vec![
+                    "Arms pmttmd safety and starts print on CORE One+".into(),
+                    "Automatically records telemetry, layer frames, and timelapse.mp4".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"action": "start_print", "path": path, "bed_clear": true}),
+            })
+        }
+        "pause_print" | "resume_print" | "stop_print" => {
+            let endpoint = val["endpoint"].as_str()?;
+            let label = match action {
+                "pause_print" => "Pause active print",
+                "resume_print" => "Resume paused print",
+                _ => "Stop / cancel active print",
+            };
+            Some(ProposalCard {
+                id,
+                action: format!("pmttm_{action}"),
+                label: label.into(),
+                rationale,
+                fields: vec![("Endpoint".into(), endpoint.to_owned())],
+                effects: vec![format!("Sends POST {endpoint} to pmttmd")],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"action": action, "endpoint": endpoint}),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn execute_pmttm_proposal(base_url: &str, card: &ProposalCard) -> Result<String, String> {
+    let action = card.payload["action"]
+        .as_str()
+        .ok_or_else(|| "pmttm proposal missing action".to_owned())?;
+    let (status, resp_body) = match action {
+        "start_print" => {
+            let path = card.payload["path"]
+                .as_str()
+                .ok_or_else(|| "start_print missing path".to_owned())?;
+            let safety_body = json!({"armed": true, "bed_clear": true});
+            let (sc, sb) = http_post_json(
+                base_url,
+                "/api/v1/safety",
+                Some(&safety_body),
+                Duration::from_secs(10),
+            )?;
+            if !(200..300).contains(&sc) {
+                return Err(format!(
+                    "arm failed (HTTP {sc}): {}",
+                    truncate_chars(&sb, 200)
+                ));
+            }
+            let start_body = json!({"path": path, "bed_clear": true});
+            http_post_json(
+                base_url,
+                "/api/v1/print/start",
+                Some(&start_body),
+                Duration::from_secs(15),
+            )?
+        }
+        "pause_print" => {
+            http_post_json(base_url, "/api/v1/job/pause", None, Duration::from_secs(10))?
+        }
+        "resume_print" => {
+            let safety_body = json!({"armed": true});
+            let _ = http_post_json(
+                base_url,
+                "/api/v1/safety",
+                Some(&safety_body),
+                Duration::from_secs(10),
+            )?;
+            http_post_json(
+                base_url,
+                "/api/v1/job/resume",
+                None,
+                Duration::from_secs(10),
+            )?
+        }
+        "stop_print" => {
+            http_post_json(base_url, "/api/v1/job/stop", None, Duration::from_secs(10))?
+        }
+        other => return Err(format!("unsupported pmttm action '{other}'")),
+    };
+    if (200..300).contains(&status) {
+        let msg = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("Completed (HTTP {status})"));
+        Ok(msg)
+    } else {
+        let msg = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| truncate_chars(&resp_body, 200));
+        Err(format!("HTTP {status}: {msg}"))
+    }
+}
+
 fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String, String> {
     let endpoint = card.payload["endpoint"]
         .as_str()
@@ -2595,6 +3768,11 @@ fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String,
     let (status, resp_body) = http_post_json(base_url, endpoint, body, Duration::from_secs(60))?;
     if (200..300).contains(&status) {
         if let Ok(val) = serde_json::from_str::<Value>(&resp_body) {
+            if val["shutting_down"] == true
+                && let Some(msg) = val["message"].as_str()
+            {
+                return Ok(msg.to_owned());
+            }
             if let Some(reason) = val["stop_reason"].as_str() {
                 return Ok(format!("Done ({reason})"));
             }
@@ -2907,6 +4085,12 @@ fn append_preset_args(
                 cmd.arg("--allow-motion");
             }
         }
+        ChatPreset::Pmttm => {
+            cmd.arg("--notes-file").arg(notes_path);
+            if motion_mode == MotionMode::Armed {
+                cmd.arg("--allow-print");
+            }
+        }
         ChatPreset::Spacewars => {
             if cfg.spacewars.sim {
                 cmd.arg("--spacewars-sim");
@@ -2934,6 +4118,124 @@ fn append_preset_args(
         }
         _ => {}
     }
+}
+
+fn append_scratch_args(cmd: &mut Command, cfg: &RunnerConfig, session_dir: &Path) {
+    if cfg.preset == ChatPreset::Mouse {
+        return;
+    }
+    let has_scratch = cfg.extra_args.iter().any(|a| a == "--scratchpad");
+    let has_dir = cfg
+        .extra_args
+        .iter()
+        .any(|a| a == "--scratch-dir" || a.starts_with("--scratch-dir="));
+    if has_scratch && !has_dir {
+        cmd.arg("--scratch-dir").arg(session_dir.join("scratchpad"));
+    }
+}
+
+fn collect_scratch_entries(dir: &Path) -> Vec<ScratchFileView> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<ScratchFileView>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            if meta.file_type().is_dir() {
+                walk(&path, &rel, out);
+            } else if meta.file_type().is_file() {
+                out.push(ScratchFileView {
+                    path: rel,
+                    bytes: meta.len(),
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, "", &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn read_scratch_preview(work_dir: &Path, rel: &str) -> String {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return "Invalid scratch file path.".into();
+    }
+    let mut cur = work_dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => return "File unavailable.".into(),
+        }
+    }
+    const MAX_PREVIEW: usize = 16 * 1024;
+    let Ok(mut file) = fs::File::open(&cur) else {
+        return "Unable to open file.".into();
+    };
+    let mut buf = Vec::new();
+    if std::io::Read::by_ref(&mut file)
+        .take((MAX_PREVIEW + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return "Unable to read file.".into();
+    }
+    let truncated = buf.len() > MAX_PREVIEW;
+    if truncated {
+        buf.truncate(MAX_PREVIEW);
+    }
+    match String::from_utf8(buf) {
+        Ok(mut text) => {
+            if truncated {
+                text.push_str("\n… (truncated at 16 KiB)");
+            }
+            text
+        }
+        Err(err) => format!("Binary file ({} B previewed).", err.into_bytes().len()),
+    }
+}
+
+fn clear_scratch_work_dir(work_dir: &Path) -> io::Result<()> {
+    if !work_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(work_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn find_recovered_session_dir(stderr: &str, staging_dir: &Path) -> Option<PathBuf> {
@@ -2995,6 +4297,7 @@ fn recover_playtime_session(
         notes_path,
         memory_path,
     );
+    append_scratch_args(&mut cmd, cfg, session_dir);
     for extra in &cfg.extra_args {
         cmd.arg(extra);
     }
@@ -3188,6 +4491,7 @@ fn run_playtime_chat_turn(
         &notes_path,
         memory_path.as_deref(),
     );
+    append_scratch_args(&mut cmd, &cfg, &session_dir);
 
     for extra in &cfg.extra_args {
         cmd.arg(extra);
@@ -3850,11 +5154,20 @@ fn http_request_raw(
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
     let (host_hdr, addr_str) = parse_http_host_port(base_url)?;
-    let sock = addr_str
+    let mut addrs = addr_str
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {addr_str}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {addr_str}"))?;
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?;
+    let mut sock = None;
+    for a in &mut addrs {
+        if a.is_ipv4() {
+            sock = Some(a);
+            break;
+        }
+        if sock.is_none() {
+            sock = Some(a);
+        }
+    }
+    let sock = sock.ok_or_else(|| format!("no address for {addr_str}"))?;
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
         .map_err(|e| format!("connect {addr_str}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -3906,6 +5219,15 @@ fn http_post_json(
 ) -> Result<(u16, String), String> {
     let encoded = body.map(|v| serde_json::to_vec(v).unwrap_or_default());
     let (status, raw) = http_request_raw(base_url, "POST", path, encoded.as_deref(), timeout)?;
+    Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn http_delete_json(
+    base_url: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let (status, raw) = http_request_raw(base_url, "DELETE", path, None, timeout)?;
     Ok((status, String::from_utf8_lossy(&raw).into_owned()))
 }
 
@@ -5051,6 +6373,575 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         bad.payload["cli_args"] = json!(["train", "duck-clock"]);
         assert!(execute_spacewars_proposal(&sw_cfg, &bad).is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scratch_run_and_set_display_bitmap_attach_inline_previews_and_summaries() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-scratch".into(),
+                prompt: "Draw an icon and show it on the OLED".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            Some(131_072),
+            75,
+        );
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"scratch_run","arguments":{"code":"print(1)","preview_images":["art.png"]}}}}}}"#
+            )
+            .is_none());
+        let hook = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"runtime":"scratchpad-bwrap-python-v1","exit_code":0,"duration_ms":48,"stdout":"ok\n","stderr":"","files":[{"path":"art.png","bytes":210}],"preview_images":[{"path":"art.png","width":128,"height":32,"bytes":210,"ext":"png","sha256":"11223344"}]}}}"#,
+        );
+        assert_eq!(
+            hook,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("11223344".into()),
+                ext: "png",
+                label: "Scratch: art.png".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[0].summary.as_deref(),
+            Some("python · exit 0 · 48 ms · 1 preview(s)")
+        );
+
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"set_display","arguments":{"bitmap_file":"art.png"}}}}}}"#
+            )
+            .is_none());
+        let hook2 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"oled":{"custom_bitmap":true},"bitmap":{"width":128,"height":32},"oled_preview_sha256":"55667788"}}}"#,
+        );
+        assert_eq!(
+            hook2,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("55667788".into()),
+                ext: "png",
+                label: "OLED bitmap (128×32)".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[1].summary.as_deref(),
+            Some("OLED (128×32 bitmap)")
+        );
+    }
+
+    #[test]
+    fn scratch_commands_list_preview_and_clear_session_work_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-scratch-cmds-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some("http://127.0.0.1:7421".into()),
+                ..Default::default()
+            },
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        let sid = runner.selected_session.clone().expect("selected session");
+        let root = runner.session_scratch_root(&sid).expect("scratch root");
+        fs::create_dir_all(root.join("work")).unwrap();
+        fs::create_dir_all(root.join("in")).unwrap();
+        fs::write(root.join("work/draw.py"), "print('hi')\n").unwrap();
+        fs::write(root.join("in/vitals.json"), "{}").unwrap();
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::ReadScratchFile {
+                session_id: sid.clone(),
+                path: "draw.py".into(),
+            },
+        );
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ScratchUpdated(s)
+                if s.files.len() == 1
+                    && s.input_files.len() == 1
+                    && s.preview_path.as_deref() == Some("draw.py")
+                    && s.preview_content.as_deref() == Some("print('hi')\n")
+        )));
+
+        runner.dispatch(&ctx, ChatCommand::ClearScratch { session_id: sid });
+        let events = runner.poll(&ctx);
+        assert!(!root.join("work/draw.py").exists());
+        assert!(
+            root.join("in/vitals.json").exists(),
+            "clear must preserve /in"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ScratchUpdated(s) if s.files.is_empty() && s.input_files.len() == 1
+        )));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn look_after_recall_view_and_sector_survey_attach_inline_previews_and_summaries() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-spatial".into(),
+                prompt: "Pivot, peek sector, and recall Totoro".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::Armed,
+            Some(131_072),
+            75,
+        );
+
+        // 1. step with look_after=true attaches post-move frame inline.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"step","arguments":{"kind":"pivot","angle_deg":30,"look_after":true}}}}}}"#
+            )
+            .is_none());
+        let hook1 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"step_id":7,"forward_clearance_m":0.78,"look_after":{"ok":true,"view_id":"v2","sha256":"aabbccdd","ext":"jpg"}}}}"#,
+        );
+        assert_eq!(
+            hook1,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("aabbccdd".into()),
+                ext: "jpg",
+                label: "After step (v2)".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[0].summary.as_deref(),
+            Some("clr 0.78 m · +look (v2)")
+        );
+
+        // 2. recall_view list vs recall photo.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"recall_view","arguments":{}}}}}}"#
+            )
+            .is_none());
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"list","total_views":3,"views":[]}}}"#
+            )
+            .is_none());
+        assert_eq!(
+            reducer.turn.tools[1].summary.as_deref(),
+            Some("3 saved view(s)")
+        );
+
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"recall_view","arguments":{"landmark":"totoro"}}}}}}"#
+            )
+            .is_none());
+        let hook3 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"recall","view_id":"v1","label":"Fixed front camera","landmarks":["totoro"],"sha256":"deadbeef","ext":"jpg"}}}"#,
+        );
+        assert_eq!(
+            hook3,
+            Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("deadbeef".into()),
+                ext: "jpg",
+                label: "Recalled v1 · Fixed front camera".into(),
+                fallback_snapshot: false,
+            }]))
+        );
+        assert_eq!(
+            reducer.turn.tools[2].summary.as_deref(),
+            Some("recalled v1 · totoro")
+        );
+
+        // 3. sector survey attaches Sector labels.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"tool","data":{"name":"survey_from_here","arguments":{"angles_deg":[-45,0,45]}}}}}}"#
+            )
+            .is_none());
+        let hook4 = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"mode":"sector","stops_completed":3,"stops_requested":3,"panorama_sha256":"1111","depth_ring_sha256":"2222","low_hazards":[]}}}"#,
+        );
+        assert_eq!(
+            hook4,
+            Some(StreamHook::AttachMouseImages(vec![
+                MouseImageRef {
+                    sha256: Some("1111".into()),
+                    ext: "jpg",
+                    label: "Sector Survey Panorama (3/3 stops)".into(),
+                    fallback_snapshot: false,
+                },
+                MouseImageRef {
+                    sha256: Some("2222".into()),
+                    ext: "png",
+                    label: "Sector Depth + LiDAR Ring (3/3 stops)".into(),
+                    fallback_snapshot: false,
+                },
+            ]))
+        );
+        assert_eq!(
+            reducer.turn.tools[3].summary.as_deref(),
+            Some("3/3 stops · sector pano + depth")
+        );
+
+        // 4. Oversized get_map_image (>1600 chars) still preserves untruncated TurnTelemetry.
+        assert!(reducer
+            .apply_json_line(
+                r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":5,"kind":{"kind":"tool","data":{"name":"get_map_image","arguments":{}}}}}}"#
+            )
+            .is_none());
+        let big_pad = "x".repeat(2200);
+        let map_line = serde_json::json!({
+            "schema_version": 1,
+            "event": {
+                "type": "tool_result",
+                "value": {
+                    "ok": true,
+                    "body": {
+                        "battery_v": 12.04,
+                        "soc_pct": 91.2,
+                        "tether_state": "unknown",
+                        "motion_armed": false,
+                        "padding": big_pad
+                    },
+                    "space": {
+                        "revision": 321,
+                        "pose": {"x_m": 0.125, "y_m": -0.35, "heading_deg": 42.5}
+                    }
+                }
+            }
+        })
+        .to_string();
+        assert!(reducer.apply_json_line(&map_line).is_none());
+        let tel = reducer
+            .turn
+            .telemetry
+            .as_ref()
+            .expect("untruncated telemetry");
+        assert_eq!(tel.x_m, Some(0.125));
+        assert_eq!(tel.y_m, Some(-0.35));
+        assert_eq!(tel.heading_deg, Some(42.5));
+        assert_eq!(tel.battery_v, Some(12.04));
+        assert_eq!(tel.soc_pct, Some(91.2));
+        assert_eq!(tel.tether_state.as_deref(), Some("unknown"));
+        assert_eq!(tel.motion_armed, Some(false));
+    }
+
+    #[test]
+    fn explorer_behavior_runs_phases_persists_journal_and_supports_clear() {
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-explorer-demo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some("http://127.0.0.1:7421".into()),
+                ..Default::default()
+            },
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let sid = runner.selected_session.clone().expect("selected session");
+
+        runner.dispatch(
+            &ctx,
+            ChatCommand::StartBehavior {
+                session_id: Some(sid.clone()),
+                behavior: crate::autonomy::BehaviorId::Explorer,
+                max_stops: 1,
+                return_home: false,
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        let mut journal_entries = 0usize;
+        while Instant::now() < deadline && !completed {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::MissionUpdated(snap) if snap.status == MissionStatus::Completed => {
+                        completed = true;
+                    }
+                    ChatEvent::JournalUpdated(j) => {
+                        journal_entries = j.entries.len();
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(completed, "expected Explorer demo run to reach Completed");
+        assert_eq!(journal_entries, 1, "expected 1 journal entry recorded");
+        let jdir = runner.session_journal_dir(&sid);
+        assert!(JournalStore::json_path(&jdir).is_file());
+        assert!(JournalStore::markdown_path(&jdir).is_file());
+        assert!(MissionState::path_in_journal(&jdir).is_file());
+
+        runner.dispatch(&ctx, ChatCommand::ClearJournal { session_id: sid });
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::JournalUpdated(j) if j.entries.is_empty()
+        )));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn confirm_unplugged_and_clear_pins_dispatch_http_requests_and_update_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let mut tether_calls = 0u8;
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("POST /tether ") {
+                    tether_calls += 1;
+                    if tether_calls == 1 {
+                        (
+                            "409 Conflict",
+                            r#"{"error":"charger detected; unplug AC cord first"}"#,
+                        )
+                    } else {
+                        assert!(
+                            req.contains("\"disconnected\""),
+                            "expected disconnected body: {req}"
+                        );
+                        ("200 OK", r#"{"ok":true,"tether_state":"disconnected"}"#)
+                    }
+                } else if first.starts_with("DELETE /landmarks?all=1 ") {
+                    ("200 OK", r#"{"ok":true,"removed":3,"landmarks":[]}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"unexpected"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "playtime-chat-ui-tether-pins-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+
+        // 1. 409 Conflict surfaces safety error and does NOT emit RoverTetherState("disconnected").
+        runner.dispatch(&ctx, ChatCommand::ConfirmRoverUnplugged);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_err = false;
+        let mut saw_unplugged = false;
+        while Instant::now() < deadline && !saw_err {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::Error(Some(e)) if e.contains("unplug AC cord") => saw_err = true,
+                    ChatEvent::RoverTetherState(Some(s)) if s == "disconnected" => {
+                        saw_unplugged = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_err, "expected 409 safety refusal error");
+        assert!(!saw_unplugged, "409 must not mark tether disconnected");
+
+        // 2. 200 OK updates RoverTetherState("disconnected") and shows status banner.
+        runner.dispatch(&ctx, ChatCommand::ConfirmRoverUnplugged);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_banner = false;
+        while Instant::now() < deadline && (!saw_unplugged || !saw_banner) {
+            for ev in runner.poll(&ctx) {
+                match ev {
+                    ChatEvent::RoverTetherState(Some(s)) if s == "disconnected" => {
+                        saw_unplugged = true;
+                    }
+                    ChatEvent::StatusBanner(Some(b)) if b.contains("confirmed unplugged") => {
+                        saw_banner = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_unplugged && saw_banner);
+
+        // 3. Clear Pins sends DELETE /landmarks?all=1 and reports count.
+        runner.dispatch(&ctx, ChatCommand::ClearRoverPins);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_cleared = false;
+        while Instant::now() < deadline && !saw_cleared {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::StatusBanner(Some(b)) = ev
+                    && b.contains("Cleared 3 rover landmark pin(s)")
+                {
+                    saw_cleared = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_cleared);
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn power_off_proposal_and_command_post_confirmed_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = std::sync::Arc::clone(&seen_bodies);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("POST /shutdown "), "{req}");
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                seen_bg.lock().unwrap().push(body.to_owned());
+                let resp_body =
+                    r#"{"ok":true,"shutting_down":true,"message":"Powering off Pi cleanly."}"#;
+                let resp = format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        // 1. Proposal built from power_off tool result executes POST /shutdown {confirm:true}.
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-off".into(),
+                prompt: "power down".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"power_off","arguments":{"reason":"done for today"}}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"pending_confirmation":true,"action":"power_off","reason":"done for today"}}}"#,
+        );
+        assert_eq!(reducer.turn.proposals.len(), 1);
+        let card = &reducer.turn.proposals[0];
+        assert_eq!(card.action, "power_off");
+        let exec_res = execute_mouse_proposal(&format!("http://{addr}"), card).unwrap();
+        assert_eq!(exec_res, "Powering off Pi cleanly.");
+
+        // 2. Direct ChatCommand::PowerOffRover also sends POST /shutdown {confirm:true}.
+        let tmp =
+            std::env::temp_dir().join(format!("playtime-chat-ui-power-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig {
+                url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        runner.dispatch(&ctx, ChatCommand::PowerOffRover);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_banner = false;
+        while Instant::now() < deadline && !saw_banner {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::StatusBanner(Some(b)) = ev
+                    && b.contains("Powering off Pi cleanly.")
+                {
+                    saw_banner = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_banner);
+
+        srv.join().unwrap();
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let b0: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let b1: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(b0["confirm"], true);
+        assert_eq!(b0["reason"], "done for today");
+        assert_eq!(b1["confirm"], true);
+        assert_eq!(b1["reason"], "operator_chat_ui");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

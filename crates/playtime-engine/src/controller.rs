@@ -288,6 +288,13 @@ impl<I: IdSource> Controller<I> {
                 .checked_add(self.model_calls)?
                 .checked_add(1)?,
             history: self.policy.saved_chat()?,
+            calibration: self
+                .context
+                .calibration()
+                .map(|c| crate::chat::ContextCalibration {
+                    tokens: c.tokens,
+                    bytes: c.bytes,
+                }),
         };
         (serde_json::to_vec(&saved).ok()?.len() <= crate::chat::MAX_CHECKPOINT_BYTES)
             .then_some(saved)
@@ -318,6 +325,9 @@ impl<I: IdSource> Controller<I> {
                 .ok_or(InvalidValue("operation timeout overflows milliseconds"))?;
         }
         let sequence = config.conversation.as_ref().map_or(1, |c| c.next_sequence);
+        let context = ContextWindow::with_calibration(
+            config.conversation.as_ref().and_then(|c| c.calibration),
+        );
         let mut controller = Self {
             config,
             tool_policy,
@@ -357,7 +367,7 @@ impl<I: IdSource> Controller<I> {
             last_checkpoint: None,
             last_capture: None,
             workspace_started: false,
-            context: ContextWindow::default(),
+            context,
             model_ms: 0,
             request_started_ms: None,
             request_first_chunk_ms: None,

@@ -24,6 +24,8 @@ pub enum ToolProfile {
     MouseV1,
     /// Space Wars runtime (`spacewars-cli`) and headless training (`engine-agent`) operator tools.
     SpacewarsV1,
+    /// Prusa CORE One+ operator tools backed by local pmttmd daemon.
+    PmttmV1,
 }
 impl ToolProfile {
     pub(crate) fn is_workshop(&self) -> bool {
@@ -49,6 +51,8 @@ impl ToolProfile {
                 .expect("embedded mouse tool contract"),
             Self::SpacewarsV1 => serde_json::from_str(include_str!("spacewars-tools-v1.json"))
                 .expect("embedded spacewars tool contract"),
+            Self::PmttmV1 => serde_json::from_str(include_str!("pmttm-tools-v1.json"))
+                .expect("embedded pmttm tool contract"),
         }
     }
 }
@@ -64,6 +68,13 @@ pub struct ExecutionConfig {
     /// allocations and for exact round trips of legacy conversation records.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub workshop: Option<WorkshopLimits>,
+    /// Opt-in per-session sandboxed Python scratchpad (`scratch_run`,
+    /// `scratch_files`). Omitted when false to keep legacy wire bytes stable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scratchpad: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl ExecutionConfig {
     pub fn workshop(parameters: CommonParameters, tool_policy: ToolPolicy) -> Self {
@@ -73,6 +84,7 @@ impl ExecutionConfig {
             sampling_seed: parameters.sampling_seed,
             limits: parameters.limits,
             workshop: Some(parameters.workshop),
+            scratchpad: false,
         }
     }
     pub fn validate(&self) -> Result<(), InvalidValue> {
@@ -80,7 +92,10 @@ impl ExecutionConfig {
         self.tool_policy.validate(&self.limits)?;
         if !matches!(
             self.tool_profile,
-            ToolProfile::HostV1 | ToolProfile::MouseV1 | ToolProfile::SpacewarsV1
+            ToolProfile::HostV1
+                | ToolProfile::MouseV1
+                | ToolProfile::SpacewarsV1
+                | ToolProfile::PmttmV1
         ) && self.workshop.is_none()
         {
             return Err(InvalidValue("workshop execution needs resource limits"));
