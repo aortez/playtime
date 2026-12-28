@@ -14,8 +14,8 @@ use crate::{
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode,
         MouseSpatialAnnotation, ProposalCard, ProposalStatus, ScratchFileView, ScratchSnapshot,
-        SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus, TurnTelemetry,
-        TurnUsage,
+        SpacewarsAuthority, SurveyStopAnnotation, ToolStatus, ToolTrace, TurnImage, TurnStatus,
+        TurnTelemetry, TurnUsage,
     },
     panel::{ChatBackend, ChatCommand, ChatEvent},
 };
@@ -51,6 +51,7 @@ const HOLD_RELEASE: &[u8] = b"release\n";
 #[serde(rename_all = "kebab-case")]
 pub enum ChatPreset {
     Mouse,
+    Spacewars,
     Pmttm,
     Workshop,
     CodingHost,
@@ -61,6 +62,7 @@ impl ChatPreset {
     pub fn cli_name(self) -> &'static str {
         match self {
             Self::Mouse => "mouse",
+            Self::Spacewars => "spacewars",
             Self::Pmttm => "pmttm",
             Self::Workshop => "workshop",
             Self::CodingHost => "coding-host",
@@ -71,6 +73,7 @@ impl ChatPreset {
     pub fn display_title(self) -> &'static str {
         match self {
             Self::Mouse => "Mouse Chat",
+            Self::Spacewars => "Space Wars Chat",
             Self::Pmttm => "PMTTM Printer Chat",
             Self::Workshop => "Workshop Chat",
             Self::CodingHost => "Coding Chat",
@@ -81,6 +84,7 @@ impl ChatPreset {
     pub fn assistant_name(self) -> &'static str {
         match self {
             Self::Mouse => "Mouse",
+            Self::Spacewars => "Space Wars",
             Self::Pmttm => "PMTTM",
             Self::Workshop => "Playtime Workshop",
             Self::CodingHost => "Playtime Coding",
@@ -128,6 +132,17 @@ impl Default for MouseRunnerConfig {
     }
 }
 
+/// Space Wars-specific runner options (`--preset spacewars`).
+#[derive(Clone, Debug, Default)]
+pub struct SpacewarsRunnerConfig {
+    pub socket: Option<PathBuf>,
+    pub training_remote: Option<String>,
+    pub spacewars_cli: Option<PathBuf>,
+    pub engine_agent: Option<PathBuf>,
+    pub sim: bool,
+    pub initial_authority: SpacewarsAuthority,
+}
+
 /// Complete configuration for [`PlaytimeRunner`].
 #[derive(Clone, Debug)]
 pub struct RunnerConfig {
@@ -137,6 +152,7 @@ pub struct RunnerConfig {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
     pub mouse: MouseRunnerConfig,
+    pub spacewars: SpacewarsRunnerConfig,
     pub extra_args: Vec<String>,
     pub show_close_button: bool,
 }
@@ -178,6 +194,8 @@ struct SessionMeta {
     needs_recovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     motion_mode: Option<MotionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spacewars_authority: Option<SpacewarsAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_injected_memory_sig: Option<String>,
     #[serde(default)]
@@ -259,6 +277,7 @@ enum WorkerMsg {
 pub struct PlaytimeRunner {
     config: RunnerConfig,
     motion_mode: MotionMode,
+    spacewars_authority: SpacewarsAuthority,
     resolved: Option<ResolvedEndpoint>,
     hold: Option<ActiveHold>,
     hold_banner: Option<String>,
@@ -274,9 +293,11 @@ impl PlaytimeRunner {
     pub fn start(config: RunnerConfig, ctx: Option<egui::Context>) -> Self {
         let (tx, rx) = mpsc::channel();
         let motion_mode = config.mouse.initial_motion_mode;
+        let spacewars_authority = config.spacewars.initial_authority;
         let mut runner = Self {
             config,
             motion_mode,
+            spacewars_authority,
             resolved: None,
             hold: None,
             hold_banner: None,
@@ -348,79 +369,125 @@ impl PlaytimeRunner {
                 EndpointSource::Direct { profile_label, .. } => Some(profile_label.clone()),
                 EndpointSource::Demo => Some("demo-preview".into()),
             });
-        let (title, authority_note, motion_mode, emergency_stop_available) = match self
-            .config
-            .preset
-        {
-            ChatPreset::Mouse => {
-                let (title, note) = if self.config.mouse.sim {
-                    let note = match self.motion_mode {
-                        MotionMode::ReadOnly => {
-                            "Simulated rover (--mouse-sim) · Read-only (click Read-only above to arm motion)."
-                        }
-                        MotionMode::Armed => {
-                            "Simulated rover (--mouse-sim) · Motion armed (no real hardware moves)."
-                        }
+        let (title, authority_note, motion_mode, spacewars_authority, emergency_stop_available) =
+            match self.config.preset {
+                ChatPreset::Mouse => {
+                    let (title, note) = if self.config.mouse.sim {
+                        let note = match self.motion_mode {
+                            MotionMode::ReadOnly => {
+                                "Simulated rover (--mouse-sim) · Read-only (click Read-only above to arm motion)."
+                            }
+                            MotionMode::Armed => {
+                                "Simulated rover (--mouse-sim) · Motion armed (no real hardware moves)."
+                            }
+                        };
+                        ("Mouse Sim Chat".to_owned(), note.to_owned())
+                    } else {
+                        let target = self.config.mouse.url.as_deref().unwrap_or("live rover");
+                        let note = match self.motion_mode {
+                            MotionMode::ReadOnly => format!(
+                                "Live rover ({target}) · Read-only (click Read-only above to arm motion)."
+                            ),
+                            MotionMode::Armed => format!(
+                                "Live rover ({target}) · Motion armed under moused Reflex safety."
+                            ),
+                        };
+                        (self.config.preset.display_title().to_owned(), note)
                     };
-                    ("Mouse Sim Chat".to_owned(), note.to_owned())
-                } else {
-                    let target = self.config.mouse.url.as_deref().unwrap_or("live rover");
+                    (
+                        title,
+                        note,
+                        Some(self.motion_mode),
+                        None,
+                        self.config.mouse.url.is_some(),
+                    )
+                }
+                ChatPreset::Spacewars => {
+                    let auth = self.spacewars_authority;
+                    let app_txt = if auth.app_control {
+                        "App: Armed"
+                    } else {
+                        "App: Read-only"
+                    };
+                    let train_txt = if auth.training_mutations {
+                        "Training: Auto"
+                    } else {
+                        "Training: Confirm"
+                    };
+                    let (title, target_desc) = if self.config.spacewars.sim {
+                        (
+                            "Space Wars Sim Chat".to_owned(),
+                            "Simulated (--spacewars-sim)".to_owned(),
+                        )
+                    } else {
+                        let remote = self
+                            .config
+                            .spacewars
+                            .training_remote
+                            .as_deref()
+                            .unwrap_or("default trainer");
+                        let sock = self
+                            .config
+                            .spacewars
+                            .socket
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "/tmp/spacewars-control.sock".into());
+                        (
+                            self.config.preset.display_title().to_owned(),
+                            format!("App {sock} · Trainer {remote}"),
+                        )
+                    };
+                    let note = format!("{target_desc} · {app_txt} · {train_txt}");
+                    (title, note, None, Some(auth), false)
+                }
+                ChatPreset::Pmttm => {
+                    let target = self.config.pmttm_url();
                     let note = match self.motion_mode {
                         MotionMode::ReadOnly => format!(
-                            "Live rover ({target}) · Read-only (click Read-only above to arm motion)."
+                            "Prusa CORE One+ ({target}) · Read-only (click Read-only above to arm print controls)."
                         ),
                         MotionMode::Armed => format!(
-                            "Live rover ({target}) · Motion armed under moused Reflex safety."
+                            "Prusa CORE One+ ({target}) · Print control armed via pmttmd safety gates."
                         ),
                     };
-                    (self.config.preset.display_title().to_owned(), note)
-                };
-                (
-                    title,
-                    note,
-                    Some(self.motion_mode),
-                    self.config.mouse.url.is_some(),
-                )
-            }
-            ChatPreset::Pmttm => {
-                let target = self.config.pmttm_url();
-                let note = match self.motion_mode {
-                    MotionMode::ReadOnly => format!(
-                        "Prusa CORE One+ ({target}) · Read-only (click Read-only above to arm print controls)."
-                    ),
-                    MotionMode::Armed => format!(
-                        "Prusa CORE One+ ({target}) · Print control armed via pmttmd safety gates."
-                    ),
-                };
-                (
+                    (
+                        self.config.preset.display_title().to_owned(),
+                        note,
+                        Some(self.motion_mode),
+                        None,
+                        true,
+                    )
+                }
+                ChatPreset::Devbot => (
                     self.config.preset.display_title().to_owned(),
-                    note,
-                    Some(self.motion_mode),
-                    true,
-                )
-            }
-            ChatPreset::Devbot => (
-                self.config.preset.display_title().to_owned(),
-                "Read + preview only. Every action needs your Confirm & Run.".into(),
-                None,
-                false,
-            ),
-            ChatPreset::Workshop => (
-                self.config.preset.display_title().to_owned(),
-                "Playtime Docker workshop sandbox with auto-compaction.".into(),
-                None,
-                false,
-            ),
-            ChatPreset::CodingHost => (
-                self.config.preset.display_title().to_owned(),
-                "Trusted host coding tools with auto-compaction.".into(),
-                None,
-                false,
-            ),
-        };
+                    "Read + preview only. Every action needs your Confirm & Run.".into(),
+                    None,
+                    None,
+                    false,
+                ),
+                ChatPreset::Workshop => (
+                    self.config.preset.display_title().to_owned(),
+                    "Playtime Docker workshop sandbox with auto-compaction.".into(),
+                    None,
+                    None,
+                    false,
+                ),
+                ChatPreset::CodingHost => (
+                    self.config.preset.display_title().to_owned(),
+                    "Trusted host coding tools with auto-compaction.".into(),
+                    None,
+                    None,
+                    false,
+                ),
+            };
         let composer_hint = match self.config.preset {
             ChatPreset::Mouse => {
                 "Ask Mouse to look around, check vitals, inspect the map, or propose a drive…"
+                    .into()
+            }
+            ChatPreset::Spacewars => {
+                "Ask Space Wars to inspect training runs, take a screenshot, check Clock events, direct live actors, or propose queue/app actions…"
                     .into()
             }
             ChatPreset::Pmttm => {
@@ -437,12 +504,22 @@ impl PlaytimeRunner {
                 "Ask Mouse to inspect its surroundings, report battery/clearances, or suggest a safe move."
                     .into()
             }
+            ChatPreset::Spacewars => {
+                "Inspect live Space Wars screenshots, Clock events, live actors/leases, or remote training queues. Mutating actions queue Confirm & Run cards until toggled in the header."
+                    .into()
+            }
             ChatPreset::Pmttm => {
                 "Ask PMTTM to inspect the CORE One+ build plate, check print progress, review past runs, or kick off a job."
                     .into()
             }
             _ => "Start a conversation below. Tool calls, thinking, and context usage stream live."
                 .into(),
+        };
+        let notes_filename = match self.config.preset {
+            ChatPreset::Mouse => Some("mouse-notes.md".into()),
+            ChatPreset::Spacewars => Some("spacewars-notes.md".into()),
+            ChatPreset::Pmttm => Some("pmttm-notes.md".into()),
+            _ => None,
         };
         ChatConfigView {
             title,
@@ -454,8 +531,13 @@ impl PlaytimeRunner {
             show_close_button: self.config.show_close_button,
             controls_enabled: ready,
             motion_mode,
+            spacewars_authority,
             emergency_stop_available,
-            notes_available: matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm),
+            notes_available: matches!(
+                self.config.preset,
+                ChatPreset::Mouse | ChatPreset::Spacewars | ChatPreset::Pmttm
+            ),
+            notes_filename,
             memory_available: self.config.preset == ChatPreset::Mouse,
             scratch_available: self.scratchpad_enabled(),
             journal_available: true,
@@ -490,10 +572,25 @@ impl PlaytimeRunner {
                 title: s.title.clone(),
                 turns_count: s.turns.len() as u64,
                 updated_at: Some(s.updated_at.clone()),
-                badge: s.motion_mode.map(|m| match m {
-                    MotionMode::ReadOnly => "Read-only".into(),
-                    MotionMode::Armed => "Motion armed".into(),
-                }),
+                badge: s
+                    .motion_mode
+                    .map(|m| match m {
+                        MotionMode::ReadOnly => "Read-only".into(),
+                        MotionMode::Armed => "Motion armed".into(),
+                    })
+                    .or_else(|| {
+                        s.spacewars_authority.map(|a| {
+                            format!(
+                                "App:{} · Train:{}",
+                                if a.app_control { "Armed" } else { "RO" },
+                                if a.training_mutations {
+                                    "Auto"
+                                } else {
+                                    "Confirm"
+                                }
+                            )
+                        })
+                    }),
                 needs_recovery: s.needs_recovery,
                 motion_mode: s.motion_mode,
             })
@@ -507,6 +604,8 @@ impl PlaytimeRunner {
     fn bucket_name(&self) -> &'static str {
         if self.config.preset == ChatPreset::Mouse && self.config.mouse.sim {
             "mouse-sim"
+        } else if self.config.preset == ChatPreset::Spacewars && self.config.spacewars.sim {
+            "spacewars-sim"
         } else {
             self.config.preset.cli_name()
         }
@@ -576,6 +675,9 @@ impl PlaytimeRunner {
             if let Some(m) = first.motion_mode {
                 self.motion_mode = m;
             }
+            if let Some(a) = first.spacewars_authority {
+                self.spacewars_authority = a;
+            }
         }
     }
 
@@ -597,6 +699,8 @@ impl PlaytimeRunner {
             recovery_generation: 0,
             needs_recovery: false,
             motion_mode,
+            spacewars_authority: (self.config.preset == ChatPreset::Spacewars)
+                .then_some(self.spacewars_authority),
             last_injected_memory_sig: None,
             turns: Vec::new(),
         };
@@ -632,7 +736,10 @@ impl PlaytimeRunner {
     }
 
     fn session_notes_path(&self, sid: &str) -> Option<PathBuf> {
-        if !matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm) {
+        if !matches!(
+            self.config.preset,
+            ChatPreset::Mouse | ChatPreset::Spacewars | ChatPreset::Pmttm
+        ) {
             return None;
         }
         let meta = self.sessions.iter().find(|s| s.id == sid)?;
@@ -645,7 +752,8 @@ impl PlaytimeRunner {
             .recover_from_playtime_dir
             .as_deref()
             .map(|src| sdir.join(src));
-        Some(resolve_mouse_notes_path(
+        Some(resolve_preset_notes_path(
+            self.config.preset,
             &sdir,
             &pt_dir,
             recover_src.as_deref(),
@@ -743,8 +851,16 @@ impl PlaytimeRunner {
         let Some(meta) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
             return;
         };
+        let mut config_changed = false;
         if let Some(m) = meta.motion_mode {
             self.motion_mode = m;
+            config_changed = true;
+        }
+        if let Some(a) = meta.spacewars_authority {
+            self.spacewars_authority = a;
+            config_changed = true;
+        }
+        if config_changed {
             self.push_config_event();
         }
         let turns = self.load_turns(&meta);
@@ -772,6 +888,112 @@ impl PlaytimeRunner {
         let Ok(mut meta) = self.create_session(has_mode.then_some(MotionMode::ReadOnly)) else {
             return;
         };
+        if self.config.preset == ChatPreset::Spacewars {
+            meta.title = "Demo: overnight training + Clock check".into();
+            let tid = new_unique_id("turn");
+            let turn = ChatTurn {
+                id: tid.clone(),
+                prompt: "Check the training queue on framework, bump ship-v2 up a slot, and preview the duck event on the Clock.".into(),
+                status: TurnStatus::Completed,
+                started_at: now_rfc3339(),
+                finished_at: Some(now_rfc3339()),
+                thinking_text: "Reading training_queue_list and spacewars_clock_state first, then queueing Confirm & Run cards for both mutations.".into(),
+                assistant_text: "## Training Queue (`framework.local:7878`)\n- Schedule: **TOP 4 · PRIORITY · 15m slice**\n- Running: `#14 smb-v1` (`nes-smb`), queued: `#18 contra-v1`, `#19 smb2-v1`, `#20 ship-v2`\n\n## Prepared Actions (awaiting confirmation)\n1. **Move training job #20 up by 1** (`Training: Confirm` is active)\n2. **Trigger Clock event `duck`** (`App: Read-only` is active)\n\nClick **Confirm & Run** on either card, or toggle **Training: Confirm** / **App: Read-only** in the header.".into(),
+                tools: vec![
+                    ToolTrace {
+                        index: 1,
+                        name: "training_queue_list".into(),
+                        status: ToolStatus::Done,
+                        summary: Some("4 jobs · priority · 4 slots".into()),
+                        ..Default::default()
+                    },
+                    ToolTrace {
+                        index: 2,
+                        name: "training_queue_move".into(),
+                        status: ToolStatus::Error,
+                        summary: Some("Training: Confirm — queued for Confirm & Run".into()),
+                        ..Default::default()
+                    },
+                    ToolTrace {
+                        index: 3,
+                        name: "spacewars_clock_trigger".into(),
+                        status: ToolStatus::Error,
+                        summary: Some("App: Read-only — queued for Confirm & Run".into()),
+                        ..Default::default()
+                    },
+                ],
+                images: Vec::new(),
+                proposals: vec![
+                    ProposalCard {
+                        id: "demo-sw-train-1".into(),
+                        action: "spacewars_training".into(),
+                        label: "Move training job #20 up by 1".into(),
+                        rationale: "Training mutations require confirmation (toggle Training: Confirm -> Auto in header to run directly).".into(),
+                        fields: vec![
+                            ("Tool".into(), "training_queue_move".into()),
+                            ("Command".into(), "engine-agent queue move --remote framework.local:7878 --steps 1 20 up".into()),
+                        ],
+                        effects: vec!["Runs engine-agent against the configured training remote".into()],
+                        status: ProposalStatus::Pending,
+                        progress_phase: None,
+                        error: None,
+                        can_refresh: false,
+                        payload: json!({
+                            "category": "training_mutation",
+                            "cli_program": "engine-agent",
+                            "cli_args": ["queue", "move", "--steps", "1", "20", "up"],
+                            "display_command": "engine-agent queue move --remote framework.local:7878 --steps 1 20 up",
+                        }),
+                    },
+                    ProposalCard {
+                        id: "demo-sw-app-2".into(),
+                        action: "spacewars_app".into(),
+                        label: "Trigger Clock event `duck`".into(),
+                        rationale: "Live app control is Read-only (toggle App: Read-only -> Armed in header to run directly).".into(),
+                        fields: vec![
+                            ("Tool".into(), "spacewars_clock_trigger".into()),
+                            ("Command".into(), "spacewars-cli clock trigger --json duck".into()),
+                        ],
+                        effects: vec!["Sends spacewars-cli command to the live Space Wars control socket".into()],
+                        status: ProposalStatus::Pending,
+                        progress_phase: None,
+                        error: None,
+                        can_refresh: false,
+                        payload: json!({
+                            "category": "app_control",
+                            "cli_program": "spacewars-cli",
+                            "cli_args": ["clock", "trigger", "--json", "duck"],
+                            "display_command": "spacewars-cli clock trigger --json duck",
+                        }),
+                    },
+                ],
+                stop_reason: Some("agent_finished".into()),
+                error: None,
+                needs_recovery: false,
+                usage: Some(TurnUsage {
+                    context_input_tokens: Some(9_800),
+                    context_tokens: Some(262_144),
+                    generated_tokens: Some(420),
+                    model_calls: Some(2),
+                    elapsed_ms: Some(3_200),
+                    compacted: false,
+                }),
+                telemetry: None,
+            };
+            meta.turns.push(tid.clone());
+            let _ = write_atomic_private(
+                &self.turn_path(&meta.id, &tid),
+                &serde_json::to_vec_pretty(&turn).unwrap_or_default(),
+            );
+            let _ = write_atomic_private(
+                &self.meta_path(&meta.id),
+                &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+            );
+            if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == meta.id) {
+                *slot = meta;
+            }
+            return;
+        }
         if self.config.preset == ChatPreset::Pmttm {
             meta.title = "Demo: bed check & print prep".into();
             let tid = new_unique_id("turn");
@@ -789,24 +1011,21 @@ impl PlaytimeRunner {
                         name: "get_status".into(),
                         status: ToolStatus::Done,
                         summary: Some("IDLE · nozzle 26.5 C · bed 24.8 C".into()),
-                        detail: None,
-                        spatial: None,
+                        ..Default::default()
                     },
                     ToolTrace {
                         index: 2,
                         name: "look".into(),
                         status: ToolStatus::Done,
                         summary: Some("1280x720 JPEG · Buddy3D camera".into()),
-                        detail: None,
-                        spatial: None,
+                        ..Default::default()
                     },
                     ToolTrace {
                         index: 3,
                         name: "start_print".into(),
                         status: ToolStatus::Error,
                         summary: Some("print_control_disabled — queued for operator confirmation".into()),
-                        detail: None,
-                        spatial: None,
+                        ..Default::default()
                     },
                 ],
                 images: Vec::new(),
@@ -873,15 +1092,14 @@ impl PlaytimeRunner {
                     status: ToolStatus::Done,
                     summary: Some("11.85 V · unplugged · clr 0.78 m".into()),
                     detail: Some("{\n  \"battery_v\": 11.85,\n  \"tether_state\": \"disconnected\",\n  \"forward_clearance_m\": 0.78\n}".into()),
-                    spatial: None,
+                    ..Default::default()
                 },
                 ToolTrace {
                     index: 2,
                     name: "look".into(),
                     status: ToolStatus::Done,
                     summary: Some("640x480 JPEG · Fixed front camera".into()),
-                    detail: None,
-                    spatial: None,
+                    ..Default::default()
                 },
                 ToolTrace {
                     index: 3,
@@ -889,7 +1107,7 @@ impl PlaytimeRunner {
                     status: ToolStatus::Error,
                     summary: Some("motion_disabled — queued for operator confirmation".into()),
                     detail: Some("{\n  \"mode\": \"cruise\",\n  \"duration_s\": 20.0,\n  \"speed_mps\": 0.14\n}".into()),
-                    spatial: None,
+                    ..Default::default()
                 },
             ],
             images: Vec::new(),
@@ -977,6 +1195,9 @@ impl PlaytimeRunner {
         }
         if matches!(self.config.preset, ChatPreset::Mouse | ChatPreset::Pmttm) {
             updated_meta.motion_mode = Some(self.motion_mode);
+        }
+        if self.config.preset == ChatPreset::Spacewars {
+            updated_meta.spacewars_authority = Some(self.spacewars_authority);
         }
         updated_meta.turns.push(tid.clone());
         updated_meta.updated_at = now_rfc3339();
@@ -1075,6 +1296,7 @@ impl PlaytimeRunner {
         let session_dir = self.session_dir(&sid);
         let turn_path = self.turn_path(&sid, &tid);
         let motion_mode = self.motion_mode;
+        let spacewars_authority = self.spacewars_authority;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -1084,6 +1306,7 @@ impl PlaytimeRunner {
                 sid,
                 updated_meta,
                 motion_mode,
+                spacewars_authority,
                 session_dir,
                 turn_path,
                 initial_turn,
@@ -1230,6 +1453,7 @@ impl PlaytimeRunner {
         });
 
         let mouse_url = self.config.mouse.url.clone();
+        let spacewars_cfg = self.config.spacewars.clone();
         let pmttm_url = (self.config.preset == ChatPreset::Pmttm).then(|| self.config.pmttm_url());
         let demo = matches!(self.config.endpoint_source, EndpointSource::Demo);
         let tx = self.tx.clone();
@@ -1239,7 +1463,32 @@ impl PlaytimeRunner {
             if demo {
                 thread::sleep(Duration::from_millis(350));
                 finished.status = ProposalStatus::Completed;
-                finished.progress_phase = Some("Demo confirmed (no hardware connected)".into());
+                finished.progress_phase = Some("Demo confirmed (no live target connected)".into());
+            } else if matches!(
+                finished.action.as_str(),
+                "spacewars_app" | "spacewars_training"
+            ) {
+                if spacewars_cfg.sim {
+                    let preview = finished.payload["display_command"]
+                        .as_str()
+                        .unwrap_or(&finished.label);
+                    finished.status = ProposalStatus::Completed;
+                    finished.progress_phase = Some(format!("Confirmed in sim: {preview}"));
+                    finished.error = None;
+                } else {
+                    match execute_spacewars_proposal(&spacewars_cfg, &finished) {
+                        Ok(summary) => {
+                            finished.status = ProposalStatus::Completed;
+                            finished.progress_phase = Some(summary);
+                            finished.error = None;
+                        }
+                        Err(err) => {
+                            finished.status = ProposalStatus::Failed;
+                            finished.progress_phase = None;
+                            finished.error = Some(err);
+                        }
+                    }
+                }
             } else if let Some(base_url) = pmttm_url {
                 match execute_pmttm_proposal(&base_url, &finished) {
                     Ok(summary) => {
@@ -1269,7 +1518,7 @@ impl PlaytimeRunner {
             } else {
                 finished.status = ProposalStatus::Blocked;
                 finished.progress_phase = None;
-                finished.error = Some("Confirm & Run requires a live --mouse-url target.".into());
+                finished.error = Some("Confirm & Run requires a live target.".into());
             }
             if let Ok(raw) = fs::read(&turn_path)
                 && let Ok(mut disk_turn) = serde_json::from_slice::<ChatTurn>(&raw)
@@ -1736,6 +1985,40 @@ impl ChatBackend for PlaytimeRunner {
                     && let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid)
                 {
                     meta.motion_mode = Some(next_mode);
+                    meta.updated_at = now_rfc3339();
+                    let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
+                    let path = self.meta_path(&sid);
+                    let _ = write_atomic_private(&path, &bytes);
+                }
+                self.push_config_event();
+                self.push_sessions_event();
+            }
+            ChatCommand::SetSpacewarsAppControl(enabled) => {
+                if self.active_turn.is_some() || self.config.preset != ChatPreset::Spacewars {
+                    return;
+                }
+                self.spacewars_authority.app_control = enabled;
+                if let Some(sid) = self.selected_session.clone()
+                    && let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid)
+                {
+                    meta.spacewars_authority = Some(self.spacewars_authority);
+                    meta.updated_at = now_rfc3339();
+                    let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
+                    let path = self.meta_path(&sid);
+                    let _ = write_atomic_private(&path, &bytes);
+                }
+                self.push_config_event();
+                self.push_sessions_event();
+            }
+            ChatCommand::SetSpacewarsTrainingMutations(enabled) => {
+                if self.active_turn.is_some() || self.config.preset != ChatPreset::Spacewars {
+                    return;
+                }
+                self.spacewars_authority.training_mutations = enabled;
+                if let Some(sid) = self.selected_session.clone()
+                    && let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid)
+                {
+                    meta.spacewars_authority = Some(self.spacewars_authority);
                     meta.updated_at = now_rfc3339();
                     let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
                     let path = self.meta_path(&sid);
@@ -2275,6 +2558,8 @@ impl TurnStreamReducer {
                         summary: None,
                         detail,
                         spatial: None,
+                        started_at_ms: Some(now_unix_ms()),
+                        elapsed_ms: None,
                     });
                     self.live_status = Some(format!("tool:{name}"));
                     self.pending_tool_name = Some(name);
@@ -2294,6 +2579,9 @@ impl TurnStreamReducer {
                     } else {
                         ToolStatus::Error
                     };
+                    if let Some(started) = last.started_at_ms {
+                        last.elapsed_ms = Some(now_unix_ms().saturating_sub(started));
+                    }
                     last.summary = Some(summary);
                     if self.preset == ChatPreset::Mouse
                         && let Some(name) = tool_name.as_deref()
@@ -2573,6 +2861,35 @@ impl TurnStreamReducer {
                         }
                     }
                 }
+                if self.preset == ChatPreset::Spacewars {
+                    if val["pending_confirmation"] == true
+                        && let Some(name) = tool_name.as_deref()
+                        && let Some(card) = build_spacewars_proposal(
+                            &self.turn.id,
+                            self.turn.proposals.len() + 1,
+                            name,
+                            val,
+                        )
+                    {
+                        self.turn.proposals.push(card);
+                    }
+                    if ok
+                        && tool_name.as_deref() == Some("spacewars_screenshot")
+                        && let Some(sha) = val["sha256"].as_str()
+                    {
+                        let label = match (val["screen"].as_str(), val["clock_event"].as_str()) {
+                            (Some(scr), Some(ev)) => format!("Space Wars ({scr} · {ev})"),
+                            (Some(scr), None) => format!("Space Wars ({scr})"),
+                            _ => "Space Wars screenshot".into(),
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext: "png",
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
+                }
                 None
             }
             "stopped" => {
@@ -2815,6 +3132,12 @@ fn summarize_tool_result(val: &Value) -> String {
         if reason == "motion_disabled" {
             return "motion_disabled — queued for Confirm & Run".into();
         }
+        if reason == "app_control_disabled" {
+            return "App: Read-only — queued for Confirm & Run".into();
+        }
+        if reason == "training_mutation_requires_confirmation" {
+            return "Training: Confirm — queued for Confirm & Run".into();
+        }
         return reason.to_owned();
     }
     if let Some(err) = val["error"].as_str() {
@@ -3007,6 +3330,62 @@ fn summarize_tool_result(val: &Value) -> String {
             parts.push(format!("+look ({vid})"));
         } else {
             parts.push("+look".into());
+        }
+    }
+    if let Some(items) = val["data"]["items"]
+        .as_array()
+        .or_else(|| val["data"]["jobs"].as_array())
+    {
+        if let (Some(slots), Some(mode)) = (
+            val["data"]["active_slots"].as_u64(),
+            val["data"]["schedule_mode"].as_str(),
+        ) {
+            parts.push(format!("{} job(s) · {mode} · top {slots}", items.len()));
+        } else {
+            parts.push(format!("{} queue job(s)", items.len()));
+        }
+    } else if let Some(runs) = val["data"]["runs"].as_array() {
+        parts.push(format!("{} catalog run(s)", runs.len()));
+    } else if let Some(scenarios) = val["data"]["scenarios"]
+        .as_array()
+        .or_else(|| val["scenarios"].as_array())
+    {
+        parts.push(format!("{} scenario(s)", scenarios.len()));
+    } else if let Some(done) = val["data"]["completed_generations"].as_u64() {
+        let mut bits = vec![format!("gen {done}")];
+        if let Some(tier) = val["data"]["current_tier"].as_u64() {
+            bits.push(format!("T{tier}"));
+        }
+        if let Some(promos) = val["data"]["robust_promotions"].as_u64() {
+            bits.push(format!("{promos} promos"));
+        }
+        if let Some(phase) = val["data"]["phase"].as_str() {
+            bits.push(phase.to_owned());
+        }
+        parts.push(bits.join(" · "));
+    }
+    if let Some(scr) = val["data"]["screen"]
+        .as_str()
+        .or_else(|| val["screen"].as_str())
+    {
+        if let Some(scen) = val["data"]["active_scenario"].as_str() {
+            parts.push(format!("{scr} ({scen})"));
+        } else if scr == "launcher.training"
+            && let Some(controls) = val["data"]["controls"].as_array()
+        {
+            let find_val = |id: &str| {
+                controls
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(id))
+                    .and_then(|c| c["value"].as_str())
+            };
+            match (find_val("training.view"), find_val("training.panel")) {
+                (Some(v), Some(p)) if p != "replay" => parts.push(format!("{scr} ({v} · {p})")),
+                (Some(v), _) => parts.push(format!("{scr} ({v})")),
+                _ => parts.push(scr.to_owned()),
+            }
+        } else {
+            parts.push(scr.to_owned());
         }
     }
     if let (Some(w), Some(h)) = (val["width"].as_u64(), val["height"].as_u64()) {
@@ -3411,8 +3790,250 @@ fn execute_mouse_proposal(base_url: &str, card: &ProposalCard) -> Result<String,
     }
 }
 
-fn read_bound_mouse_notes_path(playtime_dir: &Path) -> Option<PathBuf> {
-    let bytes = fs::read(playtime_dir.join("mouse-execution.json")).ok()?;
+/// Build an operator confirmation card for a confirm-gated Space Wars tool
+/// (`app_control_disabled` or `training_mutation_requires_confirmation`).
+pub fn build_spacewars_proposal(
+    turn_id: &str,
+    index: usize,
+    tool_name: &str,
+    val: &Value,
+) -> Option<ProposalCard> {
+    let category = val["category"].as_str()?;
+    let cli_program = val["cli_program"].as_str()?;
+    let cli_args = val["cli_args"].as_array()?;
+    if cli_args.is_empty() || !cli_args.iter().all(Value::is_string) {
+        return None;
+    }
+    let summary = val["summary"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool_name);
+    let display_cmd = val["display_command"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let joined = cli_args
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{cli_program} {joined}")
+        });
+    let (action, rationale, effect_line) = match category {
+        "training_mutation" => (
+            "spacewars_training",
+            "Training mutations require confirmation (toggle Training: Confirm -> Auto in header to run directly).",
+            "Runs engine-agent queue mutation against the configured Space Wars trainer",
+        ),
+        "app_control" => (
+            "spacewars_app",
+            "Live Space Wars app control is Read-only (toggle App: Read-only -> Armed in header to run directly).",
+            "Runs spacewars-cli against the configured Space Wars control socket",
+        ),
+        _ => return None,
+    };
+    let mut fields = vec![
+        ("Tool".into(), tool_name.to_owned()),
+        ("Command".into(), truncate_chars(&display_cmd, 240)),
+    ];
+    if let Some(remote) = val["training_remote"].as_str() {
+        fields.push(("Trainer".into(), remote.to_owned()));
+    }
+    Some(ProposalCard {
+        id: format!("{turn_id}-sw-{index}"),
+        action: action.into(),
+        label: summary.to_owned(),
+        rationale: rationale.into(),
+        fields,
+        effects: vec![effect_line.into()],
+        status: ProposalStatus::Pending,
+        progress_phase: None,
+        error: None,
+        can_refresh: false,
+        payload: json!({
+            "category": category,
+            "tool": tool_name,
+            "cli_program": cli_program,
+            "cli_args": cli_args,
+            "display_command": display_cmd,
+        }),
+    })
+}
+
+fn resolve_spacewars_helper_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(env_path) = std::env::var_os(env_var) {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home).join(".local/bin").join(name);
+        if installed.is_file() {
+            return installed;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn execute_spacewars_proposal(
+    cfg: &SpacewarsRunnerConfig,
+    card: &ProposalCard,
+) -> Result<String, String> {
+    let cli_program = card.payload["cli_program"]
+        .as_str()
+        .ok_or_else(|| "proposal missing cli_program".to_owned())?;
+    let raw_args: Vec<String> = card.payload["cli_args"]
+        .as_array()
+        .ok_or_else(|| "proposal missing cli_args".to_owned())?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "proposal cli_args must be strings".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if raw_args.is_empty() {
+        return Err("proposal cli_args cannot be empty".into());
+    }
+
+    let (bin, argv) = match (card.action.as_str(), cli_program) {
+        ("spacewars_app", "spacewars-cli") => {
+            if !matches!(
+                raw_args[0].as_str(),
+                "ui" | "clock" | "host" | "input" | "scene"
+            ) {
+                return Err(format!(
+                    "disallowed spacewars-cli subcommand in proposal: {}",
+                    raw_args[0]
+                ));
+            }
+            let bin = resolve_spacewars_helper_bin(
+                cfg.spacewars_cli.as_deref(),
+                "SPACEWARS_CLI_BIN",
+                "spacewars-cli",
+            );
+            let sock = cfg
+                .socket
+                .clone()
+                .or_else(|| std::env::var_os("SPACEWARS_CONTROL_SOCKET").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/tmp/spacewars-control.sock"));
+            let mut argv = vec!["--socket".into(), sock.display().to_string()];
+            argv.extend(raw_args);
+            (bin, argv)
+        }
+        ("spacewars_training", "engine-agent") => {
+            if raw_args[0] != "queue" {
+                return Err(format!(
+                    "disallowed engine-agent subcommand in proposal: {}",
+                    raw_args[0]
+                ));
+            }
+            let bin = resolve_spacewars_helper_bin(
+                cfg.engine_agent.as_deref(),
+                "SPACEWARS_ENGINE_AGENT_BIN",
+                "engine-agent",
+            );
+            let mut argv = raw_args;
+            let remote = cfg.training_remote.clone().or_else(|| {
+                std::env::var("SPACEWARS_TRAINING_REMOTE")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(remote) = remote {
+                let insert_at = argv.len().min(2);
+                argv.insert(insert_at, remote);
+                argv.insert(insert_at, "--remote".into());
+            }
+            (bin, argv)
+        }
+        _ => {
+            return Err(format!(
+                "invalid Space Wars proposal target ({} / {cli_program})",
+                card.action
+            ));
+        }
+    };
+
+    let mut child = Command::new(&bin)
+        .args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(32 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(16 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            if let Some(pid) = pgid {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            return Err("confirmed command timed out after 30s".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stdout_txt = String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
+        .trim()
+        .to_owned();
+    let stderr_txt = String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
+        .trim()
+        .to_owned();
+    if status.success() {
+        let summary = stdout_txt
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| truncate_chars(l.trim(), 160))
+            .unwrap_or_else(|| "Completed".into());
+        Ok(summary)
+    } else {
+        let detail = if !stderr_txt.is_empty() {
+            truncate_chars(&stderr_txt, 240)
+        } else if !stdout_txt.is_empty() {
+            truncate_chars(&stdout_txt, 240)
+        } else {
+            format!("{} exited with {status}", bin.display())
+        };
+        Err(detail)
+    }
+}
+
+fn read_bound_preset_notes_path(preset: ChatPreset, playtime_dir: &Path) -> Option<PathBuf> {
+    let filename = match preset {
+        ChatPreset::Mouse => "mouse-execution.json",
+        ChatPreset::Spacewars => "spacewars-execution.json",
+        _ => return None,
+    };
+    let bytes = fs::read(playtime_dir.join(filename)).ok()?;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     val.get("notes_path")
         .and_then(Value::as_str)
@@ -3420,50 +4041,82 @@ fn read_bound_mouse_notes_path(playtime_dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn resolve_mouse_notes_path(
+fn resolve_preset_notes_path(
+    preset: ChatPreset,
     session_dir: &Path,
     playtime_dir: &Path,
     recover_src: Option<&Path>,
 ) -> PathBuf {
-    read_bound_mouse_notes_path(playtime_dir)
-        .or_else(|| recover_src.and_then(read_bound_mouse_notes_path))
-        .unwrap_or_else(|| session_dir.join("mouse-notes.md"))
+    let default_name = match preset {
+        ChatPreset::Spacewars => "spacewars-notes.md",
+        _ => "mouse-notes.md",
+    };
+    read_bound_preset_notes_path(preset, playtime_dir)
+        .or_else(|| recover_src.and_then(|src| read_bound_preset_notes_path(preset, src)))
+        .unwrap_or_else(|| session_dir.join(default_name))
 }
 
-fn append_mouse_args(
+fn append_preset_args(
     cmd: &mut Command,
     cfg: &RunnerConfig,
     motion_mode: MotionMode,
+    spacewars_authority: SpacewarsAuthority,
     notes_path: &Path,
     memory_path: Option<&Path>,
 ) {
-    if cfg.preset == ChatPreset::Pmttm {
-        cmd.arg("--notes-file").arg(notes_path);
-        if motion_mode == MotionMode::Armed {
-            cmd.arg("--allow-print");
+    match cfg.preset {
+        ChatPreset::Mouse => {
+            if let Some(ref url) = cfg.mouse.url {
+                cmd.arg("--mouse-url").arg(url);
+            } else if cfg.mouse.sim {
+                cmd.arg("--mouse-sim");
+                if cfg.mouse.sim_unplugged {
+                    cmd.arg("--mouse-sim-unplugged");
+                }
+                if cfg.mouse.sim_fixed_camera {
+                    cmd.arg("--mouse-sim-fixed-camera");
+                }
+            }
+            cmd.arg("--notes-file").arg(notes_path);
+            if let Some(mem_path) = memory_path {
+                cmd.arg("--memory-file").arg(mem_path);
+            }
+            if motion_mode == MotionMode::Armed {
+                cmd.arg("--allow-motion");
+            }
         }
-        return;
-    }
-    if cfg.preset != ChatPreset::Mouse {
-        return;
-    }
-    if let Some(ref url) = cfg.mouse.url {
-        cmd.arg("--mouse-url").arg(url);
-    } else if cfg.mouse.sim {
-        cmd.arg("--mouse-sim");
-        if cfg.mouse.sim_unplugged {
-            cmd.arg("--mouse-sim-unplugged");
+        ChatPreset::Pmttm => {
+            cmd.arg("--notes-file").arg(notes_path);
+            if motion_mode == MotionMode::Armed {
+                cmd.arg("--allow-print");
+            }
         }
-        if cfg.mouse.sim_fixed_camera {
-            cmd.arg("--mouse-sim-fixed-camera");
+        ChatPreset::Spacewars => {
+            if cfg.spacewars.sim {
+                cmd.arg("--spacewars-sim");
+            } else {
+                if let Some(ref socket) = cfg.spacewars.socket {
+                    cmd.arg("--spacewars-socket").arg(socket);
+                }
+                if let Some(ref remote) = cfg.spacewars.training_remote {
+                    cmd.arg("--training-remote").arg(remote);
+                }
+                if let Some(ref bin) = cfg.spacewars.spacewars_cli {
+                    cmd.arg("--spacewars-cli").arg(bin);
+                }
+                if let Some(ref bin) = cfg.spacewars.engine_agent {
+                    cmd.arg("--engine-agent").arg(bin);
+                }
+            }
+            cmd.arg("--notes-file").arg(notes_path);
+            if spacewars_authority.app_control {
+                cmd.arg("--allow-app-control");
+            }
+            if spacewars_authority.training_mutations {
+                cmd.arg("--allow-training-mutations");
+            }
         }
-    }
-    cmd.arg("--notes-file").arg(notes_path);
-    if let Some(mem_path) = memory_path {
-        cmd.arg("--memory-file").arg(mem_path);
-    }
-    if motion_mode == MotionMode::Armed {
-        cmd.arg("--allow-motion");
+        _ => {}
     }
 }
 
@@ -3609,6 +4262,7 @@ fn recover_playtime_session(
     cfg: &RunnerConfig,
     resolved: &ResolvedEndpoint,
     motion_mode: MotionMode,
+    spacewars_authority: SpacewarsAuthority,
     session_dir: &Path,
     src_dir: &Path,
     dest_dir: &Path,
@@ -3635,7 +4289,14 @@ fn recover_playtime_session(
         .arg("--recover-interrupted")
         .arg(src_dir)
         .arg("--acknowledge-uncertain-tools");
-    append_mouse_args(&mut cmd, cfg, motion_mode, notes_path, memory_path);
+    append_preset_args(
+        &mut cmd,
+        cfg,
+        motion_mode,
+        spacewars_authority,
+        notes_path,
+        memory_path,
+    );
     append_scratch_args(&mut cmd, cfg, session_dir);
     for extra in &cfg.extra_args {
         cmd.arg(extra);
@@ -3731,6 +4392,7 @@ fn run_playtime_chat_turn(
     session_id: String,
     meta: SessionMeta,
     motion_mode: MotionMode,
+    spacewars_authority: SpacewarsAuthority,
     session_dir: PathBuf,
     turn_path: PathBuf,
     initial_turn: ChatTurn,
@@ -3749,8 +4411,12 @@ fn run_playtime_chat_turn(
         .recover_from_playtime_dir
         .as_deref()
         .map(|src| session_dir.join(src));
-    let notes_path =
-        resolve_mouse_notes_path(&session_dir, &playtime_session_dir, recover_src.as_deref());
+    let notes_path = resolve_preset_notes_path(
+        cfg.preset,
+        &session_dir,
+        &playtime_session_dir,
+        recover_src.as_deref(),
+    );
 
     // `playtime-chat --recover-interrupted` cannot be combined with `--session` or
     // `--prompt`, so fork the interrupted session first, then run the new turn.
@@ -3768,6 +4434,7 @@ fn run_playtime_chat_turn(
             &cfg,
             &resolved,
             motion_mode,
+            spacewars_authority,
             &session_dir,
             src_dir,
             &playtime_session_dir,
@@ -3816,10 +4483,11 @@ fn run_playtime_chat_turn(
         .arg(&wire_prompt)
         .arg("--json");
 
-    append_mouse_args(
+    append_preset_args(
         &mut cmd,
         &cfg,
         motion_mode,
+        spacewars_authority,
         &notes_path,
         memory_path.as_deref(),
     );
@@ -4415,6 +5083,13 @@ pub fn derive_lock_label(lock_path: &Path) -> String {
         .unwrap_or_else(|| "playtime-model".into())
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4723,6 +5398,7 @@ printf '{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_
                 sim: true,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -4819,6 +5495,7 @@ with open({marker:?}, "w") as f:
                 initial_motion_mode: MotionMode::ReadOnly,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -4926,6 +5603,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 sim: true,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5009,6 +5687,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 sim: true,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5152,6 +5831,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 sim,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5210,6 +5890,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 sim: true,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5361,6 +6042,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 sim: true,
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5517,6 +6199,184 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
     }
 
     #[test]
+    fn reducer_handles_spacewars_screenshot_and_both_proposal_categories() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-sw".into(),
+                prompt: "Take a screenshot, bump ship-v2, and trigger duck.".into(),
+                ..Default::default()
+            },
+            ChatPreset::Spacewars,
+            MotionMode::ReadOnly,
+            Some(131_072),
+            75,
+        );
+        let lines = [
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"spacewars_screenshot","arguments":{}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"source":"simulated","screen":"gameplay","clock_event":"duck","width":320,"height":180,"sha256":"feedface"}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":2,"kind":{"kind":"tool","data":{"name":"training_queue_move","arguments":{"id":20,"direction":"up","steps":1}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"pending_confirmation":true,"vetoed":true,"category":"training_mutation","reason":"training_mutation_requires_confirmation","tool":"training_queue_move","summary":"Move training job #20 up by 1","cli_program":"engine-agent","cli_args":["queue","move","--steps","1","20","up"],"training_remote":"framework.local:7878","display_command":"engine-agent queue move --remote framework.local:7878 --steps 1 20 up"}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"spacewars_clock_trigger","arguments":{"event":"duck"}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"pending_confirmation":true,"vetoed":true,"category":"app_control","reason":"app_control_disabled","tool":"spacewars_clock_trigger","summary":"Trigger Clock event `duck`","cli_program":"spacewars-cli","cli_args":["clock","trigger","--json","duck"],"display_command":"spacewars-cli clock trigger --json duck"}}}"#,
+        ];
+        let mut hooks = Vec::new();
+        for line in lines {
+            if let Some(h) = reducer.apply_json_line(line) {
+                hooks.push(h);
+            }
+        }
+        assert_eq!(
+            hooks,
+            vec![StreamHook::AttachMouseImages(vec![MouseImageRef {
+                sha256: Some("feedface".into()),
+                ext: "png",
+                label: "Space Wars (gameplay · duck)".into(),
+                fallback_snapshot: false,
+            }])]
+        );
+        assert_eq!(reducer.turn.proposals.len(), 2);
+        assert_eq!(reducer.turn.proposals[0].action, "spacewars_training");
+        assert_eq!(reducer.turn.proposals[0].status, ProposalStatus::Pending);
+        assert_eq!(reducer.turn.proposals[1].action, "spacewars_app");
+        assert_eq!(reducer.turn.proposals[1].status, ProposalStatus::Pending);
+    }
+
+    #[test]
+    fn toggling_spacewars_authorities_updates_session_in_place_independently() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-sw-toggle"));
+        ensure_private_dir(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Spacewars,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig::default(),
+            spacewars: SpacewarsRunnerConfig {
+                sim: true,
+                ..Default::default()
+            },
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let original_sid = runner.selected_session.clone().unwrap();
+        assert_eq!(runner.spacewars_authority, SpacewarsAuthority::default());
+
+        runner.dispatch(&ctx, ChatCommand::SetSpacewarsTrainingMutations(true));
+        let evs = runner.poll(&ctx);
+        assert_eq!(runner.sessions.len(), 1);
+        assert_eq!(
+            runner.selected_session.as_deref(),
+            Some(original_sid.as_str())
+        );
+        assert!(runner.spacewars_authority.training_mutations);
+        assert!(!runner.spacewars_authority.app_control);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ChatEvent::ConfigUpdated(c) if c.spacewars_authority == Some(SpacewarsAuthority { app_control: false, training_mutations: true })
+        )));
+
+        runner.dispatch(&ctx, ChatCommand::SetSpacewarsAppControl(true));
+        let _ = runner.poll(&ctx);
+        assert!(runner.spacewars_authority.app_control);
+        assert!(runner.spacewars_authority.training_mutations);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn confirm_spacewars_proposal_validates_and_runs_cli_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-sw-confirm"));
+        ensure_private_dir(&tmp).unwrap();
+        let log = tmp.join("invoked.log");
+        let fake_agent = tmp.join("fake-engine-agent.sh");
+        fs::write(
+            &fake_agent,
+            format!(
+                "#!/usr/bin/env bash\necho \"$*\" > {:?}\necho 'Moved job #20 up 1 slot'\n",
+                log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sw_cfg = SpacewarsRunnerConfig {
+            training_remote: Some("framework.local:7878".into()),
+            engine_agent: Some(fake_agent),
+            ..Default::default()
+        };
+        let card = build_spacewars_proposal(
+            "t1",
+            1,
+            "training_queue_move",
+            &json!({
+                "category": "training_mutation",
+                "summary": "Move training job #20 up by 1",
+                "cli_program": "engine-agent",
+                "cli_args": ["queue", "move", "--steps", "1", "20", "up"],
+                "training_remote": "framework.local:7878",
+            }),
+        )
+        .unwrap();
+        let out = execute_spacewars_proposal(&sw_cfg, &card).unwrap();
+        assert_eq!(out, "Moved job #20 up 1 slot");
+        let argv_logged = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            argv_logged.trim(),
+            "queue move --remote framework.local:7878 --steps 1 20 up"
+        );
+
+        // Scene director proposals (`spacewars-cli scene ...`) are also allowed under `spacewars_app`.
+        let fake_cli = tmp.join("fake-spacewars-cli.sh");
+        let cli_log = tmp.join("cli-invoked.log");
+        fs::write(
+            &fake_cli,
+            format!(
+                "#!/usr/bin/env bash\necho \"$*\" > {:?}\necho '{{\"schema_version\":1,\"actor\":\"clock.duck\"}}'\n",
+                cli_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let sw_cli_cfg = SpacewarsRunnerConfig {
+            socket: Some(tmp.join("sw.sock")),
+            spacewars_cli: Some(fake_cli),
+            ..Default::default()
+        };
+        let scene_card = build_spacewars_proposal(
+            "t2",
+            2,
+            "spacewars_scene_direct",
+            &json!({
+                "category": "app_control",
+                "summary": "Direct `clock.duck`: go_to(point(12,-30))",
+                "cli_program": "spacewars-cli",
+                "cli_args": ["scene", "direct", "--json", "--ttl", "6000ms", "--", "clock.duck", "go_to", "point(12,-30)"],
+            }),
+        )
+        .unwrap();
+        let scene_out = execute_spacewars_proposal(&sw_cli_cfg, &scene_card).unwrap();
+        assert!(scene_out.contains("clock.duck"));
+        let cli_logged = fs::read_to_string(&cli_log).unwrap();
+        assert!(
+            cli_logged
+                .contains("scene direct --json --ttl 6000ms -- clock.duck go_to point(12,-30)")
+        );
+
+        // Disallowed subcommand must be rejected.
+        let mut bad = card;
+        bad.payload["cli_args"] = json!(["train", "duck-clock"]);
+        assert!(execute_spacewars_proposal(&sw_cfg, &bad).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn scratch_run_and_set_display_bitmap_attach_inline_previews_and_summaries() {
         let mut reducer = TurnStreamReducer::new(
             ChatTurn {
@@ -5592,6 +6452,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 url: Some("http://127.0.0.1:7421".into()),
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5805,6 +6666,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 url: Some("http://127.0.0.1:7421".into()),
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -5915,6 +6777,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 url: Some(format!("http://{addr}")),
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -6048,6 +6911,7 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
                 url: Some(format!("http://{addr}")),
                 ..Default::default()
             },
+            spacewars: SpacewarsRunnerConfig::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };

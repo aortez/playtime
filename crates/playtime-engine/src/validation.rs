@@ -206,6 +206,225 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("set_display lines entries must be <= 20 characters".into());
             }
         }
+        "spacewars_ui_wait" => {
+            if !arguments.contains_key("screen")
+                && !arguments.contains_key("scenario")
+                && !arguments.contains_key("revision_after")
+            {
+                return Some(
+                    "spacewars_ui_wait requires at least one of screen, scenario, or revision_after"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_clock_wait" => {
+            if !arguments.contains_key("lifecycle")
+                && !arguments.contains_key("phase")
+                && !arguments.contains_key("event")
+                && !arguments.contains_key("event_id")
+            {
+                return Some(
+                    "spacewars_clock_wait requires at least one of lifecycle, phase, event, or event_id"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_scene_wait" => {
+            let has_condition = arguments.contains_key("scenario")
+                || arguments.contains_key("actor")
+                || arguments.contains_key("posture")
+                || arguments.contains_key("controller")
+                || arguments.contains_key("brain")
+                || arguments.contains_key("event")
+                || arguments.get("event_idle").and_then(Value::as_bool) == Some(true)
+                || arguments.contains_key("planet_owner")
+                || arguments.contains_key("match_over")
+                || arguments.contains_key("lease_id")
+                || arguments.contains_key("lease_status")
+                || arguments.contains_key("tick_after");
+            if !has_condition {
+                return Some(
+                    "spacewars_scene_wait requires at least one wait condition (e.g. actor, lease_id, lease_status, posture, event, event_idle=true, planet_owner, match_over, or tick_after)"
+                        .into(),
+                );
+            }
+            if let Some(raw) = arguments.get("planet_owner").and_then(Value::as_str) {
+                let valid = raw.split_once(':').is_some_and(|(p, o)| {
+                    p.parse::<usize>().is_ok()
+                        && (o.eq_ignore_ascii_case("neutral")
+                            || o.eq_ignore_ascii_case("none")
+                            || o.parse::<usize>().is_ok())
+                });
+                if !valid {
+                    return Some(
+                        "spacewars_scene_wait planet_owner must be formatted as '<planet_id>:<seat|neutral>'"
+                            .into(),
+                    );
+                }
+            }
+            for key in ["scenario", "actor", "posture", "brain", "event"] {
+                if let Some(val) = arguments.get(key)
+                    && val.as_str().is_none_or(|s| s.trim().is_empty())
+                {
+                    return Some(format!(
+                        "spacewars_scene_wait {key} must be a non-empty string"
+                    ));
+                }
+            }
+        }
+        "spacewars_scene_brain" => {
+            if arguments
+                .get("actor")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_scene_brain requires a non-empty actor ID".into());
+            }
+            if arguments
+                .get("brain")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_scene_brain requires a non-empty brain specifier".into());
+            }
+        }
+        "spacewars_scene_direct" => {
+            if arguments
+                .get("actor")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_scene_direct requires a non-empty actor ID".into());
+            }
+            let directive = arguments
+                .get("directive")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let has_default_target = matches!(
+                directive,
+                "hold" | "board_ship" | "exit_ship" | "land_on" | "exit"
+            );
+            match arguments.get("target") {
+                Some(v) if v.as_str().is_none_or(|s| s.trim().is_empty()) => {
+                    return Some(
+                        "spacewars_scene_direct target must be a non-empty string when supplied"
+                            .into(),
+                    );
+                }
+                None if !has_default_target => {
+                    return Some(format!(
+                        "spacewars_scene_direct directive '{directive}' requires an explicit target (e.g. point(x,y), actor(id), planet(id), digit(slot), or self)"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        "spacewars_scene_clear" => {
+            if let Some(actor) = arguments.get("actor")
+                && actor.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Some(
+                    "spacewars_scene_clear actor must be a non-empty string when supplied".into(),
+                );
+            }
+        }
+        "spacewars_clock_message" => {
+            let valid = arguments
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    (1..=32).contains(&s.len())
+                        && !s.bytes().all(|b| b == b' ')
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(
+                                    b,
+                                    b' ' | b'.' | b',' | b':' | b'-' | b'!' | b'?' | b'/' | b'\''
+                                )
+                        })
+                });
+            if !valid {
+                return Some(
+                    "spacewars_clock_message requires 1-32 valid ASCII characters and cannot be all spaces"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_host_training" => {
+            if let Some(run) = arguments.get("run")
+                && run.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_host_training run must be a non-empty string".into());
+            }
+        }
+        "spacewars_host_launch" => {
+            if arguments
+                .get("scenario")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_host_launch requires a non-empty scenario ID".into());
+            }
+        }
+        "training_queue_enqueue" => {
+            const RECIPES: &[&str] = &[
+                "duck-clock",
+                "crow-clock",
+                "tank-clock",
+                "spaceling",
+                "ship-spacewars",
+                "nes-falling",
+                "nes-smb",
+                "nes-contra",
+                "nes-smb2",
+                "nes-bubble-bobble",
+                "nes-smb3",
+                "nes-life-force",
+            ];
+            let target = arguments
+                .get("recipe_or_run")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() {
+                return Some("training_queue_enqueue requires non-empty recipe_or_run".into());
+            }
+            match arguments.get("kind").and_then(Value::as_str) {
+                Some("train") => {
+                    if !RECIPES.contains(&target) {
+                        return Some("Unknown Space Wars training recipe for kind=train".into());
+                    }
+                    if arguments.contains_key("add_generations") {
+                        return Some("add_generations is only valid when kind=resume".into());
+                    }
+                }
+                Some("resume") => {
+                    if arguments.contains_key("generations")
+                        && arguments.contains_key("add_generations")
+                    {
+                        return Some(
+                            "generations and add_generations are mutually exclusive".into(),
+                        );
+                    }
+                }
+                _ => return Some("Invalid training_queue_enqueue kind".into()),
+            }
+        }
+        "training_queue_schedule" => {
+            if !arguments.contains_key("slots")
+                && !arguments.contains_key("slice_minutes")
+                && !arguments.contains_key("slice_seconds")
+                && !arguments.contains_key("mode")
+            {
+                return Some(
+                    "training_queue_schedule requires at least one of slots, slice_minutes, slice_seconds, or mode"
+                        .into(),
+                );
+            }
+            if arguments.contains_key("slice_minutes") && arguments.contains_key("slice_seconds") {
+                return Some("slice_minutes and slice_seconds are mutually exclusive".into());
+            }
+        }
         "power_off" => {
             if let Some(reason) = arguments.get("reason") {
                 let Some(s) = reason.as_str() else {
@@ -723,5 +942,235 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn spacewars_tools_validate_live_and_training_contracts() {
+        let tools = ToolProfile::SpacewarsV1.tools(false);
+        assert_eq!(tools.len(), 34);
+        assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
+        assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
+        assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "training_run_inspect",
+                &json!({"run": "smb-v1", "last": 15})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_analyze",
+                &json!({"runs": ["smb-v1"], "no_lesions": true})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_ui_wait", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_ui_wait",
+                &json!({"screen": "gameplay", "timeout_secs": 5})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_ui_wait", &json!({"screen": "clock"})).is_some());
+        assert!(validate_call(&tools, "spacewars_host_scenarios", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_host_launch",
+                &json!({"scenario": "clock", "timeout_secs": 15})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_host_launch", &json!({"scenario": "   "})).is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_host_training",
+                &json!({"view": "split", "panel": "replay", "run": "live"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_host_training", &json!({})).is_none());
+        assert!(
+            validate_call(&tools, "spacewars_host_training", &json!({"view": "quad"})).is_some()
+        );
+        assert!(validate_call(&tools, "spacewars_host_training", &json!({"run": "  "})).is_some());
+        assert!(
+            validate_call(&tools, "spacewars_input_press", &json!({"button": "south"})).is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_input_press", &json!({"button": "a"})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "santa"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "nes-smb3", "name": "smb3-v1"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_clock_wait", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_wait",
+                &json!({"lifecycle": "idle", "event": "duck"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_clock_trigger", &json!({"event": "duck"})).is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "invalid-event"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_message",
+                &json!({"text": "HELLO SPACEWARS!"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_clock_message", &json!({"text": "   "})).is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "nes-contra", "name": "contra-v1", "generations": 8000})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "train", "recipe_or_run": "not-a-recipe"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_enqueue",
+                &json!({"kind": "resume", "recipe_or_run": "smb-v1", "generations": 10000, "add_generations": 2000})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_schedule",
+                &json!({"slots": 4, "slice_minutes": 15, "mode": "priority"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "training_queue_schedule",
+                &json!({"slice_minutes": 15, "slice_seconds": 900})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "training_queue_schedule", &json!({})).is_some());
+
+        // Live scene inspection, wait, brain hot-swap, and director leases.
+        assert!(validate_call(&tools, "spacewars_scene_state", &json!({})).is_none());
+        assert!(validate_call(&tools, "spacewars_scene_wait", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"event_idle": false})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"actor": "spacewars.ship:0", "lease_id": 2, "lease_status": "arrived", "planet_owner": "1:neutral"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"planet_owner": "bad-owner"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_brain",
+                &json!({"actor": "clock.duck", "brain": "duck-champion"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_brain",
+                &json!({"actor": " ", "brain": "scripted"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "spacewars.ship:0", "directive": "land_on", "ttl_ms": 8000, "weapons_free": false})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "clock.duck", "directive": "go_to"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "clock.duck", "directive": "go_to", "target": "point(12,-30)", "ttl_ms": 50})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "spacewars_scene_clear", &json!({})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_clear",
+                &json!({"actor": "clock.crow"})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_scene_clear", &json!({"actor": "  "})).is_some());
     }
 }

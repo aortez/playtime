@@ -105,6 +105,7 @@ impl ConversationConfig {
                     self.execution.tool_profile,
                     crate::execution::ToolProfile::HostV1
                         | crate::execution::ToolProfile::MouseV1
+                        | crate::execution::ToolProfile::SpacewarsV1
                         | crate::execution::ToolProfile::PmttmV1
                 )
                 && self.execution.workshop.is_some())

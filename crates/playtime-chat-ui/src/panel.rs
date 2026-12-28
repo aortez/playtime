@@ -9,15 +9,24 @@ use crate::{
     model::{
         ChatConfigView, ChatContextSummary, ChatSessionSummary, ChatTurn, MotionMode, ProposalCard,
         ProposalStatus, ScratchSnapshot, ToolStatus, TurnImage, TurnStatus, TurnUsage,
-        context_pill_spec, format_tokens,
+        context_pill_spec, format_elapsed_ms, format_tokens,
     },
     theme::ChatTheme,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// User intent emitted by [`ChatPanel`] to its [`ChatBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +45,8 @@ pub enum ChatCommand {
         session_id: String,
     },
     SetMotionMode(MotionMode),
+    SetSpacewarsAppControl(bool),
+    SetSpacewarsTrainingMutations(bool),
     ConfirmProposal {
         session_id: String,
         turn_id: String,
@@ -565,6 +576,63 @@ impl ChatPanel {
                         commands.push(ChatCommand::SetMotionMode(next_mode));
                     }
                 }
+                if let Some(auth) = self.config.spacewars_authority {
+                    let (t_label, t_fg, t_bg, t_tip) = if auth.training_mutations {
+                        (
+                            "Training: Auto",
+                            theme.amber,
+                            theme.tint_amber,
+                            "Training queue mutations execute directly without confirmation (--allow-training-mutations). Click to require Confirm & Run.",
+                        )
+                    } else {
+                        (
+                            "Training: Confirm",
+                            theme.emerald,
+                            theme.tint_emerald,
+                            "Training queue mutations require Confirm & Run. Click to allow direct execution (--allow-training-mutations).",
+                        )
+                    };
+                    let t_btn =
+                        egui::Button::new(RichText::new(t_label).small().strong().color(t_fg))
+                            .fill(t_bg)
+                            .stroke(Stroke::new(1.0, t_fg.linear_multiply(0.6)));
+                    if ui
+                        .add_enabled(controls && self.active_turn.is_none(), t_btn)
+                        .on_hover_text(t_tip)
+                        .clicked()
+                    {
+                        commands.push(ChatCommand::SetSpacewarsTrainingMutations(
+                            !auth.training_mutations,
+                        ));
+                    }
+
+                    let (a_label, a_fg, a_bg, a_tip) = if auth.app_control {
+                        (
+                            "App: Armed",
+                            theme.amber,
+                            theme.tint_amber,
+                            "Live Space Wars app, UI, Clock, and input controls are armed (--allow-app-control). Click to disarm back to Read-only.",
+                        )
+                    } else {
+                        (
+                            "App: Read-only",
+                            theme.emerald,
+                            theme.tint_emerald,
+                            "Space Wars app, UI, Clock, and input controls are read-only (mutations queue Confirm & Run cards). Click to arm (--allow-app-control).",
+                        )
+                    };
+                    let a_btn =
+                        egui::Button::new(RichText::new(a_label).small().strong().color(a_fg))
+                            .fill(a_bg)
+                            .stroke(Stroke::new(1.0, a_fg.linear_multiply(0.6)));
+                    if ui
+                        .add_enabled(controls && self.active_turn.is_none(), a_btn)
+                        .on_hover_text(a_tip)
+                        .clicked()
+                    {
+                        commands.push(ChatCommand::SetSpacewarsAppControl(!auth.app_control));
+                    }
+                }
             });
         });
 
@@ -617,9 +685,14 @@ impl ChatPanel {
                 let notes_btn = egui::Button::new(RichText::new(label).small().strong().color(fg))
                     .fill(bg)
                     .stroke(Stroke::new(1.0, fg.linear_multiply(0.55)));
+                let notes_name = self
+                    .config
+                    .notes_filename
+                    .as_deref()
+                    .unwrap_or("mouse-notes.md");
                 if ui
                     .add(notes_btn)
-                    .on_hover_text("Inspect, edit, or clear this session's mouse-notes.md memory")
+                    .on_hover_text(format!("Inspect, edit, or clear this session's {notes_name} memory"))
                     .clicked()
                 {
                     self.notes_open = !self.notes_open;
@@ -1879,12 +1952,19 @@ impl ChatPanel {
     ) {
         let theme = self.theme;
         let editable = controls && self.active_turn.is_none();
+        let notes_name = self
+            .config
+            .notes_filename
+            .as_deref()
+            .unwrap_or("mouse-notes.md")
+            .to_owned();
+        let assistant_name = self.config.assistant_name.clone();
         theme
             .card_frame(Stroke::new(1.0, theme.teal.linear_multiply(0.45)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Session Memory (mouse-notes.md)")
+                        RichText::new(format!("Session Memory ({notes_name})"))
                             .small()
                             .strong()
                             .color(theme.teal),
@@ -1908,7 +1988,7 @@ impl ChatPanel {
                                 )
                                 .small(),
                             )
-                            .on_hover_text("Delete this session's mouse-notes.md file")
+                            .on_hover_text(format!("Delete this session's {notes_name} file"))
                             .clicked()
                         {
                             self.notes_draft.clear();
@@ -1947,9 +2027,9 @@ impl ChatPanel {
                             egui::TextEdit::multiline(&mut self.notes_draft)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(4)
-                                .hint_text(
-                                    "Per-session Markdown notes Mouse reads/writes via read_notes & update_notes (empty).",
-                                ),
+                                .hint_text(format!(
+                                    "Per-session Markdown notes {assistant_name} reads/writes via read_notes & update_notes (empty)."
+                                )),
                         )
                     })
                     .inner;
@@ -2229,46 +2309,65 @@ impl ChatPanel {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (dot_color, pulse, status_label, label_color) = if self.active_turn.is_some() {
-                    (
-                        theme.sky,
-                        true,
-                        self.live_status.as_deref().unwrap_or("Thinking…"),
-                        theme.ink_muted,
-                    )
-                } else if self.needs_recovery {
-                    (
-                        theme.amber,
-                        false,
-                        "Needs recovery — see banner above",
-                        theme.amber,
-                    )
-                } else if !controls {
-                    (
-                        theme.amber,
-                        self.status_banner.is_some(),
-                        self.status_banner
-                            .as_deref()
-                            .unwrap_or("Waiting for backend…"),
-                        theme.ink_muted,
-                    )
-                } else if focused_now {
-                    (theme.sky, false, "Active · Shift+Enter to send", theme.sky)
-                } else if !self.composer.trim().is_empty() {
-                    (
-                        theme.emerald,
-                        false,
-                        "Draft ready · Shift+Enter to send",
-                        theme.ink_muted,
-                    )
-                } else {
-                    (
-                        theme.ink_muted,
-                        false,
-                        "Shift+Enter to send",
-                        theme.ink_muted,
-                    )
-                };
+                let running_elapsed = self.active_turn.as_deref().and_then(|tid| {
+                    self.turns
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .and_then(|t| {
+                            t.tools
+                                .iter()
+                                .rev()
+                                .find(|tool| tool.status == ToolStatus::Running)
+                        })
+                        .and_then(|tool| tool.started_at_ms)
+                        .map(|started| format_elapsed_ms(now_unix_ms().saturating_sub(started)))
+                });
+                let live_owned: Option<String> = self.active_turn.as_ref().map(|_| {
+                    let base = self.live_status.as_deref().unwrap_or("Thinking…");
+                    match running_elapsed {
+                        Some(ref dur) => format!("{base} · {dur}"),
+                        None => base.to_owned(),
+                    }
+                });
+                if self.active_turn.is_some() {
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+                let (dot_color, pulse, status_label, label_color) =
+                    if let Some(ref lbl) = live_owned {
+                        (theme.sky, true, lbl.as_str(), theme.ink_muted)
+                    } else if self.needs_recovery {
+                        (
+                            theme.amber,
+                            false,
+                            "Needs recovery — see banner above",
+                            theme.amber,
+                        )
+                    } else if !controls {
+                        (
+                            theme.amber,
+                            self.status_banner.is_some(),
+                            self.status_banner
+                                .as_deref()
+                                .unwrap_or("Waiting for backend…"),
+                            theme.ink_muted,
+                        )
+                    } else if focused_now {
+                        (theme.sky, false, "Active · Shift+Enter to send", theme.sky)
+                    } else if !self.composer.trim().is_empty() {
+                        (
+                            theme.emerald,
+                            false,
+                            "Draft ready · Shift+Enter to send",
+                            theme.ink_muted,
+                        )
+                    } else {
+                        (
+                            theme.ink_muted,
+                            false,
+                            "Shift+Enter to send",
+                            theme.ink_muted,
+                        )
+                    };
                 ui.label(RichText::new(status_label).small().color(label_color));
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
                 theme.paint_status_dot(ui.painter(), dot.center(), dot_color, pulse);
@@ -2338,14 +2437,26 @@ impl ChatPanel {
                                 );
                                 match turn.status {
                                     TurnStatus::Running => {
-                                        let phase =
-                                            self.live_status.as_deref().unwrap_or("working");
+                                        let base = self.live_status.as_deref().unwrap_or("working");
+                                        let active_dur = turn
+                                            .tools
+                                            .iter()
+                                            .rev()
+                                            .find(|tool| tool.status == ToolStatus::Running)
+                                            .and_then(|tool| tool.started_at_ms)
+                                            .map(|s| {
+                                                format_elapsed_ms(now_unix_ms().saturating_sub(s))
+                                            });
+                                        let phase = match active_dur {
+                                            Some(dur) => format!("{base} · {dur}"),
+                                            None => base.to_owned(),
+                                        };
                                         let (fg, bg) = if phase.contains("compacting") {
                                             (theme.amber, theme.tint_amber)
                                         } else {
                                             (theme.sky, theme.tint_sky)
                                         };
-                                        theme.pill_with_dot(ui, phase, fg, bg, true);
+                                        theme.pill_with_dot(ui, &phase, fg, bg, true);
                                     }
                                     TurnStatus::Completed => {}
                                     other => {
@@ -2373,12 +2484,31 @@ impl ChatPanel {
                                     };
                                     let tool_key = format!("{}:{}", turn.id, t.index);
                                     ui.horizontal_wrapped(|ui| {
-                                        theme.pill_with_dot(ui, &t.name, fg, bg, pulse);
+                                        let pill_label = if t.status == ToolStatus::Running
+                                            && let Some(started) = t.started_at_ms
+                                        {
+                                            let dur = format_elapsed_ms(
+                                                now_unix_ms().saturating_sub(started),
+                                            );
+                                            format!("{} · {dur}", t.name)
+                                        } else {
+                                            t.name.clone()
+                                        };
+                                        theme.pill_with_dot(ui, &pill_label, fg, bg, pulse);
                                         if let Some(s) = t.summary.as_deref()
                                             && !s.is_empty()
                                         {
+                                            let text = match t.elapsed_ms {
+                                                Some(ms)
+                                                    if ms >= 2000
+                                                        && t.status != ToolStatus::Running =>
+                                                {
+                                                    format!("{s} ({})", format_elapsed_ms(ms))
+                                                }
+                                                _ => s.to_owned(),
+                                            };
                                             ui.label(
-                                                RichText::new(s).small().color(theme.ink_muted),
+                                                RichText::new(text).small().color(theme.ink_muted),
                                             );
                                         }
                                         if t.detail.is_some() {
@@ -2811,6 +2941,7 @@ mod tests {
                     summary: Some("11.9 V · unplugged".into()),
                     detail: Some("{\"battery_v\": 11.9}".into()),
                     spatial: None,
+                    ..Default::default()
                 }],
                 proposals: vec![ProposalCard {
                     id: "p1".into(),
@@ -2880,6 +3011,52 @@ mod tests {
                 .dispatched
                 .contains(&ChatCommand::EmergencyStopRover)
         );
+    }
+
+    #[test]
+    fn panel_renders_spacewars_toggles_and_emits_authority_commands() {
+        let cfg = ChatConfigView {
+            title: "Space Wars Chat".into(),
+            assistant_name: "Space Wars".into(),
+            profile_label: Some("mario-glimmer15-q4xl-vl-3090".into()),
+            authority_note: "App: Read-only · Training: Confirm".into(),
+            controls_enabled: true,
+            spacewars_authority: Some(crate::model::SpacewarsAuthority::default()),
+            notes_available: true,
+            notes_filename: Some("spacewars-notes.md".into()),
+            ..Default::default()
+        };
+        let mut panel = ChatPanel::new(cfg);
+        let mut backend = MockBackend::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(640.0, 720.0))
+            .build_ui(|ui| {
+                panel.show(ui, &mut backend);
+            });
+        harness.run();
+
+        assert!(harness.query_by_label("Space Wars Chat").is_some());
+        assert!(harness.query_by_label("App: Read-only").is_some());
+        assert!(harness.query_by_label("Training: Confirm").is_some());
+
+        harness.get_by_label("App: Read-only").click();
+        harness.run();
+        harness.get_by_label("Training: Confirm").click();
+        harness.run();
+        drop(harness);
+
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::SetSpacewarsAppControl(true))
+        );
+        assert!(
+            backend
+                .dispatched
+                .contains(&ChatCommand::SetSpacewarsTrainingMutations(true))
+        );
+        assert_eq!(format_elapsed_ms(4_200), "4s");
+        assert_eq!(format_elapsed_ms(141_000), "2m 21s");
     }
 
     #[test]

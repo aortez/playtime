@@ -34,6 +34,10 @@ impl AgentPrompt {
         include_str!("../../../prompts/playtime-mouse-v1.txt").to_owned()
     }
 
+    pub fn spacewars_instructions(self) -> String {
+        include_str!("../../../prompts/playtime-spacewars-v1.txt").to_owned()
+    }
+
     pub fn pmttm_instructions(self) -> String {
         include_str!("../../../prompts/playtime-pmttm-v1.txt").to_owned()
     }

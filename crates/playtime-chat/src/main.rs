@@ -75,6 +75,7 @@ enum Preset {
     Workshop,
     CodingHost,
     Mouse,
+    Spacewars,
     Pmttm,
 }
 
@@ -93,7 +94,7 @@ struct Args {
     model_lock: PathBuf,
     #[arg(long)]
     image_lock: Option<PathBuf>,
-    /// workshop uses Docker; coding-host uses host tools; mouse runs Mouse rover tools.
+    /// workshop uses Docker; coding-host uses host tools; mouse runs Mouse rover tools; spacewars runs Space Wars CLI + training tools.
     #[arg(long, value_enum, default_value_t = Preset::Workshop)]
     preset: Preset,
     /// Live Mouse rover HTTP URL (e.g. http://mouse.local:7421), for --preset mouse.
@@ -117,12 +118,33 @@ struct Args {
     /// Explicitly arm print start/pause/resume/stop controls for --preset pmttm.
     #[arg(long)]
     allow_print: bool,
-    /// Persistent Markdown notes path for --preset mouse or --preset pmttm.
+    /// Persistent Markdown notes path for --preset mouse, --preset spacewars, or --preset pmttm.
     #[arg(long)]
     notes_file: Option<PathBuf>,
     /// Durable cross-session JSON memory file for --preset mouse (read-only by tools; changes are confirm-gated).
     #[arg(long)]
     memory_file: Option<PathBuf>,
+    /// Live Space Wars Unix control socket for --preset spacewars (default: /tmp/spacewars-control.sock).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    spacewars_socket: Option<PathBuf>,
+    /// Remote Space Wars trainer address for --preset spacewars (e.g. framework.local:7878).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    training_remote: Option<String>,
+    /// Use the deterministic simulated Space Wars app + trainer (--preset spacewars).
+    #[arg(long)]
+    spacewars_sim: bool,
+    /// Path override for `spacewars-cli` (--preset spacewars).
+    #[arg(long)]
+    spacewars_cli: Option<PathBuf>,
+    /// Path override for `engine-agent` (--preset spacewars).
+    #[arg(long)]
+    engine_agent: Option<PathBuf>,
+    /// Allow live Space Wars app/UI/Clock/input mutations without confirmation (--preset spacewars; default off).
+    #[arg(long)]
+    allow_app_control: bool,
+    /// Allow training queue mutations without confirmation (--preset spacewars; default off).
+    #[arg(long)]
+    allow_training_mutations: bool,
     /// Enable the per-session sandboxed Python 3 scratchpad (`scratch_run`, `scratch_files`).
     /// Enabled automatically for `--preset mouse` unless `--no-scratchpad` is passed.
     #[arg(long, conflicts_with = "no_scratchpad")]
@@ -227,7 +249,7 @@ fn config(
     let config = ConversationConfig {
         schema_version: if matches!(
             args.preset,
-            Preset::CodingHost | Preset::Mouse | Preset::Pmttm
+            Preset::CodingHost | Preset::Mouse | Preset::Spacewars | Preset::Pmttm
         ) || use_scratchpad
         {
             2
@@ -239,11 +261,14 @@ fn config(
         instructions: match args.preset {
             Preset::CodingHost => args.agent_prompt.host_instructions(),
             Preset::Mouse => args.agent_prompt.mouse_instructions(),
+            Preset::Spacewars => args.agent_prompt.spacewars_instructions(),
             Preset::Pmttm => args.agent_prompt.pmttm_instructions(),
             Preset::Workshop => args.agent_prompt.instructions(),
         },
         inventory,
-        mode: if args.preset == Preset::Mouse && args.mouse_sim {
+        mode: if (args.preset == Preset::Mouse && args.mouse_sim)
+            || (args.preset == Preset::Spacewars && args.spacewars_sim)
+        {
             RunMode::Simulation
         } else {
             RunMode::LiveSmoke
@@ -252,10 +277,13 @@ fn config(
             tool_profile: match args.preset {
                 Preset::CodingHost => ToolProfile::HostV1,
                 Preset::Mouse => ToolProfile::MouseV1,
+                Preset::Spacewars => ToolProfile::SpacewarsV1,
                 Preset::Pmttm => ToolProfile::PmttmV1,
                 Preset::Workshop => ToolProfile::Workshop,
             },
-            tool_policy: if args.preset == Preset::Mouse && args.mouse_sim {
+            tool_policy: if (args.preset == Preset::Mouse && args.mouse_sim)
+                || (args.preset == Preset::Spacewars && args.spacewars_sim)
+            {
                 ToolPolicy::Simulation
             } else {
                 ToolPolicy::ConfirmedExternal {
@@ -275,6 +303,7 @@ fn config(
                 command_seconds: (match args.preset {
                     Preset::CodingHost => 300,
                     Preset::Mouse => 120,
+                    Preset::Spacewars => 180,
                     Preset::Pmttm => 120,
                     Preset::Workshop => 90,
                 })
@@ -439,8 +468,26 @@ async fn main_run(mut args: Args) -> Result<i32> {
                     .into(),
             );
         }
-    } else if args.mouse_url.is_some() || args.mouse_sim || args.allow_motion {
+    } else if args.mouse_url.is_some()
+        || args.mouse_sim
+        || args.allow_motion
+        || args.memory_file.is_some()
+    {
         return Err("mouse flags require --preset mouse".into());
+    }
+    if args.preset == Preset::Spacewars {
+        if args.image_lock.is_some() {
+            return Err("spacewars preset does not use a Docker image lock".into());
+        }
+    } else if args.spacewars_socket.is_some()
+        || args.training_remote.is_some()
+        || args.spacewars_sim
+        || args.spacewars_cli.is_some()
+        || args.engine_agent.is_some()
+        || args.allow_app_control
+        || args.allow_training_mutations
+    {
+        return Err("spacewars flags require --preset spacewars".into());
     }
     if args.preset == Preset::Pmttm {
         if args.image_lock.is_some() {
@@ -449,8 +496,15 @@ async fn main_run(mut args: Args) -> Result<i32> {
     } else if args.pmttm_url.is_some() || args.allow_print {
         return Err("pmttm flags require --preset pmttm".into());
     }
-    if args.notes_file.is_some() && !matches!(args.preset, Preset::Mouse | Preset::Pmttm) {
-        return Err("--notes-file requires --preset mouse or --preset pmttm".into());
+    if args.notes_file.is_some()
+        && !matches!(
+            args.preset,
+            Preset::Mouse | Preset::Spacewars | Preset::Pmttm
+        )
+    {
+        return Err(
+            "--notes-file requires --preset mouse, --preset spacewars, or --preset pmttm".into(),
+        );
     }
     let image_path = args.image_lock.clone().unwrap_or_else(|| {
         PathBuf::from(concat!(
@@ -508,6 +562,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
     let mut directory = None;
     let mut host = None;
     let mut mouse = None;
+    let mut spacewars = None;
     let mut pmttm = None;
     let mut standalone_scratchpad = None;
     let use_scratchpad = scratchpad_enabled(&args);
@@ -568,6 +623,29 @@ async fn main_run(mut args: Args) -> Result<i32> {
         }
         root = PathBuf::from(workspace.target_label());
         mouse = Some(Arc::new(Mutex::new(workspace)));
+    } else if args.preset == Preset::Spacewars {
+        let notes_path = args
+            .notes_file
+            .clone()
+            .unwrap_or_else(|| session_path.join("spacewars-notes.md"));
+        let target = if args.spacewars_sim {
+            playtime_chat::spacewars::SpacewarsTarget::Simulated
+        } else {
+            playtime_chat::spacewars::SpacewarsTarget::live(
+                args.spacewars_socket.clone(),
+                args.training_remote.clone(),
+                args.spacewars_cli.clone(),
+                args.engine_agent.clone(),
+            )
+        };
+        let workspace = playtime_chat::spacewars::SpacewarsWorkspace::open(
+            target,
+            args.allow_app_control,
+            args.allow_training_mutations,
+            notes_path,
+        )?;
+        root = PathBuf::from(workspace.target_label());
+        spacewars = Some(Arc::new(Mutex::new(workspace)));
     } else if args.preset == Preset::Pmttm {
         let notes_path = args
             .notes_file
@@ -635,6 +713,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
     } else if let Some(mouse) = &mouse {
         let workspace = mouse.lock().await;
         (workspace.binding(), workspace.inventory())
+    } else if let Some(spacewars) = &spacewars {
+        let workspace = spacewars.lock().await;
+        (workspace.binding(), workspace.inventory())
     } else if let Some(pmttm) = &pmttm {
         let workspace = pmttm.lock().await;
         (workspace.binding(), workspace.inventory())
@@ -693,6 +774,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 match args.preset {
                     Preset::CodingHost => "coding-host",
                     Preset::Mouse => "mouse",
+                    Preset::Spacewars => "spacewars",
                     Preset::Pmttm => "pmttm",
                     Preset::Workshop => "workshop",
                 }
@@ -778,6 +860,9 @@ async fn main_run(mut args: Args) -> Result<i32> {
         } else if mouse.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
+        } else if spacewars.is_some() {
+            PrivateDirectory::open(&session_path, false)?
+                .write_new("spacewars-execution.json", &serde_json::to_vec(&binding)?)?;
         } else if pmttm.is_some() {
             PrivateDirectory::open(&session_path, false)?
                 .write_new("pmttm-execution.json", &serde_json::to_vec(&binding)?)?;
@@ -800,6 +885,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
         match args.preset {
             Preset::CodingHost => "coding-host",
             Preset::Mouse => "mouse",
+            Preset::Spacewars => "spacewars",
             Preset::Pmttm => "pmttm",
             Preset::Workshop => "workshop",
         },
@@ -807,6 +893,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
         match args.preset {
             Preset::CodingHost => "host coding; normal user filesystem/network access",
             Preset::Mouse => "Mouse rover multimodal tools (motion gated)",
+            Preset::Spacewars => "Space Wars CLI & training tools (app/training mutations gated)",
             Preset::Pmttm => "Prusa CORE One+ multimodal tools via pmttmd (print control gated)",
             Preset::Workshop => "Docker, no network",
         }
@@ -851,6 +938,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ChatEffects::Host(playtime_chat::host::HostEffects { inner: ModelEffects(model.clone()), workspace: host.clone() })
             } else if let Some(mouse) = &mouse {
                 ChatEffects::Mouse(playtime_chat::mouse::MouseEffects { inner: ModelEffects(model.clone()), workspace: mouse.clone() })
+            } else if let Some(spacewars) = &spacewars {
+                ChatEffects::Spacewars(playtime_chat::spacewars::SpacewarsEffects { inner: ModelEffects(model.clone()), workspace: spacewars.clone() })
             } else if let Some(pmttm) = &pmttm {
                 ChatEffects::Pmttm(playtime_chat::pmttm::PmttmEffects { inner: ModelEffects(model.clone()), workspace: pmttm.clone() })
             } else {
@@ -971,6 +1060,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                             PrivateDirectory::open(&destination, false)?.write_new("host-execution.json", &serde_json::to_vec(&binding)?)?;
                         } else if mouse.is_some() {
                             PrivateDirectory::open(&destination, false)?.write_new("mouse-execution.json", &serde_json::to_vec(&binding)?)?;
+                        } else if spacewars.is_some() {
+                            PrivateDirectory::open(&destination, false)?.write_new("spacewars-execution.json", &serde_json::to_vec(&binding)?)?;
                         } else { playtime_chat::environment::save(&destination, &image_bytes)?; }
                         note!("Stopped. Completed history retained; partial changes may remain. No input or tools were replayed.\nSession: {}", destination.display());
                         session_path = destination;
@@ -1057,6 +1148,7 @@ enum ChatEffects {
     Docker(Box<NativeEffects>),
     Host(playtime_chat::host::HostEffects<ModelEffects>),
     Mouse(playtime_chat::mouse::MouseEffects<ModelEffects>),
+    Spacewars(playtime_chat::spacewars::SpacewarsEffects<ModelEffects>),
     Pmttm(playtime_chat::pmttm::PmttmEffects<ModelEffects>),
     Scratchpad(playtime_chat::scratchpad::ScratchpadEffects<Box<ChatEffects>>),
 }
@@ -1073,6 +1165,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Host(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Mouse(e) => e.execute(effect, deadline, cancel, chunks).await,
+            Self::Spacewars(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Pmttm(e) => e.execute(effect, deadline, cancel, chunks).await,
             Self::Scratchpad(e) => e.execute(effect, deadline, cancel, chunks).await,
         }
@@ -1082,6 +1175,7 @@ impl Effects for ChatEffects {
             Self::Docker(e) => e.cleanup(deadline).await,
             Self::Host(e) => e.cleanup(deadline).await,
             Self::Mouse(e) => e.cleanup(deadline).await,
+            Self::Spacewars(e) => e.cleanup(deadline).await,
             Self::Pmttm(e) => e.cleanup(deadline).await,
             Self::Scratchpad(e) => e.cleanup(deadline).await,
         }

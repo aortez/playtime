@@ -380,6 +380,7 @@ fn legacy_configuration_bytes_and_host_profiles_round_trip() {
             ToolProfile::InPlaceV1 => ",\"tool_profile\":\"in_place_v1\"",
             ToolProfile::InPlaceLeadV1 => ",\"tool_profile\":\"in_place_lead_v1\"",
             ToolProfile::MouseV1 => ",\"tool_profile\":\"mouse_v1\"",
+            ToolProfile::SpacewarsV1 => ",\"tool_profile\":\"spacewars_v1\"",
             ToolProfile::PmttmV1 => ",\"tool_profile\":\"pmttm_v1\"",
         };
         let expected = format!(

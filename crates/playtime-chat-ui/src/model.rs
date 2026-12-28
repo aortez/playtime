@@ -12,6 +12,15 @@ pub enum MotionMode {
     Armed,
 }
 
+/// Independent operator authority toggles for Space Wars sessions.
+/// Both default to `false` (confirm-gated via proposal cards) and can be
+/// flipped mid-session without invalidating conversation history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacewarsAuthority {
+    pub app_control: bool,
+    pub training_mutations: bool,
+}
+
 /// Static + live header configuration supplied by the host or runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatConfigView {
@@ -24,8 +33,10 @@ pub struct ChatConfigView {
     pub show_close_button: bool,
     pub controls_enabled: bool,
     pub motion_mode: Option<MotionMode>,
+    pub spacewars_authority: Option<SpacewarsAuthority>,
     pub emergency_stop_available: bool,
     pub notes_available: bool,
+    pub notes_filename: Option<String>,
     pub memory_available: bool,
     pub scratch_available: bool,
     pub journal_available: bool,
@@ -46,8 +57,10 @@ impl Default for ChatConfigView {
             show_close_button: false,
             controls_enabled: true,
             motion_mode: None,
+            spacewars_authority: None,
             emergency_stop_available: false,
             notes_available: false,
+            notes_filename: None,
             memory_available: false,
             scratch_available: false,
             journal_available: false,
@@ -187,6 +200,22 @@ pub struct ToolTrace {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial: Option<MouseSpatialAnnotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+/// Format an elapsed duration in milliseconds for compact UI badges (`4s`, `1m 12s`).
+pub fn format_elapsed_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 /// Inline image captured during a turn (e.g., Mouse `look` JPEG or map PNG).
