@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "get_status",
-      "description": "Live Prusa CORE One+ status from pmttmd: printer state, nozzle/bed temps, fans, axis Z, active job progress/ETA, USB storage, camera state, safety arming, and active recording.",
+      "description": "Live Prusa CORE One+ status from pmttmd: printer state, nozzle/bed temps, fans, axis X/Y/Z, active job progress/ETA, USB storage, camera state, safety arming, active recording, and optional live Buddy UDP metrics (filament_loaded, side_filament_loaded, loadcell, live X/Y/Z).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -114,6 +114,29 @@
           }
         },
         "required": ["run_id", "text"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "inspect_bed",
+      "description": "Move the gantry out of the Buddy3D camera view without heating, extruding, Z-probing, or recording a run (zero-heat XY homing and rear-right park), then capture a fresh camera snapshot when settled. Requires printer to be IDLE/FINISHED/STOPPED. Confirm-gated in Read-only mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_z": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Optional target Z clearance in mm (strictly moves bed away from nozzle; never lowers clearance)."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Brief operator-facing note explaining why the gantry is being moved."
+          }
+        },
         "additionalProperties": false
       }
     }
