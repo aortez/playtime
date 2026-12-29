@@ -639,6 +639,9 @@ impl MouseWorkspace {
                 if let Some(front_depth) = compact_front_depth_capability(&status) {
                     out["front_depth"] = front_depth;
                 }
+                if let Some(rear_depth) = compact_rear_depth_capability(&status) {
+                    out["rear_depth"] = rear_depth;
+                }
                 if let (Some(l), Some(r)) = (l_mps, r_mps) {
                     out["wheel_speed_mps"] = json!({"left": l, "right": r});
                 }
@@ -719,7 +722,10 @@ impl MouseWorkspace {
                     }
                 }
                 if include_terrain {
-                    match self.live_get_json("/terrain", deadline, cancel).await {
+                    match self
+                        .live_get_json("/terrain", deadline, cancel.clone())
+                        .await
+                    {
                         Ok(terrain) => {
                             self.publish_scratch_json("terrain.json", &terrain);
                             out["front_terrain"] = compact_terrain_telemetry(&terrain);
@@ -729,6 +735,20 @@ impl MouseWorkspace {
                                 "ok": false,
                                 "error": err.to_string(),
                             });
+                        }
+                    }
+                    if status["hardware"]["rear_depth"]["enabled"] == true {
+                        match self.live_get_json("/terrain/rear", deadline, cancel).await {
+                            Ok(rear) => {
+                                self.publish_scratch_json("rear_terrain.json", &rear);
+                                out["rear_terrain"] = compact_rear_terrain_telemetry(&rear);
+                            }
+                            Err(err) => {
+                                out["rear_terrain"] = json!({
+                                    "ok": false,
+                                    "error": err.to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -2565,6 +2585,9 @@ fn compact_hardware_identity(status: &Value, mount: CameraMount) -> Option<Value
         if hw["front_depth"]["enabled"] == true {
             obj.insert("front_depth".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
         }
+        if hw["rear_depth"]["enabled"] == true {
+            obj.insert("rear_depth".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
+        }
     }
     if let Some(fw) = status["esp32"]["fw"].as_u64() {
         obj.insert("esp32_base_fw".into(), json!(fw));
@@ -2832,6 +2855,70 @@ fn compact_front_depth_capability(status: &Value) -> Option<Value> {
     Some(Value::Object(obj))
 }
 
+fn compact_rear_depth_capability(status: &Value) -> Option<Value> {
+    let rd = status
+        .get("hardware")
+        .and_then(|h| h.get("rear_depth"))
+        .and_then(Value::as_object)?;
+    let enabled = rd.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("enabled".into(), json!(true));
+    obj.insert("sensor".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
+    if let Some(cal) = rd.get("calibration").filter(|v| !v.is_null()) {
+        obj.insert("calibration".into(), cal.clone());
+    }
+    if let Some(mount) = rd.get("mount").filter(|v| v.is_object()) {
+        obj.insert("mount".into(), mount.clone());
+    }
+    obj.insert(
+        "read_hint".into(),
+        json!("guards reverse steps and drive against rear low obstacles/drops; live counts are in world.fusion and call get_vitals with include_terrain=true for 8x8 rear depth grid"),
+    );
+    Some(Value::Object(obj))
+}
+
+fn compact_rear_terrain_telemetry(rear: &Value) -> Value {
+    let available = rear
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".into(), json!(available));
+    obj.insert("available".into(), json!(available));
+    if let Some(reason) = rear.get("reason").and_then(Value::as_str) {
+        obj.insert("reason".into(), json!(reason));
+    }
+    if let Some(age_ms) = rear.get("age_ms").and_then(Value::as_u64) {
+        obj.insert("age_ms".into(), json!(age_ms));
+    }
+    if let Some(valid) = rear
+        .get("stamp")
+        .and_then(|s| s.get("valid"))
+        .and_then(Value::as_bool)
+    {
+        obj.insert("valid".into(), json!(valid));
+    }
+    if let Some(haz) = rear.get("live_hazard").filter(|v| v.is_object()) {
+        obj.insert("live_hazard".into(), haz.clone());
+    }
+    if available {
+        if let Some(raw_mm) = rear.get("depth").and_then(|d| d.get("raw_mm")) {
+            obj.insert("raw_mm".into(), raw_mm.clone());
+            obj.insert(
+                "grid_note".into(),
+                json!("upright rear-facing 8x8 millimeter ranges: row 0 top/far to row 7 bottom/near-floor behind chassis (4000 = no return / far)"),
+            );
+        }
+        if let Some(kinds) = rear.get("cell_kinds").filter(|v| v.is_array()) {
+            obj.insert("cell_kinds".into(), kinds.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
 fn compact_terrain_telemetry(terrain: &Value) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("ok".into(), json!(true));
@@ -2935,6 +3022,8 @@ fn compact_world_summary(world: &Value) -> Value {
     {
         fusion.remove("low_points_body_m");
         fusion.remove("drop_points_body_m");
+        fusion.remove("rear_low_points_body_m");
+        fusion.remove("rear_drop_points_body_m");
     }
     compact_world
 }
@@ -3732,5 +3821,83 @@ mod tests {
         assert_eq!(arr.len(), MAX_COMPACT_RECENT_STEPS);
         assert_eq!(arr.first().unwrap()["step_id"], 15);
         assert_eq!(arr.last().unwrap()["step_id"], 20);
+    }
+
+    #[test]
+    fn compact_world_and_rear_depth_strip_raw_point_arrays_and_summarize_rear_tof() {
+        let world = json!({
+            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+            "fusion": {
+                "live_tof_available": true,
+                "live_tof_low_points": 2,
+                "low_points_body_m": [[0.0, 0.30, 0.06], [0.04, 0.31, 0.06]],
+                "drop_points_body_m": [],
+                "rear_tof_available": true,
+                "rear_tof_age_ms": 22,
+                "rear_tof_tilt_applied": true,
+                "rear_tof_low_points": 4,
+                "rear_tof_drop_points": 0,
+                "nearest_rear_tof_low_m": 0.29,
+                "rear_low_points_body_m": [[0.0, -0.29, 0.06]],
+                "rear_drop_points_body_m": [[0.0, -0.25, -0.14]]
+            }
+        });
+        let compact = compact_world_summary(&world);
+        let fusion = compact["fusion"].as_object().unwrap();
+        assert!(!fusion.contains_key("low_points_body_m"));
+        assert!(!fusion.contains_key("drop_points_body_m"));
+        assert!(!fusion.contains_key("rear_low_points_body_m"));
+        assert!(!fusion.contains_key("rear_drop_points_body_m"));
+        assert_eq!(fusion["rear_tof_available"], true);
+        assert_eq!(fusion["rear_tof_low_points"], 4);
+        assert_eq!(fusion["nearest_rear_tof_low_m"], 0.29);
+
+        let status_enabled = json!({
+            "sensor_rig": "centered",
+            "hardware": {
+                "front_depth": {"enabled": true},
+                "rear_depth": {
+                    "enabled": true,
+                    "calibration": "mouse_r02_rear_15_v1",
+                    "mount": {"forward_mm": -104.2, "height_mm": 109.0, "yaw_right_deg": 180.0, "pitch_down_deg": 15.0, "roll_right_down_deg": 0.0}
+                }
+            }
+        });
+        let id = compact_hardware_identity(&status_enabled, CameraMount::Fixed).unwrap();
+        assert_eq!(id["rear_depth"], "DFRobot VL53L7CX 8x8 ToF");
+        let rd = compact_rear_depth_capability(&status_enabled).unwrap();
+        assert_eq!(rd["enabled"], true);
+        assert_eq!(rd["calibration"], "mouse_r02_rear_15_v1");
+
+        let status_disabled = json!({
+            "hardware": {
+                "rear_depth": {"enabled": false}
+            }
+        });
+        assert!(compact_rear_depth_capability(&status_disabled).is_none());
+
+        let raw_grid = [[250u16; 8]; 8];
+        let kinds_grid = [["floor"; 8]; 8];
+        let rear_ok = compact_rear_terrain_telemetry(&json!({
+            "available": true,
+            "age_ms": 33,
+            "stamp": {"valid": true, "seq": 12},
+            "depth": {"raw_mm": raw_grid},
+            "cell_kinds": kinds_grid,
+            "live_hazard": {"available": true, "low_points": 0, "drop_points": 0}
+        }));
+        assert_eq!(rear_ok["ok"], true);
+        assert_eq!(rear_ok["valid"], true);
+        assert_eq!(rear_ok["age_ms"], 33);
+        assert!(rear_ok["raw_mm"].is_array());
+        assert!(rear_ok["cell_kinds"].is_array());
+
+        let rear_unavail = compact_rear_terrain_telemetry(&json!({
+            "available": false,
+            "reason": "no rear ToF frames received yet"
+        }));
+        assert_eq!(rear_unavail["ok"], false);
+        assert_eq!(rear_unavail["reason"], "no rear ToF frames received yet");
+        assert!(rear_unavail.get("raw_mm").is_none());
     }
 }
