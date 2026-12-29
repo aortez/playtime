@@ -57,6 +57,7 @@ fi
 install -d -m 700 "$destination"
 if (( ! hold_only )); then
   install -m 755 target/release/playtime-chat "$destination/playtime-chat"
+  install -m 755 target/release/playtime-stage-supervisor "$destination/playtime-stage-supervisor"
   install -m 755 "$task" "$destination/playtime-task"
 fi
 install -m 755 scripts/chat/run-strata.py scripts/chat/verify-strata-host.py scripts/chat/project_environment.py \

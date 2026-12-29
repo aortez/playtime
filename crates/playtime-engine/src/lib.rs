@@ -19,6 +19,7 @@ pub mod simulation;
 mod types;
 mod validation;
 
+pub use context::tool_message_encoded_size;
 pub use control::*;
 pub use controller::{Controller, LIFECYCLE_MS};
 pub use media::ImageAttachment;

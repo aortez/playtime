@@ -392,6 +392,12 @@ fn base64_runs(content: &str) -> Vec<(usize, usize)> {
     if symbols { runs } else { Vec::new() }
 }
 
+/// Returns the exact canonical encoded byte size that the controller uses when
+/// fitting a tool result message against an exchange's `output_bytes` budget.
+pub fn tool_message_encoded_size(name: &str, result: &Value) -> u64 {
+    encoded_size(&tool_message(name, result))
+}
+
 pub(crate) fn fit_tool_result(name: &str, result: Value, maximum: u64) -> Value {
     fit_tool_result_with_notice(
         name,
@@ -409,6 +415,9 @@ pub(crate) fn fit_tool_result_with_notice(
 ) -> Value {
     if encoded_size(&tool_message(name, &result)) <= maximum {
         return result;
+    }
+    if name == "spacewars_stage_session" {
+        return fit_stage_session_result(name, result, maximum, notice);
     }
     let mut limited = json!({
         "context_truncated": true,
@@ -477,6 +486,336 @@ pub(crate) fn fit_tool_result_with_notice(
         set_context_text(&mut limited, key, &text[..retained], text.len() - retained);
     }
     limited
+}
+
+fn truncate_chars_owned(text: &str, max_chars: usize) -> String {
+    let mut iter = text.char_indices();
+    match iter.nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &text[..idx]),
+        None => text.to_owned(),
+    }
+}
+
+fn fit_string_field_to_budget(name: &str, out: &mut Value, key: &str, text: &str, maximum: u64) {
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    obj.insert(key.into(), json!(text));
+    if encoded_size(&tool_message(name, out)) <= maximum {
+        return;
+    }
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if boundaries.is_empty() {
+        out.as_object_mut().unwrap().remove(key);
+        return;
+    }
+    let (mut low, mut high) = (0usize, boundaries.len() - 1);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate = format!("{}…", &text[..boundaries[mid]]);
+        out.as_object_mut()
+            .unwrap()
+            .insert(key.into(), json!(candidate));
+        if encoded_size(&tool_message(name, out)) <= maximum {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let candidate = if low == 0 {
+        String::new()
+    } else {
+        format!("{}…", &text[..boundaries[low]])
+    };
+    out.as_object_mut()
+        .unwrap()
+        .insert(key.into(), json!(candidate));
+    if encoded_size(&tool_message(name, out)) > maximum {
+        out.as_object_mut().unwrap().remove(key);
+    }
+}
+
+fn compact_stage_schema_data(
+    data: &serde_json::Map<String, Value>,
+    slim_constraints: bool,
+) -> Value {
+    let mut compact = serde_json::Map::new();
+    if let Some(v) = data.get("schema_version").and_then(Value::as_u64) {
+        compact.insert("schema_version".into(), json!(v));
+    }
+    // Preserve operation names without lengthy schema prose/examples.
+    for ops_key in ["operations", "ops"] {
+        if let Some(val) = data.get(ops_key) {
+            let names: Vec<Value> = match val {
+                Value::Object(map) => map.keys().take(32).map(|k| json!(k)).collect(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .take(32)
+                    .filter_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("op").and_then(Value::as_str))
+                            .or_else(|| item.get("name").and_then(Value::as_str))
+                            .map(|s| json!(truncate_chars_owned(s, 32)))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !names.is_empty() {
+                compact.insert(ops_key.into(), Value::Array(names));
+            }
+        }
+    }
+    if let Some(pc) = data.get("playtime_constraints").and_then(Value::as_object) {
+        let mut pc_out = serde_json::Map::new();
+        for arr_key in ["disallowed_fields", "empty_ops_disallow_extra_fields"] {
+            if let Some(arr) = pc.get(arr_key).and_then(Value::as_array) {
+                let items: Vec<Value> = arr
+                    .iter()
+                    .take(16)
+                    .filter_map(|v| v.as_str().map(|s| json!(truncate_chars_owned(s, 48))))
+                    .collect();
+                pc_out.insert(arr_key.into(), Value::Array(items));
+            }
+        }
+        if !slim_constraints && let Some(life) = pc.get("lifecycle").and_then(Value::as_str) {
+            pc_out.insert("lifecycle".into(), json!(truncate_chars_owned(life, 180)));
+        }
+        compact.insert("playtime_constraints".into(), Value::Object(pc_out));
+    }
+    compact.insert("compacted".into(), json!(true));
+    Value::Object(compact)
+}
+
+fn compact_stage_scene_summary(scene: &serde_json::Map<String, Value>) -> Value {
+    let mut slim = serde_json::Map::new();
+    for key in ["scenario", "phase", "lifecycle", "event"] {
+        if let Some(s) = scene.get(key).and_then(Value::as_str) {
+            slim.insert(key.into(), json!(truncate_chars_owned(s, 48)));
+        }
+    }
+    if let Some(tick) = scene.get("tick").and_then(Value::as_u64) {
+        slim.insert("tick".into(), json!(tick));
+    }
+    if let Some(actors) = scene.get("actors").and_then(Value::as_array) {
+        slim.insert("actor_count".into(), json!(actors.len()));
+    } else if let Some(n) = scene.get("actor_count").and_then(Value::as_u64) {
+        slim.insert("actor_count".into(), json!(n));
+    }
+    slim.insert("compacted".into(), json!(true));
+    Value::Object(slim)
+}
+
+fn compact_stage_film_result(fr: &serde_json::Map<String, Value>) -> Value {
+    let mut slim = serde_json::Map::new();
+    if let Some(ok) = fr.get("ok").and_then(Value::as_bool) {
+        slim.insert("ok".into(), json!(ok));
+    }
+    if let Some(path) = fr.get("output_path").and_then(Value::as_str) {
+        slim.insert("output_path".into(), json!(truncate_chars_owned(path, 120)));
+    } else if fr.get("output_path").is_some_and(Value::is_null) {
+        slim.insert("output_path".into(), Value::Null);
+    }
+    if let Some(err) = fr.get("error").and_then(Value::as_str) {
+        slim.insert("error".into(), json!(truncate_chars_owned(err, 96)));
+    }
+    Value::Object(slim)
+}
+
+fn compact_stage_snapshot_image(img: &serde_json::Map<String, Value>) -> Value {
+    let mut slim = serde_json::Map::new();
+    for k in ["width", "height", "bytes"] {
+        if let Some(n) = img.get(k).and_then(Value::as_u64) {
+            slim.insert(k.into(), json!(n));
+        }
+    }
+    if let Some(sha) = img.get("sha256").and_then(Value::as_str) {
+        slim.insert("sha256".into(), json!(truncate_chars_owned(sha, 64)));
+    }
+    Value::Object(slim)
+}
+
+/// Quota-aware compaction for `spacewars_stage_session` responses (including
+/// multi-call batches and schema queries). Validates scalar types and drops
+/// bulky diagnostic fields progressively so critical status fields (`ok`, `op`,
+/// `sim_tick`, `export_outcome`, `cleanup_uncertain`, `session_closed`,
+/// `snapshot_image`, `film_result`, and schema metadata) are preserved within
+/// `maximum` instead of being stripped by generic truncation.
+fn fit_stage_session_result(name: &str, result: Value, maximum: u64, notice: &str) -> Value {
+    let fits = |v: &Value| encoded_size(&tool_message(name, v)) <= maximum;
+    let Some(orig) = result.as_object() else {
+        let mut fallback = json!({
+            "ok": false,
+            "context_truncated": true,
+        });
+        if fits(&fallback) {
+            return fallback;
+        }
+        fallback
+            .as_object_mut()
+            .unwrap()
+            .remove("context_truncated");
+        return fallback;
+    };
+
+    // Build a validated envelope containing only well-typed scalar metadata.
+    let mut out = serde_json::Map::new();
+    if let Some(ok) = orig.get("ok").and_then(Value::as_bool) {
+        out.insert("ok".into(), json!(ok));
+    }
+    if let Some(op) = orig.get("op").and_then(Value::as_str) {
+        out.insert("op".into(), json!(truncate_chars_owned(op, 32)));
+    }
+    if let Some(v) = orig.get("schema_version").and_then(Value::as_u64) {
+        out.insert("schema_version".into(), json!(v));
+    }
+    if let Some(src) = orig.get("source").and_then(Value::as_str) {
+        out.insert("source".into(), json!(truncate_chars_owned(src, 16)));
+    }
+    if let Some(tick) = orig.get("sim_tick").and_then(Value::as_u64) {
+        out.insert("sim_tick".into(), json!(tick));
+    }
+    if let Some(secs) = orig
+        .get("sim_seconds")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        out.insert("sim_seconds".into(), json!(secs));
+    }
+    for u64_key in [
+        "history_len",
+        "steps_taken",
+        "matched_tick",
+        "rewound_from_tick",
+        "entries_removed",
+    ] {
+        if let Some(n) = orig.get(u64_key).and_then(Value::as_u64) {
+            out.insert(u64_key.into(), json!(n));
+        }
+    }
+    if let Some(code) = orig.get("exit_code").and_then(Value::as_i64) {
+        out.insert("exit_code".into(), json!(code));
+    }
+    for bool_key in [
+        "timed_out",
+        "session_closed",
+        "cleanup_uncertain",
+        "authoritative",
+        "truncated",
+    ] {
+        if let Some(b) = orig.get(bool_key).and_then(Value::as_bool) {
+            out.insert(bool_key.into(), json!(b));
+        }
+    }
+    if let Some(cm) = orig.get("condition_matched") {
+        if let Some(b) = cm.as_bool() {
+            out.insert("condition_matched".into(), json!(b));
+        } else if cm.is_null() {
+            out.insert("condition_matched".into(), Value::Null);
+        }
+    }
+    if let Some(eo) = orig.get("export_outcome").and_then(Value::as_str) {
+        out.insert("export_outcome".into(), json!(truncate_chars_owned(eo, 32)));
+    }
+    out.insert("context_truncated".into(), json!(true));
+    let mut val = Value::Object(out);
+
+    // Opportunistically attach structured summaries in priority order while within `maximum`.
+    let try_insert = |target: &mut Value, key: &str, candidate: Value| {
+        target
+            .as_object_mut()
+            .unwrap()
+            .insert(key.into(), candidate);
+        if !fits(target) {
+            target.as_object_mut().unwrap().remove(key);
+            false
+        } else {
+            true
+        }
+    };
+
+    if let Some(data) = orig.get("data").and_then(Value::as_object) {
+        // Schema query response: preserve full data if compact enough, else compact schema metadata.
+        let full_compact = compact_stage_schema_data(data, false);
+        if !try_insert(&mut val, "data", full_compact) {
+            let slim_compact = compact_stage_schema_data(data, true);
+            if !try_insert(&mut val, "data", slim_compact)
+                && let Some(sv) = data.get("schema_version").and_then(Value::as_u64)
+            {
+                let _ = try_insert(
+                    &mut val,
+                    "data",
+                    json!({"schema_version": sv, "compacted": true}),
+                );
+            }
+        }
+    }
+    if let Some(fr) = orig.get("film_result").and_then(Value::as_object) {
+        let _ = try_insert(&mut val, "film_result", compact_stage_film_result(fr));
+    }
+    if let Some(img) = orig.get("snapshot_image").and_then(Value::as_object) {
+        let _ = try_insert(
+            &mut val,
+            "snapshot_image",
+            compact_stage_snapshot_image(img),
+        );
+    }
+    if let Some(scene) = orig.get("scene").and_then(Value::as_object) {
+        let _ = try_insert(&mut val, "scene", compact_stage_scene_summary(scene));
+    }
+    // B5: Always prefer an existing validated `bookmarks_total` (already computed
+    // before bookmark-array compaction) rather than overwriting it with the
+    // shortened `bookmarks` array length.
+    if let Some(total) = orig.get("bookmarks_total").and_then(Value::as_u64) {
+        let _ = try_insert(&mut val, "bookmarks_total", json!(total));
+    } else if let Some(bms) = orig.get("bookmarks").and_then(Value::as_array) {
+        let _ = try_insert(&mut val, "bookmarks_total", json!(bms.len()));
+    }
+    if let Some(err) = orig.get("error").and_then(Value::as_str) {
+        fit_string_field_to_budget(name, &mut val, "error", err, maximum);
+    }
+    if let Some(attach_err) = orig.get("snapshot_attach_error").and_then(Value::as_str) {
+        fit_string_field_to_budget(name, &mut val, "snapshot_attach_error", attach_err, maximum);
+    }
+    if let Some(note_str) = orig.get("note").and_then(Value::as_str) {
+        let _ = try_insert(&mut val, "note", json!(truncate_chars_owned(note_str, 160)));
+    } else {
+        let _ = try_insert(&mut val, "notice", json!(notice));
+    }
+
+    // Final hard-bound guarantee even under extreme quotas.
+    for drop_key in [
+        "notice",
+        "note",
+        "snapshot_attach_error",
+        "scene",
+        "bookmarks_total",
+        "snapshot_image",
+        "film_result",
+        "data",
+        "error",
+        "history_len",
+        "sim_seconds",
+        "source",
+        "authoritative",
+        "truncated",
+        "schema_version",
+        "exit_code",
+        "matched_tick",
+        "rewound_from_tick",
+        "entries_removed",
+        "steps_taken",
+        "condition_matched",
+        "sim_tick",
+        "timed_out",
+        "session_closed",
+        "op",
+    ] {
+        if fits(&val) {
+            break;
+        }
+        val.as_object_mut().unwrap().remove(drop_key);
+    }
+    val
 }
 
 fn set_context_text(result: &mut Value, key: &str, prefix: &str, omitted: usize) {
@@ -916,5 +1255,115 @@ mod tests {
         let (est, basis) = window.estimate(std::slice::from_ref(&msg), &[]);
         assert_eq!(basis, "calibrated_bytes");
         assert!((1024..2000).contains(&est));
+    }
+
+    #[test]
+    fn stage_session_quota_aware_fitting_preserves_status_schema_and_sanitizes_malformed_fields() {
+        // 1. Bulky successful step payload already partially compacted by workspace
+        //    (`bookmarks_total: 64` with 8 kept bookmarks, `condition_matched: false`,
+        //    `steps_taken: 900`) under an 8-call batch quota (1024 B).
+        let state_resp = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "step",
+            "source": "live",
+            "sim_tick": 180,
+            "sim_seconds": 3.0,
+            "condition_matched": false,
+            "steps_taken": 900,
+            "history_len": 25,
+            "bookmarks_total": 64,
+            "bookmarks_omitted": 56,
+            "history": (0..25).map(|i| json!({"tick": i * 6, "label": format!("step({i})")})).collect::<Vec<_>>(),
+            "bookmarks": (0..8).map(|i| json!({"name": format!("bm-{i}"), "sim_tick": i * 10})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 180,
+                "phase": "active",
+                "event": "duck",
+                "actors": (0..10).map(|i| json!({"id": format!("actor.{i}"), "x": i, "y": i})).collect::<Vec<_>>(),
+            },
+        });
+        assert!(tool_message_encoded_size("spacewars_stage_session", &state_resp) > 1024);
+        let fitted = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            state_resp,
+            1024,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(
+            tool_message_encoded_size("spacewars_stage_session", &fitted) <= 1024,
+            "fitted state exceeded 1024 B: {}",
+            tool_message_encoded_size("spacewars_stage_session", &fitted)
+        );
+        assert_eq!(fitted["ok"], true);
+        assert_eq!(fitted["op"], "step");
+        assert_eq!(fitted["sim_tick"], 180);
+        assert_eq!(fitted["condition_matched"], false);
+        assert_eq!(fitted["steps_taken"], 900);
+        assert_eq!(fitted["bookmarks_total"], 64);
+        assert_eq!(fitted["context_truncated"], true);
+
+        // 2. Oversized schema payload under 1-call (8192 B) and 2-call (4096 B) quotas.
+        let schema_resp = json!({
+            "ok": true,
+            "exit_code": 0,
+            "data": {
+                "schema_version": 1,
+                "operations": {
+                    "start": {"description": "x".repeat(3000)},
+                    "step": {"description": "y".repeat(3000)},
+                    "rewind": {"description": "z".repeat(3000)},
+                },
+                "playtime_constraints": {
+                    "disallowed_fields": ["request_id", "finish.output"],
+                    "empty_ops_disallow_extra_fields": ["close", "state", "snapshot"],
+                    "lifecycle": "Managed by Playtime.",
+                }
+            }
+        });
+        assert!(tool_message_encoded_size("spacewars_stage_session", &schema_resp) > 8192);
+        for quota in [8192u64, 4096u64] {
+            let fitted = fit_tool_result_with_notice(
+                "spacewars_stage_session",
+                schema_resp.clone(),
+                quota,
+                "Tool output shortened to fit the exchange allowance.",
+            );
+            assert!(
+                tool_message_encoded_size("spacewars_stage_session", &fitted) <= quota,
+                "fitted schema exceeded {quota} B"
+            );
+            assert_eq!(fitted["ok"], true);
+            assert_eq!(fitted["data"]["schema_version"], 1);
+            assert!(fitted["data"]["playtime_constraints"].is_object());
+        }
+
+        // 3. Malformed payload with a 3,000-character string `sim_tick` and Unicode error.
+        let malformed = json!({
+            "ok": false,
+            "op": "finish",
+            "sim_tick": "T".repeat(3000),
+            "export_outcome": "uncertain",
+            "cleanup_uncertain": true,
+            "session_closed": true,
+            "error": "é".repeat(400),
+        });
+        let fitted = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            malformed,
+            960,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(
+            tool_message_encoded_size("spacewars_stage_session", &fitted) <= 960,
+            "malformed stage error exceeded 960 B: {}",
+            tool_message_encoded_size("spacewars_stage_session", &fitted)
+        );
+        assert_eq!(fitted["ok"], false);
+        assert_eq!(fitted["op"], "finish");
+        assert_eq!(fitted["export_outcome"], "uncertain");
+        assert_eq!(fitted["cleanup_uncertain"], true);
+        assert!(fitted.get("sim_tick").is_none());
     }
 }

@@ -19,15 +19,16 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
+#[cfg(not(target_os = "linux"))]
+use tokio::process::Command;
 use tokio::{
-    io::AsyncReadExt,
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{Mutex, mpsc},
     time::Instant,
 };
@@ -37,6 +38,13 @@ const PROFILE: &str = "spacewars-v1";
 const MAX_NOTES_BYTES: usize = 16 * 1024;
 const MAX_STDOUT_BYTES: usize = 128 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+const MAX_STAGE_SESSION_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_STAGE_SNAPSHOT_PNG_BYTES: usize = playtime_engine::media::MAX_IMAGE_BYTES;
+const STAGE_RESPONSE_COMPACT_THRESHOLD_BYTES: usize = 2400;
+const STAGE_HISTORY_TAIL_KEEP: usize = 12;
+const STAGE_COMPLETED_LEASES_KEEP: usize = 4;
+const STAGE_BOOKMARKS_TAIL_KEEP: usize = 8;
+const STAGE_SUPERVISOR_BIN_ENV: &str = "PLAYTIME_STAGE_SUPERVISOR_BIN";
 const DEFAULT_CONTROL_SOCKET: &str = "/tmp/spacewars-control.sock";
 
 const CLOCK_EVENTS: &[&str] = &[
@@ -162,6 +170,18 @@ struct SimLease {
 }
 
 #[derive(Clone, Debug)]
+struct SimStageSession {
+    title: String,
+    scenario: String,
+    max_duration_seconds: f64,
+    sim_tick: u64,
+    /// Independent simulated stage world isolated from live-app mutations (N5).
+    stage_sim: Box<SimSpacewars>,
+    history: Vec<(u64, u64, String)>,
+    bookmarks: BTreeMap<String, (u64, usize)>,
+}
+
+#[derive(Clone, Debug)]
 struct SimSpacewars {
     screen: String,
     scenario: String,
@@ -188,6 +208,7 @@ struct SimSpacewars {
     pause_after: bool,
     next_job_id: u64,
     jobs: Vec<SimJob>,
+    stage_session: Option<SimStageSession>,
 }
 
 impl Default for SimSpacewars {
@@ -217,6 +238,7 @@ impl Default for SimSpacewars {
             schedule_mode: "priority".into(),
             pause_after: false,
             next_job_id: 21,
+            stage_session: None,
             jobs: vec![
                 SimJob {
                     id: 14,
@@ -634,7 +656,11 @@ pub struct SpacewarsWorkspace {
     allow_app_control: bool,
     allow_training_mutations: bool,
     notes_path: PathBuf,
+    stage_supervisor_bin: Option<PathBuf>,
     sim: Option<SimSpacewars>,
+    stage_session: Option<StageSessionProcess>,
+    in_flight_oneshot: Option<StageSessionProcess>,
+    pending_stage_cleanups: Vec<PendingStageCleanup>,
 }
 
 impl SpacewarsWorkspace {
@@ -650,8 +676,21 @@ impl SpacewarsWorkspace {
             allow_app_control,
             allow_training_mutations,
             notes_path,
+            stage_supervisor_bin: None,
             sim,
+            stage_session: None,
+            in_flight_oneshot: None,
+            pending_stage_cleanups: Vec::new(),
         })
+    }
+
+    pub fn with_stage_supervisor_bin(mut self, path: PathBuf) -> Self {
+        self.stage_supervisor_bin = Some(path);
+        self
+    }
+
+    pub fn has_active_stage_session(&self) -> bool {
+        self.stage_session.is_some() || self.sim.as_ref().is_some_and(|s| s.stage_session.is_some())
     }
 
     pub fn binding(&self) -> Value {
@@ -757,8 +796,29 @@ impl SpacewarsWorkspace {
             return;
         }
         let dir = parent.join("tool-images");
-        if fs::create_dir_all(&dir).is_ok() {
-            let _ = write_atomic(&dir.join(format!("{sha256}.{ext}")), bytes);
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let filename = format!("{sha256}.{ext}");
+        // N2: Retain the verified `O_DIRECTORY | O_NOFOLLOW` descriptor across
+        // temporary file creation and atomic rename (zero directory-swap TOCTOU).
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            let Ok(dir_fd) = openat(
+                rustix::fs::CWD,
+                &dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                return;
+            };
+            let dir_file = fs::File::from(dir_fd);
+            let _ = write_atomic_in_dir(&dir_file, &filename, bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = write_atomic(&dir.join(&filename), bytes);
         }
     }
 
@@ -834,6 +894,10 @@ impl SpacewarsWorkspace {
                 .tool_film_play(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "spacewars_stage_session" => {
+                self.tool_stage_session(&request.arguments, deadline, cancel)
+                    .await
+            }
 
             // Mutating app tools (governed by allow_app_control)
             "spacewars_ui_activate"
@@ -903,7 +967,7 @@ impl SpacewarsWorkspace {
         }
     }
 
-    async fn tool_status(&self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
+    async fn tool_status(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
         if let Some(sim) = &self.sim {
             return Ok(json!({
                 "ok": true,
@@ -929,22 +993,22 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let socket_str = socket.to_string_lossy().into_owned();
+        let training_remote = training_remote.clone();
+        let film_dir_str = film_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let program = spacewars_cli.clone();
         let args = vec![
             "--socket".to_owned(),
             socket.display().to_string(),
             "status".to_owned(),
         ];
-        let mut out = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &args, deadline, cancel)
+            .await;
         if let Some(obj) = out.as_object_mut() {
-            obj.insert(
-                "socket".into(),
-                json!(socket.to_string_lossy().into_owned()),
-            );
+            obj.insert("socket".into(), json!(socket_str));
             obj.insert("training_remote".into(), json!(training_remote));
-            obj.insert(
-                "film_dir".into(),
-                json!(film_dir.as_ref().map(|p| p.to_string_lossy().into_owned())),
-            );
+            obj.insert("film_dir".into(), json!(film_dir_str));
             obj.insert(
                 "authority".into(),
                 json!({
@@ -957,7 +1021,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_film_play(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1043,10 +1107,14 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let engine_client = engine_client.clone();
+        let film_dir = film_dir.clone();
 
         if get_schema {
             let cli_args = vec![OsString::from("--film-schema")];
-            return Ok(run_cli_command_os(engine_client, &cli_args, deadline, cancel).await);
+            return Ok(self
+                .run_cli_command_os(&engine_client, &cli_args, deadline, cancel)
+                .await);
         }
 
         let Some(script) = args.get("script") else {
@@ -1094,13 +1162,1757 @@ impl SpacewarsWorkspace {
             argv
         };
 
-        let mut out = run_cli_command_os(engine_client, &cli_args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command_os(&engine_client, &cli_args, deadline, cancel)
+            .await;
         if let Err(cleanup_err) = guard.cleanup_now()
             && let Some(obj) = out.as_object_mut()
         {
             obj.insert("temp_cleanup_error".into(), json!(cleanup_err));
         }
         Ok(out)
+    }
+
+    /// Transfers ownership of `proc` into `self.pending_stage_cleanups` BEFORE
+    /// awaiting supervisor confirmation, so cancelling or dropping the future
+    /// never loses cleanup ownership. Returns `true` if confirmation is still
+    /// pending when `deadline` expires.
+    async fn begin_stage_teardown(
+        &mut self,
+        proc: StageSessionProcess,
+        graceful: bool,
+        deadline: Instant,
+    ) -> bool {
+        let pending = proc.into_pending_cleanup(graceful);
+        self.pending_stage_cleanups.push(pending);
+        self.drain_pending_stage_cleanups(deadline).await;
+        !self.pending_stage_cleanups.is_empty()
+    }
+
+    async fn drain_pending_stage_cleanups(&mut self, deadline: Instant) {
+        // Borrow each cleanup entry in place inside `self.pending_stage_cleanups`
+        // so dropping the future mid-await leaves every unsettled supervisor
+        // handle retained on the workspace.
+        for item in &mut self.pending_stage_cleanups {
+            let _ = item.await_cleaned(deadline).await;
+        }
+        self.pending_stage_cleanups
+            .retain(|item| !item.is_settled());
+    }
+
+    /// Unified pending-cleanup fence (N6): drains any abandoned in-flight
+    /// supervised oneshot AND any previously unsettled supervisor cleanups.
+    /// Returns `Some(error_json)` if any supervisor cleanup remains unresolved.
+    async fn drain_and_gate_pending_stage_cleanups(
+        &mut self,
+        wait_budget: Duration,
+        op: Option<&str>,
+    ) -> Option<Value> {
+        if let Some(stale) = self.in_flight_oneshot.take() {
+            self.pending_stage_cleanups
+                .push(stale.into_pending_cleanup(false));
+        }
+        if !self.pending_stage_cleanups.is_empty() {
+            self.drain_pending_stage_cleanups(Instant::now() + wait_budget)
+                .await;
+            if !self.pending_stage_cleanups.is_empty() {
+                let mut out = json!({
+                    "ok": false,
+                    "cleanup_uncertain": true,
+                    "error": "previous Space Wars supervisor cleanup is still unresolved; cannot launch another process until cleanup completes",
+                });
+                if let Some(op_name) = op {
+                    out["op"] = json!(op_name);
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Executes a one-shot subprocess through `playtime-stage-supervisor` with
+    /// workspace-owned `in_flight_oneshot` / `pending_stage_cleanups` tracking,
+    /// kernel-verified `pidfd` ownership, and `ECHILD` descendant cleanup
+    /// confirmation (B1.4a / B1.5b / B1.6 / N6).
+    async fn run_supervised_oneshot_raw(
+        &mut self,
+        program: &Path,
+        program_args: &[OsString],
+        deadline: Instant,
+        cancel: CancellationToken,
+        detect_overflow: bool,
+    ) -> std::result::Result<
+        (
+            std::result::Result<(), &'static str>,
+            Vec<u8>,
+            String,
+            Option<i32>,
+            bool,
+        ),
+        Value,
+    > {
+        let teardown_deadline = || Instant::now() + Duration::from_secs(3);
+
+        // N6: Gate on ALL pending supervisor cleanups (not just `in_flight_oneshot`).
+        if let Some(blocked) = self
+            .drain_and_gate_pending_stage_cleanups(Duration::from_millis(500), None)
+            .await
+        {
+            return Err(blocked);
+        }
+
+        let (proc, listener) = match StageSessionProcess::launch_sync_args(
+            program,
+            program_args,
+            self.stage_supervisor_bin.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err((error, maybe_cleanup)) => {
+                let mut cleanup_uncertain = false;
+                if let Some(pending) = maybe_cleanup {
+                    self.pending_stage_cleanups.push(*pending);
+                    self.drain_pending_stage_cleanups(teardown_deadline()).await;
+                    cleanup_uncertain = !self.pending_stage_cleanups.is_empty();
+                }
+                let mut out = json!({
+                    "ok": false,
+                    "error": error,
+                });
+                if cleanup_uncertain {
+                    out["cleanup_uncertain"] = json!(true);
+                }
+                return Err(out);
+            }
+        };
+
+        // B1.5b: Store on the workspace BEFORE the first `.await` so dropping
+        // or aborting this future never loses cleanup ownership.
+        self.in_flight_oneshot = Some(proc);
+
+        if let Err(err) = self
+            .in_flight_oneshot
+            .as_mut()
+            .unwrap()
+            .complete_handshake(listener, deadline, cancel.clone())
+            .await
+        {
+            let timed_out = Instant::now() >= deadline && !cancel.is_cancelled();
+            let proc = self.in_flight_oneshot.take().unwrap();
+            let stderr = proc.stderr_tail();
+            let cleanup_uncertain = self
+                .begin_stage_teardown(proc, false, teardown_deadline())
+                .await;
+            let mut out = json!({
+                "ok": false,
+                "timed_out": timed_out,
+                "error": err,
+            });
+            if cleanup_uncertain {
+                out["cleanup_uncertain"] = json!(true);
+            }
+            if !stderr.is_empty() {
+                out["stderr"] = json!(stderr);
+            }
+            return Err(out);
+        }
+
+        // One-shot commands read no stdin; close stdin immediately.
+        self.in_flight_oneshot.as_mut().unwrap().stdin.take();
+
+        // B1: Track process completion via supervisor `Cleaned` events independently
+        // of stdout EOF or capture caps! Closing stdout early or exceeding the
+        // capture cap MUST NOT kill a still-running command before `deadline`.
+        let mut stdout_bytes = Vec::new();
+        let mut stdout_eof = false;
+        let mut overflowed = false;
+        let mut supervisor_done = false;
+        let mut scratch = [0u8; 4096];
+        let read_res: std::result::Result<(), &'static str> = loop {
+            if supervisor_done {
+                break Ok(());
+            }
+            let proc = self.in_flight_oneshot.as_mut().unwrap();
+            let control_reader = &mut proc.control_reader;
+            let stdout_inner = &mut proc.stdout.inner;
+            enum OneShotPoll {
+                Event(SupervisorEvent),
+                Stdout(std::io::Result<usize>),
+            }
+            let poll_out = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break Err("cancelled"),
+                _ = tokio::time::sleep_until(deadline) => break Err("timed_out"),
+                ev = async {
+                    match control_reader.as_mut() {
+                        Some(reader) => read_supervisor_event(reader).await,
+                        None => SupervisorEvent::Disconnected,
+                    }
+                } => OneShotPoll::Event(ev),
+                res = stdout_inner.read(&mut scratch), if !stdout_eof => OneShotPoll::Stdout(res),
+            };
+            match poll_out {
+                OneShotPoll::Event(ev) => match ev {
+                    SupervisorEvent::Cleaned {
+                        confirmed,
+                        exit_code,
+                        ..
+                    } => {
+                        proc.supervisor_cleaned = Some(confirmed);
+                        if exit_code.is_some() {
+                            proc.leader_exit_code = exit_code;
+                        }
+                        supervisor_done = true;
+                    }
+                    SupervisorEvent::Ready => {
+                        proc.saw_ready = true;
+                    }
+                    SupervisorEvent::SpawnError(_)
+                    | SupervisorEvent::Disconnected
+                    | SupervisorEvent::Malformed(_) => {
+                        supervisor_done = true;
+                    }
+                },
+                OneShotPoll::Stdout(res) => match res {
+                    Ok(0) => {
+                        stdout_eof = true;
+                    }
+                    Ok(n) => {
+                        if detect_overflow {
+                            let want = (MAX_STDOUT_BYTES + 1).saturating_sub(stdout_bytes.len());
+                            stdout_bytes.extend_from_slice(&scratch[..n.min(want)]);
+                            if stdout_bytes.len() > MAX_STDOUT_BYTES {
+                                overflowed = true;
+                                break Ok(());
+                            }
+                        } else if stdout_bytes.len() < MAX_STDOUT_BYTES {
+                            let want = MAX_STDOUT_BYTES - stdout_bytes.len();
+                            stdout_bytes.extend_from_slice(&scratch[..n.min(want)]);
+                        }
+                    }
+                    Err(_) => break Err("io_error"),
+                },
+            }
+        };
+
+        // If supervisor reported completion before all buffered stdout pipe bytes
+        // were read, perform a bounded final stdout drain so nothing is truncated.
+        if read_res.is_ok() && !overflowed && !stdout_eof {
+            let drain_deadline = Instant::now() + Duration::from_millis(150);
+            loop {
+                let rem = drain_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let proc = self.in_flight_oneshot.as_mut().unwrap();
+                match tokio::time::timeout(rem, proc.stdout.inner.read(&mut scratch)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        if detect_overflow {
+                            let want = (MAX_STDOUT_BYTES + 1).saturating_sub(stdout_bytes.len());
+                            stdout_bytes.extend_from_slice(&scratch[..n.min(want)]);
+                            if stdout_bytes.len() > MAX_STDOUT_BYTES {
+                                overflowed = true;
+                                break;
+                            }
+                        } else if stdout_bytes.len() < MAX_STDOUT_BYTES {
+                            let want = MAX_STDOUT_BYTES - stdout_bytes.len();
+                            stdout_bytes.extend_from_slice(&scratch[..n.min(want)]);
+                        }
+                    }
+                }
+            }
+        }
+
+        let proc = self.in_flight_oneshot.take().unwrap();
+        let stderr_buf_arc = Arc::clone(&proc.stderr_buf);
+
+        // Transfer into `self.pending_stage_cleanups` BEFORE awaiting cleanup
+        // confirmation so dropping the future mid-cleanup retains the handle!
+        let idx = self.pending_stage_cleanups.len();
+        self.pending_stage_cleanups
+            .push(proc.into_pending_cleanup(read_res.is_ok() && !overflowed));
+        let settled = self.pending_stage_cleanups[idx]
+            .await_cleaned(teardown_deadline())
+            .await;
+        let child_exit_code = self.pending_stage_cleanups[idx].leader_exit_code;
+        self.pending_stage_cleanups
+            .retain(|item| !item.is_settled());
+
+        // Read stderr AFTER `await_cleaned()` finishes its bounded stderr-task drain
+        // so late diagnostics written after stdout closed are never lost (B1).
+        let stderr_tail = {
+            let guard = stderr_buf_arc.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&guard).trim().to_owned()
+        };
+
+        Ok((
+            read_res,
+            stdout_bytes,
+            stderr_tail,
+            child_exit_code,
+            settled,
+        ))
+    }
+
+    /// Runs a one-shot stage schema helper (`engine-client --stage-session-schema`)
+    /// through the dedicated `playtime-stage-supervisor` with strict UTF-8,
+    /// overflow detection, and JSON-object validation (B1.5b/B1.6/N3/N6).
+    async fn run_supervised_oneshot(
+        &mut self,
+        program: &Path,
+        program_args: &[OsString],
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Value {
+        let (read_res, stdout_bytes, stderr_tail, child_exit_code, settled) = match self
+            .run_supervised_oneshot_raw(program, program_args, deadline, cancel, true)
+            .await
+        {
+            Ok(tuple) => tuple,
+            Err(err_json) => return err_json,
+        };
+        let overflowed = read_res.is_ok() && stdout_bytes.len() > MAX_STDOUT_BYTES;
+
+        match read_res {
+            Err("cancelled") => {
+                let mut out = json!({
+                    "ok": false,
+                    "timed_out": false,
+                    "error": "stage schema query cancelled",
+                });
+                if !settled {
+                    out["cleanup_uncertain"] = json!(true);
+                }
+                if !stderr_tail.is_empty() {
+                    out["stderr"] = json!(stderr_tail);
+                }
+                out
+            }
+            Err("timed_out") => {
+                let mut out = json!({
+                    "ok": false,
+                    "timed_out": true,
+                    "error": format!("{} timed out", program.display()),
+                });
+                if !settled {
+                    out["cleanup_uncertain"] = json!(true);
+                }
+                if !stderr_tail.is_empty() {
+                    out["stderr"] = json!(stderr_tail);
+                }
+                out
+            }
+            Err(_) => {
+                let mut out = json!({
+                    "ok": false,
+                    "error": format!("failed reading stdout from {}", program.display()),
+                });
+                if !settled {
+                    out["cleanup_uncertain"] = json!(true);
+                }
+                if !stderr_tail.is_empty() {
+                    out["stderr"] = json!(stderr_tail);
+                }
+                out
+            }
+            Ok(()) if overflowed => {
+                let mut out = json!({
+                    "ok": false,
+                    "error": format!(
+                        "{} schema output exceeded {} byte limit",
+                        program.display(),
+                        MAX_STDOUT_BYTES
+                    ),
+                });
+                if !settled {
+                    out["cleanup_uncertain"] = json!(true);
+                }
+                if !stderr_tail.is_empty() {
+                    out["stderr"] = json!(stderr_tail);
+                }
+                out
+            }
+            Ok(()) => {
+                let ok_exit = child_exit_code == Some(0);
+                if ok_exit {
+                    let stdout_str = match String::from_utf8(stdout_bytes) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let mut out = json!({
+                                "ok": false,
+                                "exit_code": 0,
+                                "error": format!(
+                                    "{} emitted non-UTF-8 schema output: {e}",
+                                    program.display()
+                                ),
+                            });
+                            if !settled {
+                                out["cleanup_uncertain"] = json!(true);
+                            }
+                            return out;
+                        }
+                    };
+                    match serde_json::from_str::<Value>(stdout_str.trim()) {
+                        Ok(parsed) if parsed.is_object() => {
+                            let mut out = json!({
+                                "ok": true,
+                                "exit_code": 0,
+                                "data": parsed,
+                            });
+                            if !settled {
+                                out["cleanup_uncertain"] = json!(true);
+                            }
+                            out
+                        }
+                        Ok(_) => {
+                            let mut out = json!({
+                                "ok": false,
+                                "exit_code": 0,
+                                "error": format!("{} schema output must be a JSON object", program.display()),
+                            });
+                            if !settled {
+                                out["cleanup_uncertain"] = json!(true);
+                            }
+                            out
+                        }
+                        Err(e) => {
+                            let mut out = json!({
+                                "ok": false,
+                                "exit_code": 0,
+                                "error": format!("{} emitted invalid schema JSON: {e}", program.display()),
+                            });
+                            if !settled {
+                                out["cleanup_uncertain"] = json!(true);
+                            }
+                            out
+                        }
+                    }
+                } else {
+                    let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+                    let err_msg = if !stderr_tail.is_empty() {
+                        stderr_tail.clone()
+                    } else if !stdout_str.is_empty() {
+                        stdout_str
+                    } else {
+                        format!(
+                            "{} exited with status {:?}",
+                            program.display(),
+                            child_exit_code
+                        )
+                    };
+                    let mut out = json!({
+                        "ok": false,
+                        "exit_code": child_exit_code,
+                        "error": err_msg,
+                    });
+                    if !settled {
+                        out["cleanup_uncertain"] = json!(true);
+                    }
+                    out
+                }
+            }
+        }
+    }
+
+    async fn run_cli_command(
+        &mut self,
+        program: &Path,
+        args: &[String],
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Value {
+        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.run_cli_command_os(program, &os_args, deadline, cancel)
+            .await
+    }
+
+    /// Executes a generic Space Wars CLI command (`spacewars-cli`, `engine-agent`,
+    /// `engine-client --film*`). On Linux, runs through the dedicated
+    /// `playtime-stage-supervisor` so timeouts, cancellations, dropped futures,
+    /// and grandchildren ignoring `SIGTERM` all receive identical `PR_SET_CHILD_SUBREAPER`
+    /// + kernel-verified `pidfd` + `ECHILD` cleanup confirmation (B1.4a).
+    async fn run_cli_command_os(
+        &mut self,
+        program: &Path,
+        args: &[OsString],
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Value {
+        #[cfg(target_os = "linux")]
+        {
+            let soft_deadline = deadline
+                .checked_sub(Duration::from_secs(10))
+                .filter(|d| *d > Instant::now() + Duration::from_secs(1))
+                .unwrap_or(deadline);
+            let (read_res, stdout_bytes, stderr_str, child_exit_code, settled) = match self
+                .run_supervised_oneshot_raw(program, args, soft_deadline, cancel, false)
+                .await
+            {
+                Ok(tuple) => tuple,
+                Err(err_json) => return err_json,
+            };
+            let cleanup_uncertain = !settled;
+            let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+            match read_res {
+                Err("cancelled") => {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ok".into(), json!(false));
+                    obj.insert("timed_out".into(), json!(false));
+                    obj.insert("error".into(), json!("command cancelled"));
+                    if cleanup_uncertain {
+                        obj.insert("cleanup_uncertain".into(), json!(true));
+                    }
+                    if !stderr_str.is_empty() {
+                        obj.insert("stderr".into(), json!(stderr_str));
+                    }
+                    Value::Object(obj)
+                }
+                Err("timed_out") => {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ok".into(), json!(false));
+                    obj.insert("timed_out".into(), json!(true));
+                    obj.insert("error".into(), json!("command timed out"));
+                    if cleanup_uncertain {
+                        obj.insert("cleanup_uncertain".into(), json!(true));
+                    }
+                    if !stderr_str.is_empty() {
+                        obj.insert("stderr".into(), json!(stderr_str));
+                    }
+                    Value::Object(obj)
+                }
+                Err(_) => {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ok".into(), json!(false));
+                    obj.insert("timed_out".into(), json!(false));
+                    obj.insert(
+                        "error".into(),
+                        json!(format!("failed reading stdout from {}", program.display())),
+                    );
+                    if cleanup_uncertain {
+                        obj.insert("cleanup_uncertain".into(), json!(true));
+                    }
+                    if !stderr_str.is_empty() {
+                        obj.insert("stderr".into(), json!(stderr_str));
+                    }
+                    Value::Object(obj)
+                }
+                Ok(()) => format_cli_exit_response(
+                    program,
+                    child_exit_code,
+                    stdout_str,
+                    stderr_str,
+                    cleanup_uncertain,
+                ),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            run_cli_command_os_non_linux(program, args, deadline, cancel).await
+        }
+    }
+
+    async fn tool_stage_session(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let get_schema = args
+            .get("get_schema")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let no_narration = args
+            .get("no_narration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if self.sim.is_some() {
+            return self.tool_stage_session_sim(args, get_schema);
+        }
+
+        let SpacewarsTarget::Live {
+            engine_client,
+            film_dir,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+        let engine_client = engine_client.clone();
+        let film_dir = film_dir.clone();
+
+        if get_schema {
+            let cli_args = vec![OsString::from("--stage-session-schema")];
+            let mut out = self
+                .run_supervised_oneshot(&engine_client, &cli_args, deadline, cancel)
+                .await;
+            annotate_stage_schema_or_capability(&mut out);
+            return Ok(Outcome::Tool(out));
+        }
+
+        let Some(request) = args.get("request").filter(|v| v.is_object()) else {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": "spacewars_stage_session requires `request` unless get_schema=true",
+            })));
+        };
+        let Some(req_obj) = request.as_object() else {
+            unreachable!();
+        };
+        let Some(op) = req_obj.get("op").and_then(Value::as_str) else {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "error": "spacewars_stage_session request requires string field `op`",
+            })));
+        };
+
+        // Defense-in-depth host path containment, correlation ownership, and
+        // empty-op strictness (mirrors validation.rs).
+        if req_obj.contains_key("request_id") {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "op": op,
+                "error": "spacewars_stage_session request_id is managed internally by Playtime",
+            })));
+        }
+        if op == "start" && req_obj.contains_key("snapshot_dir") {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "op": op,
+                "error": "spacewars_stage_session start does not accept host `snapshot_dir`",
+            })));
+        }
+        if matches!(op, "close" | "state" | "snapshot") && req_obj.len() > 1 {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "op": op,
+                "error": format!("spacewars_stage_session op {op:?} does not accept additional fields"),
+            })));
+        }
+        if op == "finish" {
+            for forbidden in ["output", "film_dir", "save_script", "overwrite"] {
+                if req_obj.contains_key(forbidden) {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "op": op,
+                        "error": format!(
+                            "spacewars_stage_session finish does not accept `{forbidden}`; output is managed inside Playtime's configured film directory"
+                        ),
+                    })));
+                }
+            }
+            if film_dir.is_none() {
+                return Ok(Outcome::Tool(json!({
+                    "ok": false,
+                    "op": op,
+                    "error": "film_dir is not configured; pass --spacewars-film-dir <DIR> or set SPACEWARS_FILM_DIR (outside any Git repository)",
+                })));
+            }
+        }
+
+        let teardown_deadline = || Instant::now() + Duration::from_secs(3);
+
+        match op {
+            "start" => {
+                if let Some(blocked) = self
+                    .drain_and_gate_pending_stage_cleanups(
+                        Duration::from_millis(500),
+                        Some("start"),
+                    )
+                    .await
+                {
+                    return Ok(Outcome::Tool(blocked));
+                }
+                if let Some(existing) = self.stage_session.as_mut() {
+                    if existing.is_poisoned_or_dead() {
+                        let old_proc = self.stage_session.take().unwrap();
+                        if self
+                            .begin_stage_teardown(old_proc, false, teardown_deadline())
+                            .await
+                        {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "op": "start",
+                                "cleanup_uncertain": true,
+                                "error": "previous stage session cleanup is still unresolved; cannot start a new session",
+                            })));
+                        }
+                    } else {
+                        return Ok(Outcome::Tool(json!({
+                            "ok": false,
+                            "op": "start",
+                            "error": "a stage session is already active; call op='rewind' or op='close' before starting another",
+                        })));
+                    }
+                }
+                // B1.5: Launch supervisor synchronously via `std::process::Command`
+                // and register ownership BEFORE the first `.await`, so pipe
+                // registration errors, cancellation, or future drop never lose
+                // cleanup ownership.
+                let (proc, listener) = match StageSessionProcess::launch_sync(
+                    &engine_client,
+                    self.stage_supervisor_bin.as_deref(),
+                    film_dir.as_deref(),
+                    no_narration,
+                ) {
+                    Ok(pair) => pair,
+                    Err((error, maybe_cleanup)) => {
+                        let cleanup_uncertain = if let Some(pending) = maybe_cleanup {
+                            self.pending_stage_cleanups.push(*pending);
+                            self.drain_pending_stage_cleanups(teardown_deadline()).await;
+                            !self.pending_stage_cleanups.is_empty()
+                        } else {
+                            false
+                        };
+                        let mut out = json!({
+                            "ok": false,
+                            "op": "start",
+                            "error": error,
+                        });
+                        if cleanup_uncertain {
+                            out["cleanup_uncertain"] = json!(true);
+                        }
+                        compact_stage_session_response(&mut out);
+                        return Ok(Outcome::Tool(out));
+                    }
+                };
+                self.stage_session = Some(proc);
+                if let Err(handshake_err) = self
+                    .stage_session
+                    .as_mut()
+                    .unwrap()
+                    .complete_handshake(listener, deadline, cancel.clone())
+                    .await
+                {
+                    let proc = self.stage_session.take().unwrap();
+                    let stderr = proc.stderr_tail();
+                    let cleanup_uncertain = self
+                        .begin_stage_teardown(proc, false, teardown_deadline())
+                        .await;
+                    let mut out = json!({
+                        "ok": false,
+                        "op": "start",
+                        "session_closed": !cleanup_uncertain,
+                        "error": handshake_err,
+                    });
+                    if cleanup_uncertain {
+                        out["cleanup_uncertain"] = json!(true);
+                    }
+                    if !stderr.is_empty() {
+                        out["stderr"] = json!(stderr);
+                    }
+                    compact_stage_session_response(&mut out);
+                    return Ok(Outcome::Tool(out));
+                }
+                let exchange_res = self
+                    .stage_session
+                    .as_mut()
+                    .unwrap()
+                    .exchange("start", request, deadline, cancel)
+                    .await;
+                match exchange_res {
+                    Ok(mut resp) => {
+                        let started_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                        if started_ok {
+                            if let Some(obj) = resp.as_object_mut() {
+                                obj.insert("source".into(), json!("live"));
+                            }
+                            let attached = {
+                                let proc = self.stage_session.as_ref().unwrap();
+                                self.attach_stage_snapshot(&mut resp, proc)
+                            };
+                            compact_stage_session_response(&mut resp);
+                            Ok(match attached {
+                                Some(img) => Outcome::ToolWithImages {
+                                    result: resp,
+                                    images: vec![img],
+                                },
+                                None => Outcome::Tool(resp),
+                            })
+                        } else {
+                            let proc = self.stage_session.take().unwrap();
+                            let cleanup_uncertain = self
+                                .begin_stage_teardown(proc, false, teardown_deadline())
+                                .await;
+                            if let Some(obj) = resp.as_object_mut() {
+                                obj.insert("source".into(), json!("live"));
+                                if cleanup_uncertain {
+                                    obj.insert("cleanup_uncertain".into(), json!(true));
+                                }
+                            }
+                            compact_stage_session_response(&mut resp);
+                            Ok(Outcome::Tool(resp))
+                        }
+                    }
+                    Err(err) => {
+                        let proc = self.stage_session.take().unwrap();
+                        let stderr = proc.stderr_tail();
+                        let cleanup_uncertain = self
+                            .begin_stage_teardown(proc, false, teardown_deadline())
+                            .await;
+                        let mut out = err.into_json("start", stderr, cleanup_uncertain);
+                        compact_stage_session_response(&mut out);
+                        Ok(Outcome::Tool(out))
+                    }
+                }
+            }
+            "close" => {
+                if self.stage_session.is_none() {
+                    if let Some(mut blocked) = self
+                        .drain_and_gate_pending_stage_cleanups(
+                            Duration::from_millis(500),
+                            Some("close"),
+                        )
+                        .await
+                    {
+                        if let Some(obj) = blocked.as_object_mut() {
+                            obj.insert("schema_version".into(), json!(1));
+                            obj.insert("source".into(), json!("live"));
+                            obj.insert("session_closed".into(), json!(false));
+                        }
+                        return Ok(Outcome::Tool(blocked));
+                    }
+                    return Ok(Outcome::Tool(json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "op": "close",
+                        "source": "live",
+                        "note": "no active stage session",
+                    })));
+                }
+                if self.stage_session.as_mut().unwrap().is_poisoned_or_dead() {
+                    let proc = self.stage_session.take().unwrap();
+                    let stderr = proc.stderr_tail();
+                    let cleanup_uncertain = self
+                        .begin_stage_teardown(proc, false, teardown_deadline())
+                        .await;
+                    let mut out = json!({
+                        "schema_version": 1,
+                        "ok": !cleanup_uncertain,
+                        "op": "close",
+                        "source": "live",
+                        "session_closed": !cleanup_uncertain,
+                        "note": "stage session was already exited or poisoned; cleaned up via supervisor",
+                    });
+                    if cleanup_uncertain {
+                        out["cleanup_uncertain"] = json!(true);
+                        out["error"] = json!("stage session supervisor cleanup is unconfirmed");
+                    }
+                    if !stderr.is_empty() {
+                        out["stderr"] = json!(stderr);
+                    }
+                    compact_stage_session_response(&mut out);
+                    return Ok(Outcome::Tool(out));
+                }
+                // Borrow first so a recoverable rejection (`ok: false`) keeps the
+                // active session alive rather than destroying the unsaved take.
+                let reply = self
+                    .stage_session
+                    .as_mut()
+                    .unwrap()
+                    .exchange("close", request, deadline, cancel)
+                    .await;
+                match reply {
+                    Ok(mut resp) => {
+                        let closed_ok = resp.get("ok").and_then(Value::as_bool) == Some(true);
+                        if closed_ok {
+                            let proc = self.stage_session.take().unwrap();
+                            let cleanup_uncertain = self
+                                .begin_stage_teardown(proc, true, teardown_deadline())
+                                .await;
+                            if let Some(obj) = resp.as_object_mut() {
+                                obj.insert("source".into(), json!("live"));
+                                if cleanup_uncertain {
+                                    obj.insert("ok".into(), json!(false));
+                                    obj.insert("cleanup_uncertain".into(), json!(true));
+                                    obj.insert(
+                                        "error".into(),
+                                        json!(
+                                            "stage session close replied ok, but supervisor descendant teardown is unconfirmed"
+                                        ),
+                                    );
+                                }
+                            }
+                        } else if let Some(obj) = resp.as_object_mut() {
+                            obj.insert("source".into(), json!("live"));
+                        }
+                        compact_stage_session_response(&mut resp);
+                        Ok(Outcome::Tool(resp))
+                    }
+                    Err(err) => {
+                        let proc = self.stage_session.take().unwrap();
+                        let stderr = proc.stderr_tail();
+                        let cleanup_uncertain = self
+                            .begin_stage_teardown(proc, false, teardown_deadline())
+                            .await;
+                        let mut out = err.into_json("close", stderr, cleanup_uncertain);
+                        compact_stage_session_response(&mut out);
+                        Ok(Outcome::Tool(out))
+                    }
+                }
+            }
+            _ => {
+                if self.stage_session.is_none() {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "op": op,
+                        "error": "no active stage session; call spacewars_stage_session with op='start' first",
+                    })));
+                }
+                if self.stage_session.as_mut().unwrap().is_poisoned_or_dead() {
+                    let proc = self.stage_session.take().unwrap();
+                    let stderr = proc.stderr_tail();
+                    let cleanup_uncertain = self
+                        .begin_stage_teardown(proc, false, teardown_deadline())
+                        .await;
+                    let mut out = json!({
+                        "ok": false,
+                        "op": op,
+                        "session_closed": true,
+                        "error": "stage session exited unexpectedly or was poisoned by an earlier interrupted call; call op='start' to begin a new session",
+                    });
+                    if cleanup_uncertain {
+                        out["cleanup_uncertain"] = json!(true);
+                    }
+                    if !stderr.is_empty() {
+                        out["stderr"] = json!(stderr);
+                    }
+                    compact_stage_session_response(&mut out);
+                    return Ok(Outcome::Tool(out));
+                }
+                let exchange_res = self
+                    .stage_session
+                    .as_mut()
+                    .unwrap()
+                    .exchange(op, request, deadline, cancel)
+                    .await;
+                match exchange_res {
+                    Ok(mut resp) => {
+                        if let Some(obj) = resp.as_object_mut() {
+                            obj.insert("source".into(), json!("live"));
+                        }
+                        let attached = {
+                            let proc = self.stage_session.as_ref().unwrap();
+                            self.attach_stage_snapshot(&mut resp, proc)
+                        };
+                        compact_stage_session_response(&mut resp);
+                        Ok(match attached {
+                            Some(img) => Outcome::ToolWithImages {
+                                result: resp,
+                                images: vec![img],
+                            },
+                            None => Outcome::Tool(resp),
+                        })
+                    }
+                    Err(err) => {
+                        let proc = self.stage_session.take().unwrap();
+                        let stderr = proc.stderr_tail();
+                        let cleanup_uncertain = self
+                            .begin_stage_teardown(proc, false, teardown_deadline())
+                            .await;
+                        let mut out = err.into_json(op, stderr, cleanup_uncertain);
+                        compact_stage_session_response(&mut out);
+                        Ok(Outcome::Tool(out))
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_stage_snapshot(
+        &self,
+        resp: &mut Value,
+        proc: &StageSessionProcess,
+    ) -> Option<ImageAttachment> {
+        // N2: Never trust engine-supplied `snapshot_image` metadata; only
+        // Playtime inserts `snapshot_image` after local verification.
+        if let Some(obj) = resp.as_object_mut() {
+            obj.remove("snapshot_image");
+        }
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let path_str = resp
+            .get("snapshot_path")
+            .and_then(Value::as_str)?
+            .to_owned();
+        let file = match proc.open_snapshot_file(Path::new(&path_str)) {
+            Ok(f) => f,
+            Err(error) => {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("snapshot_attach_error".into(), json!(error));
+                }
+                return None;
+            }
+        };
+        let mut png = Vec::new();
+        if let Err(error) = file
+            .take((MAX_STAGE_SNAPSHOT_PNG_BYTES + 1) as u64)
+            .read_to_end(&mut png)
+        {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "snapshot_attach_error".into(),
+                    json!(format!("failed reading snapshot {path_str}: {error}")),
+                );
+            }
+            return None;
+        }
+        if png.is_empty() || png.len() > MAX_STAGE_SNAPSHOT_PNG_BYTES {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "snapshot_attach_error".into(),
+                    json!(format!(
+                        "snapshot size {} bytes out of range (1..={MAX_STAGE_SNAPSHOT_PNG_BYTES})",
+                        png.len()
+                    )),
+                );
+            }
+            return None;
+        }
+        let (w, h) = match decode_validated_png_dimensions(&png) {
+            Ok(dims) => dims,
+            Err(error) => {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("snapshot_attach_error".into(), json!(error));
+                }
+                return None;
+            }
+        };
+        let tick = resp.get("sim_tick").and_then(Value::as_u64);
+        let secs = resp.get("sim_seconds").and_then(Value::as_f64);
+        let label = match (tick, secs) {
+            (Some(t), Some(s)) => format!("Space Wars stage snapshot (tick {t}, {s:.2}s)"),
+            (Some(t), None) => format!("Space Wars stage snapshot (tick {t})"),
+            _ => "Space Wars stage snapshot".into(),
+        };
+        let img =
+            match ImageAttachment::from_bytes("image/png", &png, Some(w), Some(h), Some(label)) {
+                Ok(img) => img,
+                Err(error) => {
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("snapshot_attach_error".into(), json!(error.0));
+                    }
+                    return None;
+                }
+            };
+        self.save_tool_image(&img.sha256, "png", &png);
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert(
+                "snapshot_image".into(),
+                json!({
+                    "width": w,
+                    "height": h,
+                    "bytes": png.len(),
+                    "sha256": img.sha256,
+                }),
+            );
+        }
+        Some(img)
+    }
+
+    fn tool_stage_session_sim(&mut self, args: &Value, get_schema: bool) -> Result<Outcome> {
+        if get_schema {
+            return Ok(Outcome::Tool(json!({
+                "ok": true,
+                "source": "simulated",
+                "authoritative": false,
+                "note": "Simulated summary only; run live against `engine-client --stage-session-schema` for the authoritative protocol guide.",
+                "data": {
+                    "schema_version": 1,
+                    "ops": ["start", "cue", "step", "snapshot", "state", "bookmark", "rewind", "finish", "close"],
+                    "playtime_constraints": stage_session_playtime_constraints(),
+                }
+            })));
+        }
+        let Some(request) = args.get("request").filter(|v| v.is_object()) else {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "source": "simulated",
+                "error": "spacewars_stage_session requires `request` unless get_schema=true",
+            })));
+        };
+        let Some(req_obj) = request.as_object() else {
+            unreachable!();
+        };
+        let Some(op) = req_obj.get("op").and_then(Value::as_str) else {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "source": "simulated",
+                "error": "spacewars_stage_session request requires string field `op`",
+            })));
+        };
+        if matches!(op, "close" | "state" | "snapshot") && req_obj.len() > 1 {
+            return Ok(Outcome::Tool(json!({
+                "schema_version": 1,
+                "ok": false,
+                "op": op,
+                "source": "simulated",
+                "error": format!("spacewars_stage_session op {op:?} does not accept additional fields"),
+            })));
+        }
+
+        let want_snapshot = op == "snapshot"
+            || request
+                .get("snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let sim = self.sim.as_mut().unwrap();
+
+        let (mut resp, should_attach_img) = match op {
+            "start" => {
+                if sim.stage_session.is_some() {
+                    return Ok(Outcome::Tool(json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "op": "start",
+                        "source": "simulated",
+                        "error": "a stage session is already active; call op='rewind' or op='close' before starting another",
+                    })));
+                }
+                let title = request
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Stage Play")
+                    .to_owned();
+                let scenario = request
+                    .get("scenario")
+                    .and_then(Value::as_str)
+                    .unwrap_or("clock")
+                    .to_owned();
+                let max_duration_seconds = request
+                    .get("max_duration_seconds")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(180.0)
+                    .clamp(1.0, 180.0);
+                let mut stage_sim = Box::new(SimSpacewars {
+                    screen: "gameplay".into(),
+                    scenario: scenario.clone(),
+                    sim_tick: 0,
+                    frame_id: 0,
+                    clock_lifecycle: "idle".into(),
+                    clock_event: None,
+                    clock_phase: None,
+                    ..SimSpacewars::default()
+                });
+                let scene = stage_sim.scene_state_json();
+                stage_sim.stage_session = None;
+                sim.stage_session = Some(SimStageSession {
+                    title,
+                    scenario,
+                    max_duration_seconds,
+                    sim_tick: 0,
+                    stage_sim,
+                    history: Vec::new(),
+                    bookmarks: BTreeMap::new(),
+                });
+                (
+                    json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "op": "start",
+                        "source": "simulated",
+                        "authoritative": false,
+                        "sim_tick": 0,
+                        "sim_seconds": 0.0,
+                        "history_len": 0,
+                        "bookmarks": [],
+                        "scene": scene,
+                    }),
+                    want_snapshot,
+                )
+            }
+            "close" => {
+                sim.stage_session = None;
+                return Ok(Outcome::Tool(json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "op": "close",
+                    "source": "simulated",
+                })));
+            }
+            _ => {
+                let Some(sess) = sim.stage_session.as_mut() else {
+                    return Ok(Outcome::Tool(json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "op": op,
+                        "source": "simulated",
+                        "error": "no active stage session; call op='start' first",
+                    })));
+                };
+                match op {
+                    "cue" => {
+                        let single_beat = request.get("beat").filter(|v| !v.is_null());
+                        let beats_arr = request.get("beats").and_then(Value::as_array);
+                        if request.get("beats").is_some()
+                            && !request.get("beats").is_some_and(Value::is_null)
+                            && beats_arr.is_none()
+                        {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "cue",
+                                "source": "simulated",
+                                "error": "cue `beats` must be an array of beat objects",
+                            })));
+                        }
+                        if single_beat.is_some() && beats_arr.is_some_and(|a| !a.is_empty()) {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "cue",
+                                "source": "simulated",
+                                "error": "cue cannot set both `beat` and `beats`",
+                            })));
+                        }
+                        let mut beats: Vec<&Value> = Vec::new();
+                        if let Some(b) = single_beat {
+                            beats.push(b);
+                        } else if let Some(arr) = beats_arr {
+                            beats.extend(arr.iter());
+                        }
+                        if beats.is_empty() || beats.len() > 32 {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "cue",
+                                "source": "simulated",
+                                "error": "cue requires `beat` or `beats` with 1..=32 entries",
+                            })));
+                        }
+                        // N5: validate engine StageBeat discriminator (`"type"`) and
+                        // mirror timing advance for `hold` beats.
+                        let mut planned: Vec<(u64, String)> = Vec::with_capacity(beats.len());
+                        for beat in &beats {
+                            let Some(obj) = beat.as_object() else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "cue",
+                                    "source": "simulated",
+                                    "error": "each cue beat must be a JSON object with string `type`",
+                                })));
+                            };
+                            let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "cue",
+                                    "source": "simulated",
+                                    "error": "each cue beat requires string discriminator `type` (e.g. 'hold', 'caption', 'direct', 'say', 'trigger')",
+                                })));
+                            };
+                            if !matches!(
+                                kind,
+                                "caption"
+                                    | "trigger"
+                                    | "direct"
+                                    | "say"
+                                    | "clear"
+                                    | "brain"
+                                    | "wait"
+                                    | "hold"
+                                    | "parallel"
+                            ) {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "cue",
+                                    "source": "simulated",
+                                    "error": format!("unsupported StageBeat type {kind:?}"),
+                                })));
+                            }
+                            let delta = if kind == "hold" {
+                                let Some(secs) = obj
+                                    .get("seconds")
+                                    .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 180.0)
+                                else {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "cue",
+                                        "source": "simulated",
+                                        "error": "hold beat requires finite `seconds` in (0.0, 180.0]",
+                                    })));
+                                };
+                                (secs * 60.0).round().max(1.0) as u64
+                            } else {
+                                0
+                            };
+                            planned.push((delta, kind.to_owned()));
+                        }
+                        let max_stage_ticks =
+                            (sess.max_duration_seconds * 60.0).round().max(1.0) as u64;
+                        let total_delta: u64 = planned
+                            .iter()
+                            .fold(0u64, |acc, (d, _)| acc.saturating_add(*d));
+                        if sess.sim_tick.saturating_add(total_delta) > max_stage_ticks {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "cue",
+                                "source": "simulated",
+                                "error": format!(
+                                    "cue batch would advance to tick {} exceeding max_duration_seconds ({:.2}s / {} ticks)",
+                                    sess.sim_tick.saturating_add(total_delta),
+                                    sess.max_duration_seconds,
+                                    max_stage_ticks
+                                ),
+                            })));
+                        }
+                        for (idx, (delta, kind)) in planned.into_iter().enumerate() {
+                            let s0 = sess.sim_tick;
+                            sess.sim_tick = sess.sim_tick.saturating_add(delta);
+                            sess.stage_sim.sim_tick = sess.sim_tick;
+                            sess.stage_sim.frame_id = sess.sim_tick;
+                            sess.history
+                                .push((s0, sess.sim_tick, format!("cue:{kind}#{idx}")));
+                        }
+                        (
+                            json!({
+                                "schema_version": 1,
+                                "ok": true,
+                                "op": "cue",
+                                "source": "simulated",
+                                "sim_tick": sess.sim_tick,
+                                "sim_seconds": sess.sim_tick as f64 / 60.0,
+                                "history_len": sess.history.len(),
+                            }),
+                            want_snapshot,
+                        )
+                    }
+                    "step" => {
+                        let has_ticks = request.get("ticks").is_some_and(|v| !v.is_null());
+                        let has_seconds = request.get("seconds").is_some_and(|v| !v.is_null());
+                        let has_until = request.get("until").is_some_and(|v| !v.is_null());
+                        if request.get("until").is_some_and(Value::is_null) {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "step",
+                                "source": "simulated",
+                                "error": "step `until` must be a condition object, not null",
+                            })));
+                        }
+                        let modes = usize::from(has_ticks)
+                            + usize::from(has_seconds)
+                            + usize::from(has_until);
+                        if modes != 1 {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "step",
+                                "source": "simulated",
+                                "error": "step requires exactly one of `ticks`, `seconds`, or `until`",
+                            })));
+                        }
+                        if let Some(to) = request.get("timeout_seconds") {
+                            if !has_until {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": "step `timeout_seconds` is only valid with `until`",
+                                })));
+                            }
+                            if !to
+                                .as_f64()
+                                .is_some_and(|v| v.is_finite() && (0.05..=180.0).contains(&v))
+                            {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": "step `timeout_seconds` must be finite and in 0.05..=180.0",
+                                })));
+                            }
+                        }
+                        if has_until && !request["until"].is_object() {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "step",
+                                "source": "simulated",
+                                "error": "step `until` must be a JSON object",
+                            })));
+                        }
+                        let max_stage_ticks =
+                            (sess.max_duration_seconds * 60.0).round().max(1.0) as u64;
+                        let remaining_stage_ticks = max_stage_ticks.saturating_sub(sess.sim_tick);
+                        let delta = if let Some(t) = request.get("ticks") {
+                            let Some(ticks) = t.as_u64().filter(|&v| (1..=10_800).contains(&v))
+                            else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": "step `ticks` must be an integer in 1..=10800",
+                                })));
+                            };
+                            if ticks > remaining_stage_ticks {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": format!(
+                                        "step of {ticks} ticks exceeds remaining stage duration ({remaining_stage_ticks} ticks left of {max_stage_ticks})"
+                                    ),
+                                })));
+                            }
+                            ticks
+                        } else if let Some(s) = request.get("seconds") {
+                            let Some(secs) = s
+                                .as_f64()
+                                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 180.0)
+                            else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": "step `seconds` must be finite and in (0.0, 180.0]",
+                                })));
+                            };
+                            let ticks = (secs * 60.0).round().max(1.0) as u64;
+                            if ticks > remaining_stage_ticks {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "step",
+                                    "source": "simulated",
+                                    "error": format!(
+                                        "step of {secs:.2}s ({ticks} ticks) exceeds remaining stage duration ({remaining_stage_ticks} ticks left of {max_stage_ticks})"
+                                    ),
+                                })));
+                            }
+                            ticks
+                        } else {
+                            // N5: match live Space Wars `STAGE_SESSION_DEFAULT_STEP_TIMEOUT_SECONDS` (15.0s)
+                            // and bound simulated conditional progression by the requested timeout and
+                            // remaining stage duration (`max_duration_seconds * 60`).
+                            let max_secs = request
+                                .get("timeout_seconds")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(15.0);
+                            let requested_ticks = (max_secs * 60.0).round().max(1.0) as u64;
+                            requested_ticks.min(10_800).min(remaining_stage_ticks)
+                        };
+                        let start_tick = sess.sim_tick;
+                        sess.sim_tick = sess.sim_tick.saturating_add(delta);
+                        sess.stage_sim.sim_tick = sess.sim_tick;
+                        sess.stage_sim.frame_id = sess.sim_tick;
+                        sess.history
+                            .push((start_tick, sess.sim_tick, format!("step({delta})")));
+                        let mut step_resp = json!({
+                            "schema_version": 1,
+                            "ok": true,
+                            "op": "step",
+                            "source": "simulated",
+                            "sim_tick": sess.sim_tick,
+                            "sim_seconds": sess.sim_tick as f64 / 60.0,
+                            "history_len": sess.history.len(),
+                        });
+                        if has_until {
+                            step_resp["authoritative"] = json!(false);
+                            step_resp["condition_matched"] = Value::Null;
+                        }
+                        (step_resp, want_snapshot)
+                    }
+                    "bookmark" => {
+                        let name = request
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mark")
+                            .to_owned();
+                        sess.bookmarks
+                            .insert(name, (sess.sim_tick, sess.history.len()));
+                        let bms: Vec<Value> = sess
+                            .bookmarks
+                            .iter()
+                            .map(|(k, (t, e))| json!({"name": k, "sim_tick": t, "entry_count": e}))
+                            .collect();
+                        (
+                            json!({
+                                "schema_version": 1,
+                                "ok": true,
+                                "op": "bookmark",
+                                "source": "simulated",
+                                "sim_tick": sess.sim_tick,
+                                "sim_seconds": sess.sim_tick as f64 / 60.0,
+                                "history_len": sess.history.len(),
+                                "bookmarks": bms,
+                            }),
+                            false,
+                        )
+                    }
+                    "rewind" => {
+                        let modes = usize::from(request.get("back_ticks").is_some())
+                            + usize::from(request.get("back_seconds").is_some())
+                            + usize::from(request.get("to_tick").is_some())
+                            + usize::from(request.get("to_seconds").is_some())
+                            + usize::from(request.get("to_bookmark").is_some())
+                            + usize::from(request.get("undo_entries").is_some());
+                        if modes != 1 {
+                            return Ok(Outcome::Tool(json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "op": "rewind",
+                                "source": "simulated",
+                                "error": "rewind requires exactly one of `back_ticks`, `back_seconds`, `to_tick`, `to_seconds`, `to_bookmark`, or `undo_entries`",
+                            })));
+                        }
+                        let from_tick = sess.sim_tick;
+                        let before_len = sess.history.len();
+                        let target = if let Some(name) =
+                            request.get("to_bookmark").and_then(Value::as_str)
+                        {
+                            let Some(&(t, len)) = sess.bookmarks.get(name) else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "rewind",
+                                    "source": "simulated",
+                                    "error": format!("unknown bookmark {name:?}"),
+                                })));
+                            };
+                            sess.history.truncate(len);
+                            t
+                        } else if let Some(k) = request.get("undo_entries").and_then(Value::as_u64)
+                        {
+                            if k == 0 {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "rewind",
+                                    "source": "simulated",
+                                    "error": "rewind `undo_entries` must be >= 1",
+                                })));
+                            }
+                            let keep = sess.history.len().saturating_sub(k as usize);
+                            sess.history.truncate(keep);
+                            sess.history.last().map_or(0, |(_, end, _)| *end)
+                        } else {
+                            let desired = if let Some(bt) =
+                                request.get("back_ticks").and_then(Value::as_u64)
+                            {
+                                if bt == 0 {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "rewind",
+                                        "source": "simulated",
+                                        "error": "rewind `back_ticks` must be >= 1",
+                                    })));
+                                }
+                                sess.sim_tick.saturating_sub(bt)
+                            } else if let Some(bs) =
+                                request.get("back_seconds").and_then(Value::as_f64)
+                            {
+                                if !bs.is_finite() || bs <= 0.0 {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "rewind",
+                                        "source": "simulated",
+                                        "error": "rewind `back_seconds` must be finite and > 0",
+                                    })));
+                                }
+                                sess.sim_tick
+                                    .saturating_sub((bs * 60.0).round().max(1.0) as u64)
+                            } else if let Some(tt) = request.get("to_tick").and_then(Value::as_u64)
+                            {
+                                if tt > sess.sim_tick {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "rewind",
+                                        "source": "simulated",
+                                        "error": format!("cannot rewind forward to tick {tt} (current tick {})", sess.sim_tick),
+                                    })));
+                                }
+                                tt
+                            } else if let Some(ts) =
+                                request.get("to_seconds").and_then(Value::as_f64)
+                            {
+                                if !ts.is_finite() || ts < 0.0 {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "rewind",
+                                        "source": "simulated",
+                                        "error": "rewind `to_seconds` must be finite and >= 0",
+                                    })));
+                                }
+                                let tt = (ts * 60.0).round().max(0.0) as u64;
+                                if tt > sess.sim_tick {
+                                    return Ok(Outcome::Tool(json!({
+                                        "schema_version": 1,
+                                        "ok": false,
+                                        "op": "rewind",
+                                        "source": "simulated",
+                                        "error": format!("cannot rewind forward to tick {tt} (current tick {})", sess.sim_tick),
+                                    })));
+                                }
+                                tt
+                            } else {
+                                return Ok(Outcome::Tool(json!({
+                                    "schema_version": 1,
+                                    "ok": false,
+                                    "op": "rewind",
+                                    "source": "simulated",
+                                    "error": "invalid rewind selector type",
+                                })));
+                            };
+                            // N5: numeric rewind to tick 0 clears all entries (including
+                            // instantaneous tick-0 cues), matching live SessionTimeline.
+                            if desired == 0 {
+                                sess.history.clear();
+                            } else {
+                                let mut truncated = Vec::new();
+                                for (start, end, label) in sess.history.drain(..) {
+                                    if end <= desired {
+                                        truncated.push((start, end, label));
+                                    } else if start < desired {
+                                        truncated.push((start, desired, label));
+                                        break;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                sess.history = truncated;
+                            }
+                            desired
+                        };
+                        sess.sim_tick = target;
+                        sess.stage_sim.sim_tick = target;
+                        sess.stage_sim.frame_id = target;
+                        sess.bookmarks
+                            .retain(|_, (t, len)| *t <= target && *len <= sess.history.len());
+                        let removed = before_len.saturating_sub(sess.history.len());
+                        let bms: Vec<Value> = sess
+                            .bookmarks
+                            .iter()
+                            .map(|(k, (t, e))| json!({"name": k, "sim_tick": t, "entry_count": e}))
+                            .collect();
+                        (
+                            json!({
+                                "schema_version": 1,
+                                "ok": true,
+                                "op": "rewind",
+                                "source": "simulated",
+                                "rewound_from_tick": from_tick,
+                                "entries_removed": removed,
+                                "sim_tick": sess.sim_tick,
+                                "sim_seconds": sess.sim_tick as f64 / 60.0,
+                                "history_len": sess.history.len(),
+                                "bookmarks": bms,
+                            }),
+                            want_snapshot,
+                        )
+                    }
+                    "state" | "snapshot" => {
+                        let bms: Vec<Value> = sess
+                            .bookmarks
+                            .iter()
+                            .map(|(k, (t, e))| json!({"name": k, "sim_tick": t, "entry_count": e}))
+                            .collect();
+                        (
+                            json!({
+                                "schema_version": 1,
+                                "ok": true,
+                                "op": op,
+                                "source": "simulated",
+                                "sim_tick": sess.sim_tick,
+                                "sim_seconds": sess.sim_tick as f64 / 60.0,
+                                "history_len": sess.history.len(),
+                                "bookmarks": bms,
+                            }),
+                            want_snapshot,
+                        )
+                    }
+                    "finish" => (
+                        json!({
+                            "schema_version": 1,
+                            "ok": true,
+                            "op": "finish",
+                            "source": "simulated",
+                            "authoritative": false,
+                            "note": "Simulated acknowledgement only (no MP4 rendered); run live against `engine-client --stage-session` to render video.",
+                            "sim_tick": sess.sim_tick,
+                            "sim_seconds": sess.sim_tick as f64 / 60.0,
+                            "film_result": {
+                                "schema_version": 1,
+                                "ok": true,
+                                "title": sess.title,
+                                "scenario": sess.scenario,
+                                "output_path": Value::Null,
+                            }
+                        }),
+                        false,
+                    ),
+                    other => {
+                        return Ok(Outcome::Tool(json!({
+                            "schema_version": 1,
+                            "ok": false,
+                            "op": other,
+                            "source": "simulated",
+                            "error": format!("unsupported stage session op {other:?}"),
+                        })));
+                    }
+                }
+            }
+        };
+
+        if let Some(obj) = resp.as_object_mut()
+            && !obj.contains_key("scene")
+            && let Some(sess) = sim.stage_session.as_mut()
+        {
+            sess.stage_sim.sim_tick = sess.sim_tick;
+            sess.stage_sim.frame_id = sess.sim_tick;
+            obj.insert("scene".into(), sess.stage_sim.scene_state_json());
+        }
+
+        if should_attach_img {
+            // N5: Render simulated stage snapshots strictly from the isolated
+            // `SimStageSession.stage_sim` state so live-app mutations never leak
+            // into a frozen stage session.
+            let (png, w, h) = if let Some(sess) = sim.stage_session.as_mut() {
+                sess.stage_sim.sim_tick = sess.sim_tick;
+                sess.stage_sim.frame_id = sess.sim_tick;
+                sess.stage_sim.render_screenshot_png()?
+            } else {
+                sim.render_screenshot_png()?
+            };
+            let tick = resp.get("sim_tick").and_then(Value::as_u64).unwrap_or(0);
+            let label = format!("Space Wars simulated stage snapshot (tick {tick})");
+            let img = ImageAttachment::from_bytes("image/png", &png, Some(w), Some(h), Some(label))
+                .map_err(|e| e.0)?;
+            self.save_tool_image(&img.sha256, "png", &png);
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "snapshot_image".into(),
+                    json!({
+                        "width": w,
+                        "height": h,
+                        "bytes": png.len(),
+                        "sha256": img.sha256,
+                    }),
+                );
+            }
+            Ok(Outcome::ToolWithImages {
+                result: resp,
+                images: vec![img],
+            })
+        } else {
+            Ok(Outcome::Tool(resp))
+        }
     }
 
     async fn tool_screenshot(
@@ -1143,6 +2955,7 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let token = playtime_local::Token::generate()?.expose().to_owned();
         let tmp_path = std::env::temp_dir().join(format!("playtime-spacewars-shot-{token}.png"));
         let args = vec![
@@ -1151,7 +2964,9 @@ impl SpacewarsWorkspace {
             "screenshot".to_owned(),
             tmp_path.display().to_string(),
         ];
-        let res = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        let res = self
+            .run_cli_command(&program, &args, deadline, cancel)
+            .await;
         if res["ok"] != true {
             let _ = fs::remove_file(&tmp_path);
             return Ok(Outcome::Tool(res));
@@ -1199,7 +3014,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_spacewars_readonly(
-        &self,
+        &mut self,
         sub_args: &[&str],
         sim_kind: &str,
         deadline: Instant,
@@ -1244,9 +3059,12 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let mut args = vec!["--socket".to_owned(), socket.display().to_string()];
         args.extend(sub_args.iter().map(|s| (*s).to_owned()));
-        let mut out = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &args, deadline, cancel)
+            .await;
         match sim_kind {
             "clock_state" => compact_clock_state_response(&mut out),
             "clock_events" => compact_clock_events_response(&mut out),
@@ -1256,7 +3074,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_ui_wait(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1294,13 +3112,16 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+        Ok(self
+            .run_cli_command(&program, &full, deadline, cancel)
+            .await)
     }
 
     async fn tool_clock_wait(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1350,9 +3171,12 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        let mut out = run_cli_command(spacewars_cli, &full, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &full, deadline, cancel)
+            .await;
         compact_clock_state_response(&mut out);
         Ok(out)
     }
@@ -1457,9 +3281,12 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        Ok(run_cli_command(spacewars_cli, &full, deadline, cancel).await)
+        Ok(self
+            .run_cli_command(&program, &full, deadline, cancel)
+            .await)
     }
 
     async fn tool_app_mutation(
@@ -1496,9 +3323,12 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = spacewars_cli.clone();
         let mut full = vec!["--socket".to_owned(), socket.display().to_string()];
         full.extend(sub_args);
-        let mut out = run_cli_command(spacewars_cli, &full, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &full, deadline, cancel)
+            .await;
         if matches!(
             name,
             "spacewars_clock_trigger" | "spacewars_clock_message" | "spacewars_clock_presents"
@@ -1509,7 +3339,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_training_queue_list(
-        &self,
+        &mut self,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
@@ -1532,17 +3362,21 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
+        let training_remote = training_remote.clone();
         let mut args = vec![
             "queue".to_owned(),
             "list".to_owned(),
             "--format".to_owned(),
             "json".to_owned(),
         ];
-        if let Some(remote) = training_remote {
+        if let Some(ref remote) = training_remote {
             args.push("--remote".into());
             args.push(remote.clone());
         }
-        let mut out = run_cli_command(engine_agent, &args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &args, deadline, cancel)
+            .await;
         if let Some(obj) = out.as_object_mut() {
             obj.insert("training_remote".into(), json!(training_remote));
             obj.insert(
@@ -1563,7 +3397,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_training_runs_list(
-        &self,
+        &mut self,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
@@ -1605,6 +3439,7 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
         let mut args = vec![
             "queue".to_owned(),
             "runs".to_owned(),
@@ -1615,11 +3450,13 @@ impl SpacewarsWorkspace {
             args.push("--remote".into());
             args.push(remote.clone());
         }
-        Ok(run_cli_command(engine_agent, &args, deadline, cancel).await)
+        Ok(self
+            .run_cli_command(&program, &args, deadline, cancel)
+            .await)
     }
 
     async fn tool_training_run_inspect(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1687,6 +3524,7 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
         let mut cli_args = vec![
             "queue".to_owned(),
             "inspect".to_owned(),
@@ -1701,11 +3539,13 @@ impl SpacewarsWorkspace {
         }
         cli_args.push("--".into());
         cli_args.push(run.to_owned());
-        Ok(run_cli_command(engine_agent, &cli_args, deadline, cancel).await)
+        Ok(self
+            .run_cli_command(&program, &cli_args, deadline, cancel)
+            .await)
     }
 
     async fn tool_training_brain_list(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1729,6 +3569,8 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
+        let has_remote = training_remote.is_some();
         let mut cli_args = vec![
             "brain".to_owned(),
             "list".to_owned(),
@@ -1739,13 +3581,15 @@ impl SpacewarsWorkspace {
             cli_args.push("--library".into());
             cli_args.push(lib.into());
         }
-        let mut out = run_cli_command(engine_agent, &cli_args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &cli_args, deadline, cancel)
+            .await;
         if let Some(obj) = out.as_object_mut()
             && obj
                 .get("data")
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty)
-            && training_remote.is_some()
+            && has_remote
         {
             obj.insert(
                 "note".into(),
@@ -1756,7 +3600,7 @@ impl SpacewarsWorkspace {
     }
 
     async fn tool_training_analyze(
-        &self,
+        &mut self,
         args: &Value,
         deadline: Instant,
         cancel: CancellationToken,
@@ -1798,6 +3642,7 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
         let mut cli_args = vec![
             "analyze".to_owned(),
             "--format".to_owned(),
@@ -1845,7 +3690,9 @@ impl SpacewarsWorkspace {
         }
         cli_args.push("--".into());
         cli_args.extend(targets);
-        let mut out = run_cli_command(engine_agent, &cli_args, deadline, cancel).await;
+        let mut out = self
+            .run_cli_command(&program, &cli_args, deadline, cancel)
+            .await;
         if let Some(obj) = out.as_object_mut()
             && obj.get("timed_out") == Some(&Value::Bool(true))
         {
@@ -1907,13 +3754,16 @@ impl SpacewarsWorkspace {
         else {
             unreachable!();
         };
+        let program = engine_agent.clone();
         let mut full = sub_args;
         if let Some(remote) = training_remote {
             let insert_at = full.len().min(2);
             full.insert(insert_at, remote.clone());
             full.insert(insert_at, "--remote".into());
         }
-        Ok(run_cli_command(engine_agent, &full, deadline, cancel).await)
+        Ok(self
+            .run_cli_command(&program, &full, deadline, cancel)
+            .await)
     }
 
     fn tool_read_notes(&self) -> Value {
@@ -1964,7 +3814,25 @@ impl SpacewarsWorkspace {
         }
     }
 
-    pub async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+    pub async fn cleanup(&mut self, deadline: Instant) -> Vec<String> {
+        if let Some(sim) = self.sim.as_mut() {
+            sim.stage_session = None;
+        }
+        if let Some(proc) = self.in_flight_oneshot.take() {
+            let pending = proc.into_pending_cleanup(false);
+            self.pending_stage_cleanups.push(pending);
+        }
+        if let Some(proc) = self.stage_session.take() {
+            let pending = proc.into_pending_cleanup(true);
+            self.pending_stage_cleanups.push(pending);
+        }
+        self.drain_pending_stage_cleanups(deadline).await;
+        if !self.pending_stage_cleanups.is_empty() {
+            return vec![format!(
+                "spacewars stage-session supervisor teardown unconfirmed ({} unresolved session(s))",
+                self.pending_stage_cleanups.len()
+            )];
+        }
         Vec::new()
     }
 }
@@ -2998,9 +4866,9 @@ fn write_private_temp_script(path: &Path, bytes: &[u8]) -> Result<TempScriptGuar
     Ok(guard)
 }
 
-/// Sends `SIGTERM` to the entire child process group, waits briefly for clean
-/// teardown, then escalates to `SIGKILL` on the whole process group and bounds
-/// reaping. Returns `true` if exit could not be confirmed within the grace window.
+/// Non-Linux fallback for terminating a process group on cancellation/timeout.
+/// On Linux, ALL Space Wars subprocesses run through `playtime-stage-supervisor`.
+#[cfg(not(target_os = "linux"))]
 async fn terminate_process_group(
     child: &mut tokio::process::Child,
     #[cfg(unix)] pgid: Option<rustix::process::Pid>,
@@ -3010,40 +4878,1994 @@ async fn terminate_process_group(
         use rustix::process::{Signal, kill_process_group};
         if let Some(pgid) = pgid {
             let _ = kill_process_group(pgid, Signal::TERM);
-            if tokio::time::timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_ok()
-            {
-                return false;
+            match tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
+                Ok(Ok(_)) => return false,
+                Ok(Err(_)) => return true,
+                Err(_) => {}
             }
             let _ = kill_process_group(pgid, Signal::KILL);
         } else {
             let _ = child.kill().await;
         }
-        tokio::time::timeout(Duration::from_millis(200), child.wait())
-            .await
-            .is_err()
+        !matches!(
+            tokio::time::timeout(Duration::from_millis(200), child.wait()).await,
+            Ok(Ok(_))
+        )
     }
     #[cfg(not(unix))]
     {
         let _ = child.kill().await;
-        tokio::time::timeout(Duration::from_millis(200), child.wait())
-            .await
-            .is_err()
+        !matches!(
+            tokio::time::timeout(Duration::from_millis(200), child.wait()).await,
+            Ok(Ok(_))
+        )
     }
 }
 
-async fn run_cli_command(
-    program: &Path,
-    args: &[String],
-    deadline: Instant,
-    cancel: CancellationToken,
-) -> Value {
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    run_cli_command_os(program, &os_args, deadline, cancel).await
+fn stage_session_playtime_constraints() -> Value {
+    json!({
+        "disallowed_fields": [
+            "request_id",
+            "start.snapshot_dir",
+            "finish.output",
+            "finish.film_dir",
+            "finish.save_script",
+            "finish.overwrite"
+        ],
+        "empty_ops_disallow_extra_fields": ["close", "state", "snapshot"],
+        "lifecycle": "Playtime manages request_id correlation and snapshot storage privately, writes MP4 exports into --spacewars-film-dir / SPACEWARS_FILM_DIR, and automatically closes any open session at chat-turn cleanup."
+    })
 }
 
-async fn run_cli_command_os(
+fn annotate_stage_schema_or_capability(out: &mut Value) {
+    if out.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert(
+                "playtime_constraints".into(),
+                stage_session_playtime_constraints(),
+            );
+        }
+    } else if let Some(err) = out.get("error").and_then(Value::as_str)
+        && (err.contains("--stage-session-schema") || err.contains("--stage-session"))
+    {
+        let hint = format!(
+            "{err} (hint: installed engine-client appears too old for interactive stage sessions; rebuild/install a Space Wars build supporting `--stage-session` or pass --engine-client)"
+        );
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("error".into(), json!(hint));
+        }
+    }
+}
+
+fn decode_validated_png_dimensions(bytes: &[u8]) -> std::result::Result<(u32, u32), String> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("captured stage snapshot is not a valid PNG image: {e}"))?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err("captured stage snapshot has zero dimensions".into());
+    }
+    Ok((w, h))
+}
+
+/// Exact canonical encoded byte size that `playtime-engine` measures for a
+/// `spacewars_stage_session` tool message (ASCII-escaped JSON + `"tool_name"`).
+fn encoded_stage_tool_message_bytes(resp: &Value) -> usize {
+    playtime_engine::tool_message_encoded_size("spacewars_stage_session", resp) as usize
+}
+
+/// Keeps ALL stage-session responses (including bulky `state` payloads and
+/// noisy error / `export_outcome: "uncertain"` failures) within the controller's
+/// encoded tool-message allowance so the generic truncation fallback never
+/// strips `ok`, `op`, `sim_tick`, `film_result`, `export_outcome`,
+/// `cleanup_uncertain`, or `snapshot_image` (N1/N4).
+fn compact_stage_session_response(resp: &mut Value) {
+    let is_error_or_uncertain = resp.get("ok").and_then(Value::as_bool) == Some(false)
+        || resp.get("export_outcome").is_some()
+        || resp.get("cleanup_uncertain").and_then(Value::as_bool) == Some(true);
+    let max_encoded = if is_error_or_uncertain {
+        960
+    } else {
+        STAGE_RESPONSE_COMPACT_THRESHOLD_BYTES
+    };
+    compact_stage_session_response_to_limit(resp, max_encoded);
+}
+
+fn compact_stage_session_response_to_limit(resp: &mut Value, max_encoded: usize) {
+    let over_budget = |v: &Value| encoded_stage_tool_message_bytes(v) > max_encoded;
+    if !over_budget(resp) {
+        return;
+    }
+    let trim_history = |resp: &mut Value, keep: usize| {
+        if let Some(obj) = resp.as_object_mut() {
+            let extra = if let Some(Value::Array(history)) = obj.get_mut("history")
+                && history.len() > keep
+            {
+                let extra = history.len() - keep;
+                history.drain(..extra);
+                extra
+            } else {
+                0
+            };
+            if extra > 0 {
+                let prev = obj
+                    .get("history_omitted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                obj.insert(
+                    "history_omitted".into(),
+                    json!(prev.saturating_add(extra as u64)),
+                );
+            }
+        }
+    };
+    let trim_completed_leases = |resp: &mut Value, keep: usize| {
+        if let Some(scene) = resp.get_mut("scene").and_then(Value::as_object_mut) {
+            let extra = if let Some(Value::Array(leases)) = scene.get_mut("completed_leases")
+                && leases.len() > keep
+            {
+                let extra = leases.len() - keep;
+                leases.drain(..extra);
+                extra
+            } else {
+                0
+            };
+            if extra > 0 {
+                let prev = scene
+                    .get("completed_leases_omitted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                scene.insert(
+                    "completed_leases_omitted".into(),
+                    json!(prev.saturating_add(extra as u64)),
+                );
+            }
+        }
+    };
+    let trim_bookmarks = |resp: &mut Value, keep: usize| {
+        if let Some(obj) = resp.as_object_mut() {
+            let total_now = obj
+                .get("bookmarks")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let extra = if let Some(Value::Array(bms)) = obj.get_mut("bookmarks")
+                && bms.len() > keep
+            {
+                let extra = bms.len() - keep;
+                bms.drain(..extra);
+                extra
+            } else {
+                0
+            };
+            if extra > 0 {
+                let prev = obj
+                    .get("bookmarks_omitted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let new_omitted = prev.saturating_add(extra as u64);
+                obj.insert("bookmarks_omitted".into(), json!(new_omitted));
+                obj.entry("bookmarks_total".to_owned())
+                    .or_insert_with(|| json!(total_now));
+            }
+        }
+    };
+    let truncate_str_field = |resp: &mut Value, key: &str, max_bytes: usize| {
+        if let Some(obj) = resp.as_object_mut()
+            && let Some(text) = obj.get(key).and_then(Value::as_str)
+            && text.len() > max_bytes
+        {
+            let mut end = max_bytes;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let trimmed = format!("{}...[truncated {} B]", &text[..end], text.len() - end);
+            obj.insert(key.into(), json!(trimmed));
+        }
+    };
+
+    // Trim verbose diagnostics early so stderr never crowds out core metadata.
+    truncate_str_field(resp, "stderr", 160);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_history(resp, STAGE_HISTORY_TAIL_KEEP);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_completed_leases(resp, STAGE_COMPLETED_LEASES_KEEP);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_history(resp, 4);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_completed_leases(resp, 0);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_history(resp, 0);
+    if !over_budget(resp) {
+        return;
+    }
+    if let Some(obj) = resp.as_object_mut()
+        && let Some(scene) = obj.get("scene").and_then(Value::as_object)
+    {
+        let mut slim = serde_json::Map::new();
+        for key in ["scenario", "tick", "phase", "lifecycle", "event"] {
+            if let Some(v) = scene.get(key) {
+                slim.insert(key.into(), v.clone());
+            }
+        }
+        if let Some(actors) = scene.get("actors").and_then(Value::as_array) {
+            slim.insert("actor_count".into(), json!(actors.len()));
+        }
+        slim.insert("compacted".into(), json!(true));
+        obj.insert("scene".into(), Value::Object(slim));
+    }
+    if !over_budget(resp) {
+        return;
+    }
+    trim_bookmarks(resp, STAGE_BOOKMARKS_TAIL_KEEP);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_bookmarks(resp, 4);
+    if !over_budget(resp) {
+        return;
+    }
+    trim_bookmarks(resp, 0);
+    if !over_budget(resp) {
+        return;
+    }
+    // Drop optional stderr altogether if still over budget, then bound note/error.
+    if let Some(obj) = resp.as_object_mut() {
+        obj.remove("stderr");
+    }
+    if !over_budget(resp) {
+        return;
+    }
+    truncate_str_field(resp, "note", 140);
+    truncate_str_field(resp, "error", 160);
+    if !over_budget(resp) {
+        return;
+    }
+    // Final mandatory-envelope fallback: retain only essential stage status,
+    // export, snapshot, and failure keys so the generic controller fitter never
+    // strips them.
+    if let Some(obj) = resp.as_object() {
+        let mut essential = serde_json::Map::new();
+        for key in [
+            "schema_version",
+            "ok",
+            "op",
+            "source",
+            "sim_tick",
+            "sim_seconds",
+            "condition_matched",
+            "steps_taken",
+            "matched_tick",
+            "rewound_from_tick",
+            "entries_removed",
+            "truncated",
+            "history_len",
+            "history_omitted",
+            "bookmarks_omitted",
+            "bookmarks_total",
+            "timed_out",
+            "session_closed",
+            "export_outcome",
+            "cleanup_uncertain",
+            "film_result",
+            "snapshot_image",
+            "snapshot_attach_error",
+            "error",
+            "note",
+        ] {
+            if let Some(v) = obj.get(key) {
+                essential.insert(key.into(), v.clone());
+            }
+        }
+        essential.insert("stage_compacted".into(), json!(true));
+        *resp = Value::Object(essential);
+    }
+    if over_budget(resp) {
+        truncate_str_field(resp, "error", 80);
+        truncate_str_field(resp, "snapshot_attach_error", 80);
+        if let Some(obj) = resp.as_object_mut() {
+            obj.remove("note");
+        }
+    }
+    if over_budget(resp)
+        && let Some(obj) = resp.as_object_mut()
+    {
+        // Compact oversized `film_result` to essential status + path summary.
+        if let Some(fr) = obj.get("film_result").and_then(Value::as_object) {
+            let mut slim = serde_json::Map::new();
+            for k in ["ok", "output_path", "error"] {
+                if let Some(v) = fr.get(k) {
+                    slim.insert(k.into(), v.clone());
+                }
+            }
+            obj.insert("film_result".into(), Value::Object(slim));
+        }
+    }
+    if over_budget(resp) {
+        // Absolute hard bound: validate retained scalar types (so even malformed
+        // payloads like a 3,000-character `sim_tick` cannot evade compaction) and
+        // drop non-mandatory fields until `encoded_stage_tool_message_bytes <= max_encoded`.
+        if let Some(obj) = resp.as_object_mut() {
+            if !obj.get("ok").is_none_or(Value::is_boolean) {
+                obj.remove("ok");
+            }
+            for ukey in [
+                "sim_tick",
+                "schema_version",
+                "history_len",
+                "steps_taken",
+                "matched_tick",
+                "rewound_from_tick",
+                "entries_removed",
+            ] {
+                if obj.get(ukey).is_some_and(|v| v.as_u64().is_none()) {
+                    obj.remove(ukey);
+                }
+            }
+            if !obj
+                .get("sim_seconds")
+                .is_none_or(|v| v.as_f64().is_some_and(f64::is_finite))
+            {
+                obj.remove("sim_seconds");
+            }
+            for bkey in [
+                "timed_out",
+                "session_closed",
+                "cleanup_uncertain",
+                "truncated",
+            ] {
+                if !obj.get(bkey).is_none_or(Value::is_boolean) {
+                    obj.remove(bkey);
+                }
+            }
+            if obj
+                .get("condition_matched")
+                .is_some_and(|v| !v.is_boolean() && !v.is_null())
+            {
+                obj.remove("condition_matched");
+            }
+            if let Some(op) = obj.get("op")
+                && !op.is_string()
+            {
+                obj.remove("op");
+            }
+            if let Some(eo) = obj.get("export_outcome")
+                && !eo.is_string()
+            {
+                obj.remove("export_outcome");
+            }
+        }
+        truncate_str_field(resp, "op", 32);
+        truncate_str_field(resp, "source", 16);
+        truncate_str_field(resp, "export_outcome", 32);
+        for optional in [
+            "snapshot_attach_error",
+            "snapshot_image",
+            "film_result",
+            "history_omitted",
+            "bookmarks_omitted",
+            "bookmarks_total",
+            "history_len",
+            "sim_seconds",
+            "source",
+            "schema_version",
+            "sim_tick",
+        ] {
+            if !over_budget(resp) {
+                break;
+            }
+            if let Some(obj) = resp.as_object_mut() {
+                obj.remove(optional);
+            }
+        }
+        if over_budget(resp) {
+            truncate_str_field(resp, "error", 48);
+        }
+        if over_budget(resp)
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.remove("error");
+        }
+    }
+}
+
+enum StageExchangeErrorKind {
+    TimedOut,
+    Cancelled,
+    Transport(String),
+}
+
+struct StageExchangeError {
+    dispatched: bool,
+    kind: StageExchangeErrorKind,
+}
+
+impl StageExchangeError {
+    fn transport(dispatched: bool, msg: impl Into<String>) -> Self {
+        Self {
+            dispatched,
+            kind: StageExchangeErrorKind::Transport(msg.into()),
+        }
+    }
+
+    fn into_json(self, op: &str, stderr: String, cleanup_uncertain: bool) -> Value {
+        // N1: ANY failure after a `finish` request was dispatched leaves the
+        // MP4 export outcome uncertain (not just timeout/cancellation).
+        let uncertain_export = op == "finish" && self.dispatched;
+        let (timed_out, mut error) = match self.kind {
+            StageExchangeErrorKind::TimedOut => {
+                (true, "stage session request timed out".to_owned())
+            }
+            StageExchangeErrorKind::Cancelled => {
+                (false, "stage session request cancelled".to_owned())
+            }
+            StageExchangeErrorKind::Transport(msg) => (false, msg),
+        };
+        if stderr.contains("--stage-session") && stderr.contains("unexpected argument") {
+            error.push_str(
+                " (hint: installed engine-client appears too old for `--stage-session`; rebuild/install Space Wars or pass --engine-client)",
+            );
+        }
+        let mut out = json!({
+            "ok": false,
+            "op": op,
+            "timed_out": timed_out,
+            "session_closed": true,
+            "error": error,
+        });
+        if uncertain_export {
+            out["export_outcome"] = json!("uncertain");
+            out["note"] = json!(
+                "stage session ended after dispatching MP4 export; check the configured film directory for a possibly completed or partial file"
+            );
+        }
+        if cleanup_uncertain {
+            out["cleanup_uncertain"] = json!(true);
+        }
+        if !stderr.is_empty() {
+            out["stderr"] = json!(stderr);
+        }
+        out
+    }
+}
+
+fn resolve_stage_supervisor_bin(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(format!(
+            "configured stage supervisor binary does not exist: {}",
+            path.display()
+        )
+        .into());
+    }
+    if let Some(env_path) = std::env::var_os(STAGE_SUPERVISOR_BIN_ENV) {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("playtime-stage-supervisor");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(parent) = dir.parent()
+        {
+            let target_sibling = parent.join("playtime-stage-supervisor");
+            if target_sibling.is_file() {
+                return Ok(target_sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = PathBuf::from(home).join(".local/bin/playtime-stage-supervisor");
+        if installed.is_file() {
+            return Ok(installed);
+        }
+    }
+    let from_path = PathBuf::from("playtime-stage-supervisor");
+    if binary_resolvable(&from_path) {
+        return Ok(from_path);
+    }
+    Err(
+        "playtime-stage-supervisor binary not found (required for isolated stage-session process-tree supervision; build/install `playtime-stage-supervisor` or set PLAYTIME_STAGE_SUPERVISOR_BIN)"
+            .into(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SupervisorEvent {
+    Ready,
+    SpawnError(String),
+    Cleaned {
+        confirmed: bool,
+        leader_exited_early: bool,
+        exit_code: Option<i32>,
+    },
+    Disconnected,
+    Malformed(String),
+}
+
+/// Cancellation-safe, bounded newline-delimited frame reader.
+///
+/// Partial bytes read before a `tokio::select!` cancellation are retained in
+/// `self.buf` so resuming on a subsequent read never drops bytes or corrupts
+/// JSON-lines framing (B4).
+struct BoundedLineReader<R> {
+    inner: BufReader<R>,
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl<R: tokio::io::AsyncRead> BoundedLineReader<R> {
+    fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            inner: BufReader::new(reader),
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn has_buffered(&self) -> bool {
+        !self.buf.is_empty() || !self.inner.buffer().is_empty()
+    }
+
+    fn inner_ref(&self) -> &R {
+        self.inner.get_ref()
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> BoundedLineReader<R> {
+    async fn next_line(&mut self) -> std::result::Result<String, StageExchangeError> {
+        // `self.buf` only ever holds newline-free partial bytes from earlier
+        // iterations, so scan only newly arriving chunks (strictly O(N)).
+        loop {
+            let available = self.inner.fill_buf().await.map_err(|e| {
+                StageExchangeError::transport(
+                    true,
+                    format!("stage-session stream read failed: {e}"),
+                )
+            })?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Err(StageExchangeError::transport(
+                        true,
+                        "stage-session process exited before replying",
+                    ));
+                }
+                return Err(StageExchangeError::transport(
+                    true,
+                    "stage-session process exited mid-frame (missing trailing newline)",
+                ));
+            }
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                if self.buf.len() + nl_pos + 1 > self.max_bytes {
+                    self.buf.clear();
+                    return Err(StageExchangeError::transport(
+                        true,
+                        format!(
+                            "stage-session response line exceeded {} byte limit",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+                self.buf.extend_from_slice(&available[..=nl_pos]);
+                self.inner.consume(nl_pos + 1);
+                let line_bytes = std::mem::take(&mut self.buf);
+                return String::from_utf8(line_bytes).map_err(|e| {
+                    StageExchangeError::transport(
+                        true,
+                        format!("stage-session emitted non-UTF-8 response: {e}"),
+                    )
+                });
+            }
+            let len = available.len();
+            if self.buf.len() + len > self.max_bytes {
+                self.buf.clear();
+                return Err(StageExchangeError::transport(
+                    true,
+                    format!(
+                        "stage-session response line exceeded {} byte limit",
+                        self.max_bytes
+                    ),
+                ));
+            }
+            self.buf.extend_from_slice(available);
+            self.inner.consume(len);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupResolution {
+    Settled,
+    Uncertain,
+}
+
+/// Authoritative exit-status + receipt verification for `PendingStageCleanup` (B1.5).
+///
+/// Only accepts:
+/// - `exit_code == Some(3)` (clean pre-spawn error: zero child ever created) when
+///   neither `saw_ready` nor any `cleaned` receipt was observed.
+/// - `exit_code == Some(0)` (supervisor confirmed `ECHILD`) when either no control
+///   channel was ever established OR `confirmed_event == Some(true)` was observed.
+///
+/// Rejects exit 1, exit 2, signal termination (`exit_code == None`), and any
+/// contradictory receipt/handshake/exit combination as `Uncertain`.
+fn resolve_stage_cleanup_status(
+    had_control_channel: bool,
+    saw_ready: bool,
+    confirmed_event: Option<bool>,
+    exit_code: Option<i32>,
+) -> CleanupResolution {
+    match exit_code {
+        Some(3) => {
+            if saw_ready || confirmed_event.is_some() {
+                CleanupResolution::Uncertain
+            } else {
+                CleanupResolution::Settled
+            }
+        }
+        Some(0) => {
+            if had_control_channel {
+                if confirmed_event == Some(true) {
+                    CleanupResolution::Settled
+                } else {
+                    CleanupResolution::Uncertain
+                }
+            } else if confirmed_event == Some(false) {
+                CleanupResolution::Uncertain
+            } else {
+                CleanupResolution::Settled
+            }
+        }
+        _ => CleanupResolution::Uncertain,
+    }
+}
+
+fn ensure_stage_reaper_started()
+-> std::result::Result<std::sync::mpsc::Sender<std::process::Child>, String> {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    static REAPER_TX: StdMutex<Option<mpsc::Sender<std::process::Child>>> = StdMutex::new(None);
+    let mut guard = REAPER_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref tx) = *guard {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<std::process::Child>();
+    std::thread::Builder::new()
+        .name("playtime-stage-reaper".into())
+        .spawn(move || {
+            let mut children: Vec<std::process::Child> = Vec::new();
+            loop {
+                if children.is_empty() {
+                    match rx.recv() {
+                        Ok(c) => children.push(c),
+                        Err(_) => break,
+                    }
+                } else {
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(c) => children.push(c),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                while let Ok(c) = rx.try_recv() {
+                    children.push(c);
+                }
+                children.retain_mut(|c| match c.try_wait() {
+                    Ok(Some(_)) => false,
+                    Ok(None) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+                    Err(_) => false,
+                });
+            }
+        })
+        .map_err(|e| format!("failed spawning pre-established stage reaper thread: {e}"))?;
+    *guard = Some(tx.clone());
+    Ok(tx)
+}
+
+/// Hands an unreaped `playtime-stage-supervisor` `std::process::Child` to the
+/// pre-established, wait-only reaper service so dropping a workspace or
+/// pending cleanup handle never leaves a zombie and never risks per-child
+/// thread exhaustion (B1.5a). Closes any inherited pipes immediately so the
+/// child cannot block on a full pipe buffer.
+fn reap_child_in_background(mut child: std::process::Child) {
+    let _ = child.stdin.take();
+    let _ = child.stdout.take();
+    let _ = child.stderr.take();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Ok(tx) = ensure_stage_reaper_started()
+        && let Err(std::sync::mpsc::SendError(still_child)) = tx.send(child)
+    {
+        // Retain ownership in a bounded local wait-only loop if the channel ever
+        // closed unexpectedly; never drop a live child after a single poll.
+        let _ = std::thread::Builder::new()
+            .name("playtime-stage-reaper-fallback".into())
+            .spawn(move || {
+                let mut c = still_child;
+                let _ = c.wait();
+            });
+    }
+}
+
+async fn read_supervisor_event<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BoundedLineReader<R>,
+) -> SupervisorEvent {
+    let line = match reader.next_line().await {
+        Ok(text) => text,
+        Err(_) => return SupervisorEvent::Disconnected,
+    };
+    let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+        return SupervisorEvent::Malformed(line.trim().to_owned());
+    };
+    match val.get("event").and_then(Value::as_str) {
+        Some("ready") => SupervisorEvent::Ready,
+        Some("spawn_error") => SupervisorEvent::SpawnError(
+            val.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("stage supervisor failed to spawn engine-client")
+                .to_owned(),
+        ),
+        Some("cleaned") => SupervisorEvent::Cleaned {
+            confirmed: val
+                .get("confirmed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            leader_exited_early: val
+                .get("leader_exited_early")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            exit_code: val
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+        },
+        _ => SupervisorEvent::Malformed(line.trim().to_owned()),
+    }
+}
+
+/// Retained cleanup handle for a stage session supervised by a dedicated
+/// `playtime-stage-supervisor` process. Owns a plain `std::process::Child`
+/// (zero Tokio child-reaper registration loss) and settles ONLY when BOTH the
+/// supervisor exit status (`0` or pre-spawn `3`) AND control-socket receipt
+/// satisfy `resolve_stage_cleanup_status` (B1.5).
+struct PendingStageCleanup {
+    #[cfg(unix)]
+    control_writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    #[cfg(unix)]
+    control_reader: Option<BoundedLineReader<tokio::net::unix::OwnedReadHalf>>,
+    supervisor: Option<std::process::Child>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    session_root: PathBuf,
+    /// Exact teardown command bytes (`b"graceful\n"` or `b"terminate\n"`, or
+    /// empty if already sent / no control channel) and cancellation-safe byte
+    /// offset advanced ONLY after `write()` completes (B1.5).
+    command_bytes: &'static [u8],
+    command_written: usize,
+    write_deadline: Option<Instant>,
+    had_control_channel: bool,
+    saw_ready: bool,
+    confirmed_event: Option<bool>,
+    leader_exit_code: Option<i32>,
+    supervisor_reaped: bool,
+    supervisor_exit_code: Option<i32>,
+    settled: bool,
+    permanently_uncertain: bool,
+}
+
+impl Drop for PendingStageCleanup {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        // Dropping `control_writer` signals EOF to `playtime-stage-supervisor`,
+        // which immediately kills & reaps all descendants until ECHILD and
+        // removes owned temp paths on its own.
+        #[cfg(unix)]
+        self.control_writer.take();
+        if let Some(mut sup) = self.supervisor.take() {
+            match sup.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => reap_child_in_background(sup),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    reap_child_in_background(sup);
+                }
+                Err(_) => {}
+            }
+        }
+        if self.settled && !self.session_root.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.session_root);
+        }
+    }
+}
+
+impl PendingStageCleanup {
+    #[cfg(unix)]
+    fn from_unconnected_child(supervisor: std::process::Child, session_root: PathBuf) -> Self {
+        Self {
+            control_writer: None,
+            control_reader: None,
+            supervisor: Some(supervisor),
+            stderr_task: None,
+            session_root,
+            command_bytes: b"",
+            command_written: 0,
+            write_deadline: None,
+            had_control_channel: false,
+            saw_ready: false,
+            confirmed_event: None,
+            leader_exit_code: None,
+            supervisor_reaped: false,
+            supervisor_exit_code: None,
+            settled: false,
+            permanently_uncertain: false,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    async fn try_reap_supervisor(&mut self, deadline: Instant) -> bool {
+        if self.supervisor_reaped {
+            return true;
+        }
+        let Some(sup) = self.supervisor.as_mut() else {
+            self.supervisor_reaped = true;
+            return true;
+        };
+        loop {
+            match sup.try_wait() {
+                Ok(Some(status)) => {
+                    self.supervisor_exit_code = status.code();
+                    self.supervisor = None;
+                    self.supervisor_reaped = true;
+                    return true;
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    // Ownership lost (e.g. ECHILD): record uncertainty rather than
+                    // silently treating as clean exit.
+                    self.supervisor_exit_code = None;
+                    self.supervisor = None;
+                    self.supervisor_reaped = true;
+                    self.permanently_uncertain = true;
+                    return true;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+        }
+    }
+
+    async fn await_cleaned(&mut self, deadline: Instant) -> bool {
+        if self.settled {
+            if !self.session_root.as_os_str().is_empty() {
+                let _ = fs::remove_dir_all(&self.session_root);
+            }
+            return true;
+        }
+        if self.permanently_uncertain {
+            // Keep attempting to reap the supervisor handle so we never leak a
+            // zombie, while preserving the unresolved-session fence.
+            let _ = self.try_reap_supervisor(deadline).await;
+            return false;
+        }
+
+        #[cfg(unix)]
+        {
+            if self.had_control_channel && self.confirmed_event.is_none() {
+                // B1.5: Cancellation-safe command write. Advance `command_written`
+                // ONLY after `writer.write()` succeeds; if the future is dropped
+                // mid-poll, the exact unwritten suffix remains pending for retry.
+                while self.command_written < self.command_bytes.len() {
+                    let Some(writer) = self.control_writer.as_mut() else {
+                        self.command_written = self.command_bytes.len();
+                        break;
+                    };
+                    let write_cap = *self
+                        .write_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+                    let step_deadline = deadline.min(write_cap);
+                    let rem = &self.command_bytes[self.command_written..];
+                    match tokio::time::timeout_at(step_deadline, writer.write(rem)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) => {
+                            // Broken control socket: drop writer so supervisor sees EOF.
+                            self.control_writer.take();
+                            self.command_written = self.command_bytes.len();
+                            break;
+                        }
+                        Ok(Ok(n)) => {
+                            self.command_written += n;
+                        }
+                        Err(_) => {
+                            if Instant::now() >= write_cap {
+                                // Write cap expired: drop writer to trigger EOF escalation
+                                // and continue waiting for supervisor receipt/reap.
+                                self.control_writer.take();
+                                self.command_written = self.command_bytes.len();
+                                break;
+                            }
+                            // Caller's short deadline expired before write cap: keep
+                            // writer and exact `command_written` offset for retry.
+                            return false;
+                        }
+                    }
+                }
+
+                if let Some(reader) = self.control_reader.as_mut() {
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return false;
+                        }
+                        match tokio::time::timeout(remaining, read_supervisor_event(reader)).await {
+                            Ok(SupervisorEvent::Cleaned {
+                                confirmed,
+                                exit_code,
+                                ..
+                            }) => {
+                                self.confirmed_event = Some(confirmed);
+                                if exit_code.is_some() {
+                                    self.leader_exit_code = exit_code;
+                                }
+                                self.control_writer.take();
+                                break;
+                            }
+                            Ok(SupervisorEvent::SpawnError(_)) => {
+                                // Do NOT mark confirmed from `SpawnError` alone;
+                                // close control and require exit code 3 on reap.
+                                self.control_writer.take();
+                                break;
+                            }
+                            Ok(SupervisorEvent::Disconnected | SupervisorEvent::Malformed(_)) => {
+                                self.control_writer.take();
+                                break;
+                            }
+                            Ok(SupervisorEvent::Ready) => {
+                                self.saw_ready = true;
+                                continue;
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                }
+            } else {
+                // Pre-accept or already-received receipt: ensure EOF is signaled.
+                self.control_writer.take();
+            }
+
+            if !self.try_reap_supervisor(deadline).await {
+                return false;
+            }
+            if let Some(mut task) = self.stderr_task.take()
+                && tokio::time::timeout(Duration::from_millis(150), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+            }
+
+            match resolve_stage_cleanup_status(
+                self.had_control_channel,
+                self.saw_ready,
+                self.confirmed_event,
+                self.supervisor_exit_code,
+            ) {
+                CleanupResolution::Settled => {
+                    self.settled = true;
+                    if !self.session_root.as_os_str().is_empty() {
+                        let _ = fs::remove_dir_all(&self.session_root);
+                    }
+                    true
+                }
+                CleanupResolution::Uncertain => {
+                    self.permanently_uncertain = true;
+                    false
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.permanently_uncertain = true;
+            false
+        }
+    }
+}
+
+/// Choose a short base temp directory so `<base>/pt-stg-<16hex>/c.sock` always
+/// stays well below Linux's 107-byte `sun_path` limit (N7).
+fn short_stage_session_base_dir() -> PathBuf {
+    let base = std::env::temp_dir();
+    if base.as_os_str().len() <= 64 {
+        return base;
+    }
+    #[cfg(unix)]
+    {
+        let fallback = PathBuf::from("/tmp");
+        if fallback.is_dir() {
+            return fallback;
+        }
+    }
+    base
+}
+
+/// Persistent `engine-client --stage-session` session owned through a dedicated
+/// per-session `playtime-stage-supervisor` helper process.
+///
+/// `playtime-chat` never sets `PR_SET_CHILD_SUBREAPER`, never scans `/proc`,
+/// and never issues raw numeric `kill` / `kill_process_group` calls for stage
+/// sessions. All process-tree isolation, kernel-verified `waitid(P_PIDFD)` +
+/// `pidfd_send_signal` teardown, and `wait(-1)` `ECHILD` reaping happen inside
+/// the dedicated supervisor process (isolated in its own process group).
+struct StageSessionProcess {
+    supervisor: Option<std::process::Child>,
+    #[cfg(unix)]
+    control_writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    #[cfg(unix)]
+    control_reader: Option<BoundedLineReader<tokio::net::unix::OwnedReadHalf>>,
+    #[cfg(unix)]
+    stdin: Option<tokio::net::unix::pipe::Sender>,
+    #[cfg(not(unix))]
+    stdin: Option<tokio::process::ChildStdin>,
+    #[cfg(unix)]
+    stdout: BoundedLineReader<tokio::net::unix::pipe::Receiver>,
+    #[cfg(not(unix))]
+    stdout: BoundedLineReader<tokio::process::ChildStdout>,
+    stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    session_root: PathBuf,
+    engine_tmp_raw: PathBuf,
+    engine_tmp_canon: PathBuf,
+    #[cfg(unix)]
+    snapshot_root_fd: fs::File,
+    next_request_id: u64,
+    poisoned: bool,
+    had_control_channel: bool,
+    saw_ready: bool,
+    supervisor_cleaned: Option<bool>,
+    leader_exit_code: Option<i32>,
+}
+
+impl Drop for StageSessionProcess {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        // Dropping `stdin` and `control_writer` triggers immediate EOF-driven
+        // tree teardown + ECHILD reaping inside `playtime-stage-supervisor`.
+        self.stdin.take();
+        #[cfg(unix)]
+        self.control_writer.take();
+
+        // B1.5a: Never drop a live `std::process::Child` without arranging
+        // non-signaling reaping, so dropping a workspace never leaves a zombie.
+        let mut reaped_exit_zero = false;
+        if let Some(mut sup) = self.supervisor.take() {
+            match sup.try_wait() {
+                Ok(Some(st)) => {
+                    reaped_exit_zero = st.code() == Some(0);
+                }
+                Ok(None) => reap_child_in_background(sup),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    reap_child_in_background(sup);
+                }
+                Err(_) => {}
+            }
+        }
+        if self.supervisor_cleaned == Some(true)
+            && reaped_exit_zero
+            && !self.session_root.as_os_str().is_empty()
+        {
+            let _ = fs::remove_dir_all(&self.session_root);
+        }
+    }
+}
+
+type StageLaunchResult<L> =
+    std::result::Result<(StageSessionProcess, L), (String, Option<Box<PendingStageCleanup>>)>;
+
+impl StageSessionProcess {
+    /// Synchronously spawns `playtime-stage-supervisor` with `--stage-session`.
+    #[cfg(unix)]
+    fn launch_sync(
+        engine_client: &Path,
+        explicit_supervisor_bin: Option<&Path>,
+        film_dir: Option<&Path>,
+        no_narration: bool,
+    ) -> StageLaunchResult<tokio::net::UnixListener> {
+        let mut program_args = vec![OsString::from("--stage-session")];
+        if let Some(dir) = film_dir {
+            program_args.push(OsString::from("--film-dir"));
+            program_args.push(dir.as_os_str().to_owned());
+        }
+        if no_narration {
+            program_args.push(OsString::from("--film-no-narration"));
+        }
+        Self::launch_sync_args(engine_client, &program_args, explicit_supervisor_bin)
+    }
+
+    /// Synchronously creates private directories, binds the control socket,
+    /// spawns `playtime-stage-supervisor` via `std::process::Command` in its own
+    /// process group (B1.4), and registers async pipes WITHOUT ever dropping a
+    /// spawned child handle on pipe-registration error (B1.5).
+    #[cfg(unix)]
+    fn launch_sync_args(
+        program: &Path,
+        program_args: &[OsString],
+        explicit_supervisor_bin: Option<&Path>,
+    ) -> StageLaunchResult<tokio::net::UnixListener> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::process::CommandExt;
+
+        // Establish wait-only reaper service BEFORE spawning any supervisor so
+        // resource exhaustion fails closed pre-spawn rather than dropping children.
+        ensure_stage_reaper_started().map_err(|e| (e, None))?;
+        let supervisor_bin = resolve_stage_supervisor_bin(explicit_supervisor_bin)
+            .map_err(|e| (e.to_string(), None))?;
+        let token = playtime_local::Token::generate()
+            .map_err(|e| (format!("failed generating stage-session token: {e}"), None))?;
+        let short_id = &token.expose()[..16.min(token.expose().len())];
+        let session_root = short_stage_session_base_dir().join(format!("pt-stg-{short_id}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&session_root)
+            .map_err(|e| {
+                (
+                    format!(
+                        "failed creating private stage-session dir {}: {e}",
+                        session_root.display()
+                    ),
+                    None,
+                )
+            })?;
+
+        let engine_tmp_raw = session_root.join("t");
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&engine_tmp_raw) {
+            let _ = fs::remove_dir_all(&session_root);
+            return Err((
+                format!(
+                    "failed creating private stage engine temp dir {}: {e}",
+                    engine_tmp_raw.display()
+                ),
+                None,
+            ));
+        }
+
+        let engine_tmp_canon = match fs::canonicalize(&engine_tmp_raw) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&session_root);
+                return Err((
+                    format!(
+                        "failed canonicalizing stage engine temp dir {}: {e}",
+                        engine_tmp_raw.display()
+                    ),
+                    None,
+                ));
+            }
+        };
+        let snapshot_root_fd = match openat(
+            rustix::fs::CWD,
+            &engine_tmp_canon,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&session_root);
+                return Err((
+                    format!(
+                        "failed opening stage snapshot root {}: {e}",
+                        engine_tmp_canon.display()
+                    ),
+                    None,
+                ));
+            }
+        };
+
+        let control_sock_path = session_root.join("c.sock");
+        let listener = match tokio::net::UnixListener::bind(&control_sock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&session_root);
+                return Err((
+                    format!(
+                        "failed binding supervisor control socket {}: {e}",
+                        control_sock_path.display()
+                    ),
+                    None,
+                ));
+            }
+        };
+        if let Err(e) = fs::set_permissions(&control_sock_path, fs::Permissions::from_mode(0o600)) {
+            drop(listener);
+            let _ = fs::remove_dir_all(&session_root);
+            return Err((format!("failed securing control socket: {e}"), None));
+        }
+
+        let mut cmd = std::process::Command::new(&supervisor_bin);
+        cmd.arg("--control-sock")
+            .arg(&control_sock_path)
+            .arg("--tmp-dir")
+            .arg(&engine_tmp_canon)
+            .arg("--")
+            .arg(program)
+            .args(program_args)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut supervisor = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(listener);
+                let _ = fs::remove_dir_all(&session_root);
+                return Err((
+                    format!(
+                        "failed to spawn stage supervisor {}: {err}",
+                        supervisor_bin.display()
+                    ),
+                    None,
+                ));
+            }
+        };
+
+        // From this point on, `supervisor` is a live OS child: ANY failure
+        // converts it into `Some(Box<PendingStageCleanup>)` so ownership is NEVER lost.
+        let std_stdin = match supervisor.stdin.take() {
+            Some(s) => s,
+            None => {
+                drop(listener);
+                return Err((
+                    "failed capturing supervised stage-session stdin".into(),
+                    Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                        supervisor,
+                        session_root,
+                    ))),
+                ));
+            }
+        };
+        let std_stdout = match supervisor.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(listener);
+                return Err((
+                    "failed capturing supervised stage-session stdout".into(),
+                    Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                        supervisor,
+                        session_root,
+                    ))),
+                ));
+            }
+        };
+        let std_stderr = match supervisor.stderr.take() {
+            Some(s) => s,
+            None => {
+                drop(listener);
+                return Err((
+                    "failed capturing supervised stage-session stderr".into(),
+                    Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                        supervisor,
+                        session_root,
+                    ))),
+                ));
+            }
+        };
+
+        let stdin = match tokio::net::unix::pipe::Sender::from_owned_fd(OwnedFd::from(std_stdin)) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(listener);
+                return Err((
+                    format!("failed registering stage-session stdin pipe: {e}"),
+                    Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                        supervisor,
+                        session_root,
+                    ))),
+                ));
+            }
+        };
+        let stdout =
+            match tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(std_stdout)) {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(listener);
+                    return Err((
+                        format!("failed registering stage-session stdout pipe: {e}"),
+                        Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                            supervisor,
+                            session_root,
+                        ))),
+                    ));
+                }
+            };
+        let mut stderr =
+            match tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(std_stderr)) {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(listener);
+                    return Err((
+                        format!("failed registering stage-session stderr pipe: {e}"),
+                        Some(Box::new(PendingStageCleanup::from_unconnected_child(
+                            supervisor,
+                            session_root,
+                        ))),
+                    ));
+                }
+            };
+
+        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buf_clone = Arc::clone(&stderr_buf);
+        let stderr_task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.extend_from_slice(&chunk[..n]);
+                        if guard.len() > MAX_STDERR_BYTES {
+                            let excess = guard.len() - MAX_STDERR_BYTES;
+                            guard.drain(..excess);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                supervisor: Some(supervisor),
+                control_writer: None,
+                control_reader: None,
+                stdin: Some(stdin),
+                stdout: BoundedLineReader::new(stdout, MAX_STAGE_SESSION_RESPONSE_BYTES),
+                stderr_buf,
+                stderr_task: Some(stderr_task),
+                session_root,
+                engine_tmp_raw,
+                engine_tmp_canon,
+                snapshot_root_fd,
+                next_request_id: 1,
+                poisoned: true, // Cleared only after handshake `ready` succeeds.
+                had_control_channel: false,
+                saw_ready: false,
+                supervisor_cleaned: None,
+                leader_exit_code: None,
+            },
+            listener,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn launch_sync(
+        _engine_client: &Path,
+        _explicit_supervisor_bin: Option<&Path>,
+        _film_dir: Option<&Path>,
+        _no_narration: bool,
+    ) -> StageLaunchResult<()> {
+        Err((
+            "interactive stage session supervision requires Unix/Linux support".into(),
+            None,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn launch_sync_args(
+        _program: &Path,
+        _program_args: &[OsString],
+        _explicit_supervisor_bin: Option<&Path>,
+    ) -> StageLaunchResult<()> {
+        Err((
+            "interactive stage session supervision requires Unix/Linux support".into(),
+            None,
+        ))
+    }
+
+    #[cfg(unix)]
+    async fn complete_handshake(
+        &mut self,
+        listener: tokio::net::UnixListener,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), String> {
+        let startup_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let accepted = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("stage supervisor startup cancelled".to_owned()),
+            _ = tokio::time::sleep_until(startup_deadline) => {
+                Err("timed out waiting for stage supervisor handshake".to_owned())
+            }
+            res = listener.accept() => res.map(|(stream, _)| stream).map_err(|e| {
+                format!("failed accepting stage supervisor control socket: {e}")
+            }),
+        };
+        drop(listener);
+
+        let stream = accepted?;
+        let (read_half, write_half) = stream.into_split();
+        self.control_reader = Some(BoundedLineReader::new(read_half, 16 * 1024));
+        self.control_writer = Some(write_half);
+        self.had_control_channel = true;
+
+        let reader = self.control_reader.as_mut().unwrap();
+        let ready_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("stage supervisor startup cancelled".to_owned()),
+            _ = tokio::time::sleep_until(startup_deadline) => {
+                Err("timed out waiting for stage supervisor ready event".to_owned())
+            }
+            ev = read_supervisor_event(reader) => Ok(ev),
+        };
+
+        // B1.5: Keep handshake errors strictly separate from cleanup evidence.
+        // Never set `supervisor_cleaned = Some(true)` on timeout or `SpawnError`;
+        // PendingStageCleanup must always reap and verify the supervisor exit status.
+        match ready_res? {
+            SupervisorEvent::Ready => {
+                self.saw_ready = true;
+                self.poisoned = false;
+                Ok(())
+            }
+            SupervisorEvent::SpawnError(err) => Err(err),
+            SupervisorEvent::Cleaned {
+                confirmed,
+                exit_code,
+                ..
+            } => {
+                self.supervisor_cleaned = Some(confirmed);
+                if exit_code.is_some() {
+                    self.leader_exit_code = exit_code;
+                }
+                Err("stage supervisor exited during startup handshake".into())
+            }
+            other => Err(format!("stage supervisor failed handshake ({other:?})")),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn complete_handshake(
+        &mut self,
+        _listener: (),
+        _deadline: Instant,
+        _cancel: CancellationToken,
+    ) -> std::result::Result<(), String> {
+        Err("interactive stage session supervision requires Unix/Linux support".into())
+    }
+
+    fn has_unsolicited_stdout(&self) -> bool {
+        if self.stdout.has_buffered() {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            let mut fds = [rustix::event::PollFd::new(
+                self.stdout.inner_ref(),
+                rustix::event::PollFlags::IN,
+            )];
+            let zero = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(n) if n > 0) {
+                return !fds[0].revents().is_empty();
+            }
+        }
+        false
+    }
+
+    fn control_has_pending_event(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(reader) = self.control_reader.as_ref() else {
+                return true;
+            };
+            if reader.has_buffered() {
+                return true;
+            }
+            let stream: &tokio::net::UnixStream = reader.inner_ref().as_ref();
+            let mut fds = [rustix::event::PollFd::new(
+                stream,
+                rustix::event::PollFlags::IN,
+            )];
+            let zero = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(n) if n > 0) {
+                return !fds[0].revents().is_empty();
+            }
+        }
+        false
+    }
+
+    fn is_poisoned_or_dead(&mut self) -> bool {
+        self.poisoned || self.supervisor_cleaned.is_some() || self.control_has_pending_event()
+    }
+
+    fn stderr_tail(&self) -> String {
+        let guard = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&guard).trim().to_owned()
+    }
+
+    /// Opens a snapshot file strictly within this session's private engine temp
+    /// root, rejecting symlinked ancestors, leaf symlinks, path traversal, and
+    /// non-regular files.
+    fn open_snapshot_file(&self, snapshot_path: &Path) -> std::result::Result<fs::File, String> {
+        let rel = snapshot_path
+            .strip_prefix(&self.engine_tmp_canon)
+            .or_else(|_| snapshot_path.strip_prefix(&self.engine_tmp_raw))
+            .map_err(|_| {
+                format!(
+                    "snapshot path {} is outside session snapshot root {}",
+                    snapshot_path.display(),
+                    self.engine_tmp_canon.display()
+                )
+            })?;
+        let mut segments = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => segments.push(seg),
+                _ => {
+                    return Err(format!(
+                        "snapshot path {} contains disallowed path component",
+                        snapshot_path.display()
+                    ));
+                }
+            }
+        }
+        if segments.is_empty() {
+            return Err("snapshot path points to session root directory".into());
+        }
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            let mut dir_fd: Option<fs::File> = None;
+            for dir_seg in &segments[..segments.len() - 1] {
+                let parent = dir_fd.as_ref().unwrap_or(&self.snapshot_root_fd);
+                let next = openat(
+                    parent,
+                    *dir_seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed traversing snapshot directory component {}: {e}",
+                        dir_seg.to_string_lossy()
+                    )
+                })?;
+                dir_fd = Some(fs::File::from(next));
+            }
+            let leaf = segments[segments.len() - 1];
+            let parent = dir_fd.as_ref().unwrap_or(&self.snapshot_root_fd);
+            let fd = openat(
+                parent,
+                leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("failed opening snapshot {}: {e}", snapshot_path.display()))?;
+            let file = fs::File::from(fd);
+            let meta = file.metadata().map_err(|e| {
+                format!("failed statting snapshot {}: {e}", snapshot_path.display())
+            })?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "snapshot path {} is not a regular file",
+                    snapshot_path.display()
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let full = self.engine_tmp_canon.join(rel);
+            let meta = fs::symlink_metadata(&full)
+                .map_err(|e| format!("failed inspecting snapshot {}: {e}", full.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("snapshot {} is not a regular file", full.display()));
+            }
+            fs::File::open(&full)
+                .map_err(|e| format!("failed opening snapshot {}: {e}", full.display()))
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        expected_op: &str,
+        request: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Value, StageExchangeError> {
+        if self.poisoned {
+            return Err(StageExchangeError::transport(
+                false,
+                "stage session was poisoned by a prior interrupted call",
+            ));
+        }
+        // B2: Reject unsolicited buffered or readable stdout output BEFORE
+        // dispatching the next request so duplicate frames never slip into
+        // subsequent operations (especially `finish`).
+        if self.has_unsolicited_stdout() {
+            self.poisoned = true;
+            return Err(StageExchangeError::transport(
+                false,
+                "stage-session protocol desync: unsolicited output or EOF on stdout before dispatch",
+            ));
+        }
+        if self.control_has_pending_event() {
+            #[cfg(unix)]
+            if let Some(reader) = self.control_reader.as_mut() {
+                let bound = deadline.min(Instant::now() + Duration::from_millis(150));
+                if let Ok(SupervisorEvent::Cleaned {
+                    confirmed,
+                    exit_code,
+                    ..
+                }) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(()),
+                    _ = tokio::time::sleep_until(bound) => Err(()),
+                    ev = read_supervisor_event(reader) => Ok(ev),
+                } {
+                    self.supervisor_cleaned = Some(confirmed);
+                    if exit_code.is_some() {
+                        self.leader_exit_code = exit_code;
+                    }
+                }
+            }
+            self.poisoned = true;
+            return Err(StageExchangeError::transport(
+                false,
+                "stage-session leader exited before request dispatch",
+            ));
+        }
+
+        let soft_deadline = deadline
+            .checked_sub(Duration::from_secs(10))
+            .filter(|d| *d > Instant::now() + Duration::from_secs(1))
+            .unwrap_or(deadline);
+
+        // N1: Check pre-existing cancellation/expiry BEFORE touching stdin so
+        // pre-dispatch aborts do not falsely claim `export_outcome: "uncertain"`.
+        if cancel.is_cancelled() {
+            self.poisoned = true;
+            return Err(StageExchangeError {
+                dispatched: false,
+                kind: StageExchangeErrorKind::Cancelled,
+            });
+        }
+        if Instant::now() >= soft_deadline {
+            self.poisoned = true;
+            return Err(StageExchangeError {
+                dispatched: false,
+                kind: StageExchangeErrorKind::TimedOut,
+            });
+        }
+
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let mut wire_req = request.clone();
+        if let Some(obj) = wire_req.as_object_mut() {
+            obj.insert("request_id".into(), json!(req_id));
+        }
+
+        let mut payload = serde_json::to_string(&wire_req).map_err(|e| {
+            StageExchangeError::transport(
+                false,
+                format!("failed serializing stage-session request: {e}"),
+            )
+        })?;
+        payload.push('\n');
+
+        // Poison before awaiting so a cancelled/dropped future can never leave
+        // a half-exchanged pipe reusable. Cleared only on a valid correlated reply.
+        self.poisoned = true;
+
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            StageExchangeError::transport(false, "stage-session stdin already closed")
+        })?;
+        let stdout = &mut self.stdout;
+
+        #[cfg(unix)]
+        let control_reader = self.control_reader.as_mut();
+
+        let write_attempted = std::sync::atomic::AtomicBool::new(false);
+
+        let line = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(StageExchangeError {
+                    dispatched: write_attempted.load(std::sync::atomic::Ordering::Acquire),
+                    kind: StageExchangeErrorKind::Cancelled,
+                });
+            }
+            _ = tokio::time::sleep_until(soft_deadline) => {
+                return Err(StageExchangeError {
+                    dispatched: write_attempted.load(std::sync::atomic::Ordering::Acquire),
+                    kind: StageExchangeErrorKind::TimedOut,
+                });
+            }
+            res = async {
+                write_attempted.store(true, std::sync::atomic::Ordering::Release);
+                stdin.write_all(payload.as_bytes()).await.map_err(|e| {
+                    StageExchangeError::transport(
+                        true,
+                        format!("stage-session stdin write failed: {e}"),
+                    )
+                })?;
+                stdin.flush().await.map_err(|e| {
+                    StageExchangeError::transport(
+                        true,
+                        format!("stage-session stdin flush failed: {e}"),
+                    )
+                })?;
+                stdout.next_line().await
+            } => res?,
+            ctrl_ev = async {
+                #[cfg(unix)]
+                {
+                    match control_reader {
+                        Some(reader) => read_supervisor_event(reader).await,
+                        None => SupervisorEvent::Disconnected,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<SupervisorEvent>().await
+                }
+            } => {
+                if let SupervisorEvent::Cleaned {
+                    confirmed,
+                    exit_code,
+                    ..
+                } = ctrl_ev
+                {
+                    self.supervisor_cleaned = Some(confirmed);
+                    if exit_code.is_some() {
+                        self.leader_exit_code = exit_code;
+                    }
+                }
+                // Handle normal `close` race: engine may flush its reply and exit
+                // just before stdout is polled. Because `stdout` uses a persistent
+                // `BoundedLineReader`, any partial bytes read before cancellation
+                // are preserved and drained cleanly within 50ms.
+                if let Ok(Ok(final_line)) = tokio::time::timeout(
+                    Duration::from_millis(50),
+                    stdout.next_line(),
+                )
+                .await
+                {
+                    final_line
+                } else {
+                    return Err(StageExchangeError::transport(
+                        write_attempted.load(std::sync::atomic::Ordering::Acquire),
+                        "stage-session leader exited before replying",
+                    ));
+                }
+            }
+        };
+
+        let mut parsed: Value = serde_json::from_str(line.trim()).map_err(|e| {
+            StageExchangeError::transport(true, format!("stage-session emitted invalid JSON: {e}"))
+        })?;
+        // N2: Strip any engine-supplied `snapshot_image` centrally on EVERY response
+        // (including `close` and errors) before local verification.
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.remove("snapshot_image");
+        }
+        validate_stage_response_envelope(&parsed, expected_op, Some(req_id))?;
+        self.poisoned = false;
+        Ok(parsed)
+    }
+
+    fn into_pending_cleanup(mut self, graceful: bool) -> PendingStageCleanup {
+        self.stdin.take();
+        #[cfg(unix)]
+        let control_writer = if self.supervisor_cleaned.is_some() {
+            self.control_writer.take();
+            None
+        } else {
+            self.control_writer.take()
+        };
+        #[cfg(unix)]
+        let control_reader = self.control_reader.take();
+        let supervisor = self.supervisor.take();
+        let stderr_task = self.stderr_task.take();
+        let session_root = std::mem::take(&mut self.session_root);
+        let command_bytes: &'static [u8] = if self.supervisor_cleaned.is_some() {
+            b""
+        } else if graceful {
+            b"graceful\n"
+        } else {
+            b"terminate\n"
+        };
+        PendingStageCleanup {
+            #[cfg(unix)]
+            control_writer,
+            #[cfg(unix)]
+            control_reader,
+            supervisor,
+            stderr_task,
+            session_root,
+            command_bytes,
+            command_written: 0,
+            write_deadline: None,
+            had_control_channel: self.had_control_channel,
+            saw_ready: self.saw_ready,
+            confirmed_event: self.supervisor_cleaned,
+            leader_exit_code: self.leader_exit_code,
+            supervisor_reaped: false,
+            supervisor_exit_code: None,
+            settled: false,
+            permanently_uncertain: false,
+        }
+    }
+}
+
+fn validate_stage_response_envelope(
+    parsed: &Value,
+    expected_op: &str,
+    expected_request_id: Option<u64>,
+) -> std::result::Result<(), StageExchangeError> {
+    let Some(obj) = parsed.as_object() else {
+        return Err(StageExchangeError::transport(
+            true,
+            "stage-session response must be a JSON object",
+        ));
+    };
+    if obj.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err(StageExchangeError::transport(
+            true,
+            "stage-session response missing or unsupported schema_version (expected 1)",
+        ));
+    }
+    let Some(ok) = obj.get("ok").and_then(Value::as_bool) else {
+        return Err(StageExchangeError::transport(
+            true,
+            "stage-session response missing boolean `ok` field",
+        ));
+    };
+    let Some(resp_op) = obj.get("op").and_then(Value::as_str) else {
+        return Err(StageExchangeError::transport(
+            true,
+            "stage-session response missing string `op` field",
+        ));
+    };
+    let op_matches = resp_op == expected_op || (!ok && resp_op == "request");
+    if !op_matches {
+        return Err(StageExchangeError::transport(
+            true,
+            format!(
+                "stage-session response desync: requested op {expected_op:?}, received op {resp_op:?} (ok={ok})"
+            ),
+        ));
+    }
+    // B2: Require exact `request_id` equality on EVERY response to a dispatched
+    // Playtime request — including `op: "request"` errors — so delayed
+    // uncorrelated errors can never be accepted as replies to `finish` or other ops.
+    if let Some(expected_id) = expected_request_id {
+        let got_id = obj.get("request_id").and_then(Value::as_u64);
+        if got_id != Some(expected_id) {
+            return Err(StageExchangeError::transport(
+                true,
+                format!(
+                    "stage-session response correlation mismatch: expected request_id={expected_id}, got {:?}",
+                    obj.get("request_id")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_cli_exit_response(
+    program: &Path,
+    exit_code: Option<i32>,
+    stdout_str: String,
+    stderr_str: String,
+    cleanup_uncertain: bool,
+) -> Value {
+    let code = exit_code.unwrap_or(-1);
+    let parsed_json =
+        (!stdout_str.is_empty()).then(|| serde_json::from_str::<Value>(&stdout_str).ok());
+    if exit_code == Some(0) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), json!(true));
+        obj.insert("exit_code".into(), json!(0));
+        if cleanup_uncertain {
+            obj.insert("cleanup_uncertain".into(), json!(true));
+        }
+        if let Some(Some(parsed)) = parsed_json {
+            obj.insert("data".into(), parsed);
+        } else if !stdout_str.is_empty() {
+            obj.insert("stdout".into(), json!(stdout_str));
+        }
+        if !stderr_str.is_empty() {
+            obj.insert("stderr".into(), json!(stderr_str));
+        }
+        Value::Object(obj)
+    } else {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), json!(false));
+        obj.insert("exit_code".into(), json!(code));
+        if cleanup_uncertain {
+            obj.insert("cleanup_uncertain".into(), json!(true));
+        }
+        let parsed_err_json = parsed_json.flatten().or_else(|| {
+            (!stderr_str.is_empty())
+                .then(|| serde_json::from_str::<Value>(&stderr_str).ok())
+                .flatten()
+        });
+        let structured_msg = parsed_err_json
+            .as_ref()
+            .and_then(extract_structured_cli_error);
+        if let Some(parsed) = parsed_err_json {
+            obj.insert("data".into(), parsed);
+        } else if !stdout_str.is_empty() {
+            obj.insert("stdout".into(), json!(stdout_str));
+        }
+        let raw_err = if let Some(msg) = structured_msg {
+            msg
+        } else if !stderr_str.is_empty() {
+            stderr_str.clone()
+        } else if !stdout_str.is_empty() {
+            stdout_str.clone()
+        } else {
+            format!("{} exited with status {code}", program.display())
+        };
+        let friendly_err = if raw_err.contains("control socket I/O failed")
+            && (raw_err.contains("Connection refused")
+                || raw_err.contains("No such file or directory"))
+        {
+            format!("Space Wars app is not running ({raw_err})")
+        } else {
+            raw_err
+        };
+        obj.insert("error".into(), json!(friendly_err));
+        if !stderr_str.is_empty() && obj.get("data").is_none() {
+            obj.insert("stderr".into(), json!(stderr_str));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_cli_command_os_non_linux(
     program: &Path,
     args: &[OsString],
     deadline: Instant,
@@ -3053,10 +6875,11 @@ async fn run_cli_command_os(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
-    cmd.process_group(0);
+    cmd.kill_on_drop(true).process_group(0);
+    #[cfg(not(unix))]
+    cmd.kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -3095,9 +6918,6 @@ async fn run_cli_command_os(
         buf
     });
 
-    // Leave a 10s safety margin before Playtime's hard command_seconds deadline so
-    // slow CLI invocations (such as heavy remote NES analysis) return a clean
-    // tool error instead of stopping the turn as infrastructure_failure.
     let soft_deadline = deadline
         .checked_sub(Duration::from_secs(10))
         .filter(|d| *d > Instant::now() + Duration::from_secs(1))
@@ -3107,19 +6927,27 @@ async fn run_cli_command_os(
     let wait_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            cleanup_uncertain = terminate_process_group(&mut child, #[cfg(unix)] pgid).await;
+            cleanup_uncertain = terminate_process_group(
+                &mut child,
+                #[cfg(unix)]
+                pgid,
+            )
+            .await;
             Err("command cancelled".to_owned())
         }
         _ = tokio::time::sleep_until(soft_deadline) => {
-            cleanup_uncertain = terminate_process_group(&mut child, #[cfg(unix)] pgid).await;
+            cleanup_uncertain = terminate_process_group(
+                &mut child,
+                #[cfg(unix)]
+                pgid,
+            )
+            .await;
             timed_out = true;
             Err("command timed out".to_owned())
         }
         status = child.wait() => status.map_err(|e| format!("wait failed: {e}")),
     };
 
-    // Bound pipe reader joins so a lingering grandchild holding an inherited fd
-    // can never stall cancellation or timeout recovery past our deadline.
     let pipe_grace = Duration::from_millis(100);
     let stdout_bytes = match tokio::time::timeout(pipe_grace, &mut stdout_task).await {
         Ok(Ok(bytes)) => bytes,
@@ -3152,64 +6980,13 @@ async fn run_cli_command_os(
             }
             Value::Object(obj)
         }
-        Ok(status) => {
-            let code = status.code().unwrap_or(-1);
-            let parsed_json =
-                (!stdout_str.is_empty()).then(|| serde_json::from_str::<Value>(&stdout_str).ok());
-            if status.success() {
-                let mut obj = serde_json::Map::new();
-                obj.insert("ok".into(), json!(true));
-                obj.insert("exit_code".into(), json!(code));
-                if let Some(Some(parsed)) = parsed_json {
-                    obj.insert("data".into(), parsed);
-                } else if !stdout_str.is_empty() {
-                    obj.insert("stdout".into(), json!(stdout_str));
-                }
-                if !stderr_str.is_empty() {
-                    obj.insert("stderr".into(), json!(stderr_str));
-                }
-                Value::Object(obj)
-            } else {
-                let mut obj = serde_json::Map::new();
-                obj.insert("ok".into(), json!(false));
-                obj.insert("exit_code".into(), json!(code));
-                let parsed_err_json = parsed_json.flatten().or_else(|| {
-                    (!stderr_str.is_empty())
-                        .then(|| serde_json::from_str::<Value>(&stderr_str).ok())
-                        .flatten()
-                });
-                let structured_msg = parsed_err_json
-                    .as_ref()
-                    .and_then(extract_structured_cli_error);
-                if let Some(parsed) = parsed_err_json {
-                    obj.insert("data".into(), parsed);
-                } else if !stdout_str.is_empty() {
-                    obj.insert("stdout".into(), json!(stdout_str));
-                }
-                let raw_err = if let Some(msg) = structured_msg {
-                    msg
-                } else if !stderr_str.is_empty() {
-                    stderr_str.clone()
-                } else if !stdout_str.is_empty() {
-                    stdout_str.clone()
-                } else {
-                    format!("{} exited with status {code}", program.display())
-                };
-                let friendly_err = if raw_err.contains("control socket I/O failed")
-                    && (raw_err.contains("Connection refused")
-                        || raw_err.contains("No such file or directory"))
-                {
-                    format!("Space Wars app is not running ({raw_err})")
-                } else {
-                    raw_err
-                };
-                obj.insert("error".into(), json!(friendly_err));
-                if !stderr_str.is_empty() && obj.get("data").is_none() {
-                    obj.insert("stderr".into(), json!(stderr_str));
-                }
-                Value::Object(obj)
-            }
-        }
+        Ok(status) => format_cli_exit_response(
+            program,
+            status.code(),
+            stdout_str,
+            stderr_str,
+            cleanup_uncertain,
+        ),
     }
 }
 
@@ -3379,10 +7156,113 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+#[cfg(unix)]
+fn write_atomic_in_dir(dir_fd: &fs::File, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid single-component filename",
+        ));
+    }
+    if let Ok(st) = statat(dir_fd, filename, AtFlags::SYMLINK_NOFOLLOW)
+        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink {filename}"),
+        ));
+    }
+    let nonce = playtime_local::Token::generate()
+        .map(|t| t.expose().to_owned())
+        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let tmp_name = format!(".{filename}.{nonce}.tmp");
+    let tmp_fd = openat(
+        dir_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(std::io::Error::from)?;
+    let mut file = fs::File::from(tmp_fd);
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = renameat(dir_fd, &tmp_name, dir_fd, filename).map_err(std::io::Error::from) {
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        let dir_fd = openat(
+            rustix::fs::CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let dir_file = fs::File::from(dir_fd);
+        write_atomic_in_dir(&dir_file, filename, bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink {}", path.display()),
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| std::borrow::Cow::Borrowed("file"));
+        let nonce = playtime_local::Token::generate()
+            .map(|t| t.expose().to_owned())
+            .unwrap_or_else(|_| format!("{}", std::process::id()));
+        let tmp = parent.join(format!(".{stem}.{nonce}.tmp"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -4346,33 +8226,12 @@ mod tests {
         }
         assert!(!priv_script.exists());
 
-        // 3. Live thin pass-through via fake engine-client binary (verifying temp script cleanup + missing film_dir guard + N2 check_ready).
+        // 3. Live check_ready (engine-client alone) + missing film_dir guard (no spawn required).
+        // Supervised live `spacewars_film_play` & generic CLI timeout/grandchild tests
+        // live in `tests/spacewars_stage_session.rs` where Cargo always builds
+        // `CARGO_BIN_EXE_playtime-stage-supervisor`.
         let fake_client = dir.join("fake-engine-client.sh");
-        let argv_log = dir.join("argv.log");
-        let script_path_log = dir.join("script-path.log");
-        fs::write(
-            &fake_client,
-            format!(
-                "#!/usr/bin/env bash\n\
-                 echo \"$*\" > {:?}\n\
-                 if [[ \"$1\" == \"--film-schema\" ]]; then\n\
-                   echo '{{\"schema_version\":1,\"example\":{{\"title\":\"Ex\"}}}}'\n\
-                 elif [[ \"$1\" == \"--film-validate\" ]]; then\n\
-                   echo \"$2\" > {:?}\n\
-                   echo 'OK: validated'\n\
-                 elif [[ \"$1\" == \"--film\" ]]; then\n\
-                   echo \"$2\" > {:?}\n\
-                   test -f \"$2\" || exit 2\n\
-                   echo '{{\"schema_version\":1,\"ok\":true,\"output_path\":\"/tmp/fake.mp4\"}}'\n\
-                 else\n\
-                   exit 1\n\
-                 fi\n",
-                argv_log.to_string_lossy(),
-                script_path_log.to_string_lossy(),
-                script_path_log.to_string_lossy(),
-            ),
-        )
-        .unwrap();
+        fs::write(&fake_client, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
 
         let film_dir = dir.join("films");
@@ -4391,26 +8250,6 @@ mod tests {
             .check_ready(deadline, cancel.clone())
             .await
             .expect("engine-client alone must satisfy check_ready");
-
-        // B2 regression: timeout terminates entire process group (including inherited-pipe grandchild) promptly.
-        let sleeper = dir.join("fake-sleeper.sh");
-        fs::write(&sleeper, "#!/usr/bin/env bash\nsleep 5 &\nwait\n").unwrap();
-        fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o755)).unwrap();
-        let started = Instant::now();
-        let timeout_res = run_cli_command_os(
-            &sleeper,
-            &[],
-            Instant::now() + Duration::from_millis(120),
-            CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(timeout_res["ok"], false);
-        assert_eq!(timeout_res["timed_out"], true);
-        assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "process-group timeout must not wait for 5s grandchild (took {:?})",
-            started.elapsed()
-        );
 
         // N6 regression: non-UTF-8 film_dir never panics tool_status serialization.
         #[cfg(unix)]
@@ -4442,55 +8281,6 @@ mod tests {
             };
             assert!(status_res["film_dir"].is_string());
         }
-
-        let Outcome::Tool(schema_res) = live_ws
-            .execute_tool(
-                &ToolRequest {
-                    name: "spacewars_film_play".into(),
-                    arguments: json!({"get_schema": true}),
-                },
-                deadline,
-                cancel.clone(),
-            )
-            .await
-        else {
-            panic!("expected schema outcome");
-        };
-        assert_eq!(schema_res["ok"], true);
-        assert_eq!(schema_res["data"]["schema_version"], 1);
-
-        let Outcome::Tool(film_res) = live_ws
-            .execute_tool(
-                &ToolRequest {
-                    name: "spacewars_film_play".into(),
-                    arguments: json!({
-                        "script": {
-                            "title": "Live Test",
-                            "beats": [{"type": "hold", "seconds": 1.0}]
-                        },
-                        "fps": 60,
-                        "no_narration": true
-                    }),
-                },
-                deadline,
-                cancel.clone(),
-            )
-            .await
-        else {
-            panic!("expected film outcome");
-        };
-        assert_eq!(film_res["ok"], true);
-        assert_eq!(film_res["data"]["output_path"], "/tmp/fake.mp4");
-        let logged_argv = fs::read_to_string(&argv_log).unwrap();
-        assert!(logged_argv.contains("--film-dir"));
-        assert!(logged_argv.contains("--film-json"));
-        assert!(logged_argv.contains("--film-fps 60"));
-        assert!(logged_argv.contains("--film-no-narration"));
-        let temp_script = PathBuf::from(fs::read_to_string(&script_path_log).unwrap().trim());
-        assert!(
-            !temp_script.exists(),
-            "temp cue-sheet JSON must be deleted after engine-client returns"
-        );
 
         // Missing film_dir must fail cleanly without spawning engine-client.
         let no_dir_target = SpacewarsTarget::Live {
@@ -4672,5 +8462,1165 @@ mod tests {
         let _ = call(&mut ws, "spacewars_scene_clear", json!({})).await;
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn simulated_stage_session_supports_step_bookmark_rewind_snapshots_and_close() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-sim-stage-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("spacewars-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        let mut ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, true, false, notes).unwrap();
+
+        let Outcome::Tool(schema) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"get_schema": true}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool schema outcome");
+        };
+        assert_eq!(schema["ok"], true);
+        assert_eq!(schema["source"], "simulated");
+        assert!(schema["data"]["playtime_constraints"].is_object());
+
+        let Outcome::ToolWithImages {
+            result: started,
+            images: start_imgs,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "start", "title": "Sim Show", "snapshot": true}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected ToolWithImages on simulated start(snapshot=true)");
+        };
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["sim_tick"], 0);
+        // N5: stage scene reports stage tick 0 rather than live-app tick 240.
+        assert_eq!(started["scene"]["tick"], 0);
+        assert_eq!(start_imgs.len(), 1);
+        assert_eq!(start_imgs[0].media_type, "image/png");
+        let frozen_digest = start_imgs[0].sha256.clone();
+        let frozen_event = started["scene"]["clock"]["event"].clone();
+
+        // N5: mutating the separate simulated live application MUST NOT affect the
+        // frozen stage session's scene state or PNG snapshot digest.
+        let Outcome::Tool(live_trig) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on live clock trigger");
+        };
+        assert_eq!(live_trig["ok"], true);
+        let Outcome::ToolWithImages {
+            result: snap_after_app,
+            images: snap_after_imgs,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "snapshot"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected ToolWithImages on frozen snapshot");
+        };
+        assert_eq!(snap_after_app["sim_tick"], 0);
+        assert_eq!(snap_after_app["scene"]["clock"]["event"], frozen_event);
+        assert_eq!(
+            snap_after_imgs[0].sha256, frozen_digest,
+            "N5: unrelated simulated live-app mutation must not alter frozen stage snapshot"
+        );
+
+        // N5: conditional `until` step uses requested `timeout_seconds` (2.0s => 120 ticks)
+        // and defaults to 15.0s (900 ticks), bounded by remaining stage duration.
+        let Outcome::Tool(until_2s) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({
+                        "request": {
+                            "op": "step",
+                            "until": {"event_idle": true},
+                            "timeout_seconds": 2.0
+                        }
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on until step");
+        };
+        assert_eq!(until_2s["ok"], true);
+        assert_eq!(
+            until_2s["sim_tick"], 120,
+            "2.0s timeout must advance 120 ticks at 60 Hz"
+        );
+        assert_eq!(until_2s["authoritative"], false);
+        assert!(until_2s["condition_matched"].is_null());
+
+        let Outcome::Tool(until_default) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({
+                        "request": {
+                            "op": "step",
+                            "until": {"event_idle": true}
+                        }
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on default until step");
+        };
+        assert_eq!(
+            until_default["sim_tick"],
+            120 + 900,
+            "default until timeout (15.0s) must advance 900 ticks"
+        );
+        // Rewind back to tick 0 before continuing the rest of the scenario checks.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "rewind", "to_tick": 0}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+
+        // N5: multi-beat cue uses engine-valid `"type"` discriminator, advances
+        // sim_tick for `hold` beats, and rejects >32 beats, `until: null`, and
+        // conflicting/empty selectors.
+        let Outcome::Tool(multi_cue) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({
+                        "request": {
+                            "op": "cue",
+                            "beats": [
+                                {"type": "hold", "seconds": 0.5},
+                                {"type": "caption", "text": "hello"}
+                            ]
+                        }
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on multi-beat cue");
+        };
+        assert_eq!(multi_cue["ok"], true);
+        assert_eq!(multi_cue["history_len"], 2);
+        assert_eq!(multi_cue["sim_tick"], 30, "0.5s hold must advance 30 ticks");
+
+        let Outcome::Tool(bad_until_null) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "until": null}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on until: null");
+        };
+        assert_eq!(bad_until_null["ok"], false);
+
+        // N5: unknown StageBeat type and sub-0.05s timeout_seconds are rejected.
+        let Outcome::Tool(bad_beat_type) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "cue", "beat": {"type": "bogus"}}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on unknown beat type");
+        };
+        assert_eq!(bad_beat_type["ok"], false);
+
+        let Outcome::Tool(bad_small_timeout) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "until": {"event_idle": true}, "timeout_seconds": 0.01}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on timeout_seconds < 0.05");
+        };
+        assert_eq!(bad_small_timeout["ok"], false);
+
+        let too_many_beats: Vec<Value> = (0..33)
+            .map(|i| json!({"type": "caption", "text": format!("b{i}")}))
+            .collect();
+        let Outcome::Tool(bad_cue_len) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "cue", "beats": too_many_beats}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on >32 beats");
+        };
+        assert_eq!(bad_cue_len["ok"], false);
+
+        let Outcome::Tool(bad_step) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "ticks": 10, "seconds": 1.0}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on conflicting step selectors");
+        };
+        assert_eq!(bad_step["ok"], false);
+
+        let Outcome::Tool(bad_rewind) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "rewind"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool rejection on missing rewind selector");
+        };
+        assert_eq!(bad_rewind["ok"], false);
+
+        let Outcome::Tool(step1) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "ticks": 60}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on step without snapshot");
+        };
+        assert_eq!(step1["ok"], true);
+        assert_eq!(step1["sim_tick"], 90);
+        assert_eq!(step1["scene"]["tick"], 90);
+
+        let Outcome::Tool(bm) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "bookmark", "name": "act1"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on bookmark");
+        };
+        assert_eq!(bm["ok"], true);
+
+        let Outcome::Tool(step2) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "ticks": 90}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on step2");
+        };
+        assert_eq!(step2["sim_tick"], 180);
+
+        let Outcome::ToolWithImages {
+            result: rewound,
+            images: rw_imgs,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "rewind", "to_bookmark": "act1", "snapshot": true}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected ToolWithImages on rewind(snapshot=true)");
+        };
+        assert_eq!(rewound["ok"], true);
+        assert_eq!(rewound["rewound_from_tick"], 180);
+        assert_eq!(rewound["sim_tick"], 90);
+        assert_eq!(rw_imgs.len(), 1);
+
+        // N5: numeric rewind to tick 0 clears instantaneous tick-0 cues AND invalidates bookmarks.
+        let Outcome::Tool(rw0) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "rewind", "to_tick": 0}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on numeric rewind to 0");
+        };
+        assert_eq!(rw0["ok"], true);
+        assert_eq!(rw0["sim_tick"], 0);
+        assert_eq!(rw0["history_len"], 0);
+        let Outcome::Tool(stale_bm) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "rewind", "to_bookmark": "act1"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool error on discarded bookmark");
+        };
+        assert_eq!(stale_bm["ok"], false);
+
+        let Outcome::Tool(finished) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "finish"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool on finish");
+        };
+        assert_eq!(finished["ok"], true);
+
+        // N5: workspace cleanup clears simulated stage session just like live mode.
+        let residuals = ws.cleanup(Instant::now() + Duration::from_secs(2)).await;
+        assert!(residuals.is_empty());
+        let Outcome::Tool(after_cleanup) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "state"}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool error after cleanup");
+        };
+        assert_eq!(after_cleanup["ok"], false);
+
+        // Simulated `max_duration_seconds` enforcement: reject direct steps AND
+        // complete cue batches that would exceed remaining stage duration BEFORE mutation.
+        let Outcome::Tool(short_start) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({
+                        "request": {
+                            "op": "start",
+                            "title": "One Second Stage",
+                            "max_duration_seconds": 1.0
+                        }
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool");
+        };
+        assert_eq!(short_start["ok"], true);
+        let Outcome::Tool(over_step) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "step", "ticks": 61}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool");
+        };
+        assert_eq!(over_step["ok"], false);
+        let Outcome::Tool(over_cue) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({
+                        "request": {
+                            "op": "cue",
+                            "beats": [
+                                {"type": "hold", "seconds": 0.6},
+                                {"type": "hold", "seconds": 0.6}
+                            ]
+                        }
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool");
+        };
+        assert_eq!(over_cue["ok"], false);
+        let Outcome::Tool(still_zero) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_stage_session".into(),
+                    arguments: json!({"request": {"op": "state"}}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!("expected Tool");
+        };
+        assert_eq!(
+            still_zero["sim_tick"], 0,
+            "rejected duration-overflow step/cue must not mutate stage tick"
+        );
+        assert_eq!(still_zero["history_len"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spacewars_64k_documented_settings_pass_conversation_headroom() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-64k-headroom-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let ws = SpacewarsWorkspace::open(
+            SpacewarsTarget::Simulated,
+            false,
+            false,
+            dir.join("notes.md"),
+        )
+        .unwrap();
+        let config = ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("0".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("1".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.spacewars_instructions(),
+            inventory: ws.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::SpacewarsV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 1042,
+                limits: CommonLimits {
+                    wall_seconds: 60.try_into().unwrap(),
+                    generated_tokens: 4_096.try_into().unwrap(),
+                    tokens_per_call: 2_048.try_into().unwrap(),
+                    context_tokens: 65_536.try_into().unwrap(),
+                    model_seconds: 30.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 8_192.try_into().unwrap(),
+                    log_bytes: (1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+                scratchpad: false,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 2_048.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        config
+            .check_headroom("Direct a short Space Wars stage play with a duck and a crow.")
+            .expect("documented 64K Space Wars settings must satisfy initial context headroom");
+    }
+
+    #[test]
+    fn stage_cleanup_resolution_enforces_exit_status_and_receipts() {
+        // B1.5: handshake timeout / post-spawn failure with exit 2 or 1 or signal -> Uncertain.
+        assert_eq!(
+            resolve_stage_cleanup_status(true, false, None, Some(2)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, None, Some(1)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, Some(true), Some(2)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, Some(true), None),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(false, false, None, None),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(false, false, None, Some(2)),
+            CleanupResolution::Uncertain
+        );
+        // Contradictory: post-accept exit 0 without confirmed receipt -> Uncertain.
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, None, Some(0)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, Some(false), Some(0)),
+            CleanupResolution::Uncertain
+        );
+        // Contradictory pre-spawn exit 3 after `ready` or `cleaned` receipt -> Uncertain.
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, None, Some(3)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, false, Some(true), Some(3)),
+            CleanupResolution::Uncertain
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(true, false, Some(false), Some(3)),
+            CleanupResolution::Uncertain
+        );
+        // Valid settled paths:
+        // 1) Post-accept Confirmed receipt + exit 0
+        assert_eq!(
+            resolve_stage_cleanup_status(true, true, Some(true), Some(0)),
+            CleanupResolution::Settled
+        );
+        // 2) Pre-accept disconnect where supervisor ran to ECHILD and exited 0
+        assert_eq!(
+            resolve_stage_cleanup_status(false, false, None, Some(0)),
+            CleanupResolution::Settled
+        );
+        // 3) Proven pre-spawn exit 3 (zero child ever created, no ready/cleaned observed)
+        assert_eq!(
+            resolve_stage_cleanup_status(true, false, None, Some(3)),
+            CleanupResolution::Settled
+        );
+        assert_eq!(
+            resolve_stage_cleanup_status(false, false, None, Some(3)),
+            CleanupResolution::Settled
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_session_compaction_framing_and_correlation_enforce_budgets_and_request_ids() {
+        // N4: large response with 64 long bookmarks, 192 history entries, and 24 leases
+        // compacts within encoded tool-message budget AND passes the real Playtime
+        // controller's `fit_result` inside a 3-call batch under output_bytes=8192!
+        let history: Vec<Value> = (0..192)
+            .map(|i| {
+                json!({
+                    "index": i,
+                    "start_tick": i * 6,
+                    "end_tick": (i + 1) * 6,
+                    "type": "hold",
+                    "summary": format!("hold beat number {i} with extra narrative padding")
+                })
+            })
+            .collect();
+        let bookmarks: Vec<Value> = (0..64)
+            .map(|i| {
+                json!({
+                    "name": format!("bookmark-{i:02}-{}", "x".repeat(52)),
+                    "sim_tick": i * 10,
+                    "entry_count": i
+                })
+            })
+            .collect();
+        let completed_leases: Vec<Value> = (0..24)
+            .map(|i| {
+                json!({
+                    "lease_id": i,
+                    "actor": "clock.duck:1",
+                    "directive": "goto",
+                    "status": "arrived"
+                })
+            })
+            .collect();
+        let mut resp = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "sim_tick": 1152,
+            "sim_seconds": 19.2,
+            "history_len": history.len(),
+            "bookmarks": bookmarks,
+            "film_result": {"ok": true, "output_path": "/tmp/show.mp4"},
+            "snapshot_image": {"width": 320, "height": 180, "bytes": 4200, "sha256": "a".repeat(64)},
+            "history": history,
+            "scene": {"scenario": "clock", "tick": 1152, "completed_leases": completed_leases},
+        });
+        assert!(encoded_stage_tool_message_bytes(&resp) > 20_000);
+        compact_stage_session_response(&mut resp);
+        let compact_encoded = encoded_stage_tool_message_bytes(&resp);
+        assert!(
+            compact_encoded <= STAGE_RESPONSE_COMPACT_THRESHOLD_BYTES,
+            "compacted encoded tool message was {compact_encoded} B > {STAGE_RESPONSE_COMPACT_THRESHOLD_BYTES} B"
+        );
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["sim_tick"], 1152);
+        assert_eq!(resp["film_result"]["ok"], true);
+        assert!(resp["history_omitted"].as_u64().unwrap_or(0) > 0);
+        assert!(resp["bookmarks_omitted"].as_u64().unwrap_or(0) > 0);
+
+        // N1/N4: Failed `finish` with 16 KiB noisy stderr compacts well under an
+        // 8-call controller quota (1024 B) while preserving export_outcome="uncertain".
+        let mut noisy_err = StageExchangeError::transport(
+            true,
+            "stage-session crashed after finish",
+        )
+        .into_json("finish", "E".repeat(16 * 1024), false);
+        assert!(encoded_stage_tool_message_bytes(&noisy_err) > 16_000);
+        compact_stage_session_response(&mut noisy_err);
+        assert!(encoded_stage_tool_message_bytes(&noisy_err) <= 960);
+        assert_eq!(noisy_err["ok"], false);
+        assert_eq!(noisy_err["export_outcome"], "uncertain");
+        assert_eq!(noisy_err["session_closed"], true);
+
+        // Verify BOTH scenarios by inspecting the ACTUAL post-fit `EffectKind::Model`
+        // messages delivered to the model on step 2 (not pre-fit `Event::ToolResult`).
+        struct BatchInspectEffects {
+            call_count: usize,
+            resp: Value,
+            step: usize,
+            observed_tool_messages: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        #[async_trait::async_trait]
+        impl Effects for BatchInspectEffects {
+            async fn execute(
+                &mut self,
+                effect: &Effect,
+                _deadline: Instant,
+                _cancel: CancellationToken,
+                _chunks: mpsc::Sender<Value>,
+            ) -> Outcome {
+                match &effect.kind {
+                    EffectKind::StartWorkspace => Outcome::WorkspaceStarted,
+                    EffectKind::Model(req) => {
+                        self.step += 1;
+                        if self.step == 1 {
+                            let calls: Vec<Value> = (0..self.call_count)
+                                .map(|_| {
+                                    json!({
+                                        "function": {
+                                            "name": "spacewars_stage_session",
+                                            "arguments": {"request": {"op": "state"}}
+                                        }
+                                    })
+                                })
+                                .collect();
+                            Outcome::ModelCompleted {
+                                response: ModelResponse {
+                                    message: json!({
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": calls,
+                                    }),
+                                    done: true,
+                                    prompt_tokens: Some(400),
+                                    generated_tokens: Some(64),
+                                },
+                                finish_reason: "tool_calls".into(),
+                            }
+                        } else {
+                            let tool_msgs: Vec<Value> = req
+                                .messages
+                                .iter()
+                                .filter(|m| m["role"] == "tool")
+                                .cloned()
+                                .collect();
+                            *self.observed_tool_messages.lock().unwrap() = tool_msgs;
+                            Outcome::ModelCompleted {
+                                response: ModelResponse {
+                                    message: json!({"role": "assistant", "content": "Done."}),
+                                    done: true,
+                                    prompt_tokens: Some(1200),
+                                    generated_tokens: Some(10),
+                                },
+                                finish_reason: "stop".into(),
+                            }
+                        }
+                    }
+                    EffectKind::Tool(_) => Outcome::Tool(self.resp.clone()),
+                    EffectKind::Cleanup => Outcome::Cleaned(vec![]),
+                    _ => Outcome::Failed("unexpected effect".into()),
+                }
+            }
+            async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+                vec![]
+            }
+        }
+
+        let run_batch_check = |tag: &str, call_count: usize, payload: Value| {
+            let tag = tag.to_owned();
+            async move {
+                let dir = std::env::temp_dir().join(format!(
+                    "playtime-n4-fit-{tag}-{}",
+                    playtime_local::Token::generate().unwrap().expose()
+                ));
+                playtime_local::PrivateDirectory::open(&dir, true).unwrap();
+                let session_dir = dir.join("session");
+                playtime_local::PrivateDirectory::open(&session_dir, true).unwrap();
+                let ws = SpacewarsWorkspace::open(
+                    SpacewarsTarget::Simulated,
+                    false,
+                    false,
+                    dir.join("notes.md"),
+                )
+                .unwrap();
+                let cfg = ConversationConfig {
+                    schema_version: 2,
+                    model: Sha256Digest::new("0".repeat(64)).unwrap(),
+                    workspace: Sha256Digest::new("1".repeat(64)).unwrap(),
+                    instructions: crate::prompt::AgentPrompt::Playtime.spacewars_instructions(),
+                    inventory: ws.inventory(),
+                    mode: RunMode::Simulation,
+                    execution: ExecutionConfig {
+                        tool_profile: ToolProfile::SpacewarsV1,
+                        tool_policy: ToolPolicy::Simulation,
+                        sampling_seed: 7,
+                        limits: CommonLimits {
+                            wall_seconds: 60.try_into().unwrap(),
+                            generated_tokens: 4_096.try_into().unwrap(),
+                            tokens_per_call: 2_048.try_into().unwrap(),
+                            context_tokens: 65_536.try_into().unwrap(),
+                            model_seconds: 30.try_into().unwrap(),
+                            command_seconds: 30.try_into().unwrap(),
+                            output_bytes: 8_192.try_into().unwrap(),
+                            log_bytes: (1024 * 1024).try_into().unwrap(),
+                        },
+                        workshop: None,
+                        scratchpad: false,
+                    },
+                    compaction: CompactionSettings {
+                        allow_finish_run: false,
+                        summary_tokens: 2_048.try_into().unwrap(),
+                        ..Default::default()
+                    },
+                };
+                let session = Session::create(&session_dir, cfg).unwrap();
+                let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let effects = Arc::new(Mutex::new(BatchInspectEffects {
+                    call_count,
+                    resp: payload,
+                    step: 0,
+                    observed_tool_messages: Arc::clone(&observed),
+                }));
+                let (tx, mut rx) = runtime::events();
+                let done = runtime::run_turn(
+                    session,
+                    "Inspect stage".into(),
+                    effects,
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                while rx.try_recv().is_ok() {}
+                assert_eq!(done.result.reason, StopReason::AgentFinished);
+                let msgs = observed.lock().unwrap().clone();
+                let _ = fs::remove_dir_all(&dir);
+                msgs
+            }
+        };
+
+        // 1) 3-call batch of bulky 64-bookmark + 192-history `state` under output_bytes=8192
+        let three_msgs = run_batch_check("3call", 3, resp.clone()).await;
+        assert_eq!(three_msgs.len(), 3);
+        for msg in &three_msgs {
+            let content = msg["content"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(content).unwrap();
+            assert!(
+                parsed.get("context_truncated").is_none(),
+                "N4 regression: 3-call stage response hit generic controller truncation: {parsed}"
+            );
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["sim_tick"], 1152);
+            assert_eq!(parsed["film_result"]["ok"], true);
+        }
+
+        // 2) 8-call batch of 16 KiB-stderr `finish` error (`export_outcome="uncertain"`) under output_bytes=8192
+        let eight_msgs = run_batch_check("8call-err", 8, noisy_err.clone()).await;
+        assert_eq!(eight_msgs.len(), 8);
+        for msg in &eight_msgs {
+            let content = msg["content"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(content).unwrap();
+            assert!(
+                parsed.get("context_truncated").is_none(),
+                "N1/N4 regression: 8-call finish error hit generic truncation: {parsed}"
+            );
+            assert_eq!(parsed["ok"], false);
+            assert_eq!(parsed["export_outcome"], "uncertain");
+            assert_eq!(parsed["session_closed"], true);
+        }
+
+        // 3) 8-call batch with Unicode stderr (`é` x 200 -> UTF-16 JSON-escaped expansion in controller!)
+        let mut unicode_err = StageExchangeError {
+            dispatched: true,
+            kind: StageExchangeErrorKind::TimedOut,
+        }
+        .into_json("finish", "é".repeat(200), false);
+        compact_stage_session_response(&mut unicode_err);
+        assert!(encoded_stage_tool_message_bytes(&unicode_err) <= 960);
+        let unicode_msgs = run_batch_check("8call-unicode", 8, unicode_err).await;
+        assert_eq!(unicode_msgs.len(), 8);
+        for msg in &unicode_msgs {
+            let content = msg["content"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(content).unwrap();
+            assert!(
+                parsed.get("context_truncated").is_none(),
+                "N1/N4 regression: Unicode 8-call finish error hit generic truncation: {parsed}"
+            );
+            assert_eq!(parsed["ok"], false);
+            assert_eq!(parsed["export_outcome"], "uncertain");
+            assert_eq!(parsed["session_closed"], true);
+        }
+
+        // 4) N4 + B5: 8-call batch of successful bulky `step` responses (already
+        //    pre-compacted with `bookmarks_total: 64` + 8 bookmarks, `condition_matched: false`,
+        //    and `steps_taken: 900`) under output_bytes=8192 preserves ALL authoritative
+        //    fields without overwriting `bookmarks_total` with the shortened array length!
+        let mut step_resp = resp.clone();
+        step_resp["op"] = json!("step");
+        step_resp["condition_matched"] = json!(false);
+        step_resp["steps_taken"] = json!(900);
+        compact_stage_session_response(&mut step_resp);
+        assert_eq!(step_resp["bookmarks_total"], 64);
+        let eight_state_msgs = run_batch_check("8call-state", 8, step_resp).await;
+        assert_eq!(eight_state_msgs.len(), 8);
+        for msg in &eight_state_msgs {
+            let content = msg["content"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(
+                parsed["ok"], true,
+                "missing ok in 8-call state batch: {parsed}"
+            );
+            assert_eq!(parsed["op"], "step");
+            assert_eq!(parsed["sim_tick"], 1152);
+            assert_eq!(
+                parsed["bookmarks_total"], 64,
+                "B5 regression: controller compaction overwrote bookmarks_total: {parsed}"
+            );
+            assert_eq!(
+                parsed["condition_matched"], false,
+                "B5 regression: controller compaction dropped condition_matched: {parsed}"
+            );
+            assert_eq!(
+                parsed["steps_taken"], 900,
+                "B5 regression: controller compaction dropped steps_taken: {parsed}"
+            );
+        }
+
+        // 5) N4: 2-call representative schema batch AND 1-call oversized schema (>8 KiB)
+        // both preserve `ok`, `data.schema_version`, and `data.playtime_constraints`.
+        let representative_schema = json!({
+            "ok": true,
+            "exit_code": 0,
+            "data": {
+                "schema_version": 1,
+                "operations": {
+                    "start": {"description": "S".repeat(1600)},
+                    "step": {"description": "T".repeat(1600)},
+                    "rewind": {"description": "R".repeat(1000)},
+                },
+                "playtime_constraints": stage_session_playtime_constraints(),
+            }
+        });
+        assert!(encoded_stage_tool_message_bytes(&representative_schema) > 4200);
+        let two_schema_msgs = run_batch_check("2call-schema", 2, representative_schema).await;
+        assert_eq!(two_schema_msgs.len(), 2);
+        for msg in &two_schema_msgs {
+            let parsed: Value = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["data"]["schema_version"], 1);
+            assert!(parsed["data"]["playtime_constraints"].is_object());
+        }
+
+        let oversized_schema = json!({
+            "ok": true,
+            "exit_code": 0,
+            "data": {
+                "schema_version": 1,
+                "operations": {
+                    "start": {"description": "S".repeat(4500)},
+                    "step": {"description": "T".repeat(4500)},
+                },
+                "playtime_constraints": stage_session_playtime_constraints(),
+            }
+        });
+        assert!(encoded_stage_tool_message_bytes(&oversized_schema) > 8500);
+        let one_schema_msgs = run_batch_check("1call-big-schema", 1, oversized_schema).await;
+        assert_eq!(one_schema_msgs.len(), 1);
+        let parsed_big: Value =
+            serde_json::from_str(one_schema_msgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_big["ok"], true);
+        assert_eq!(parsed_big["data"]["schema_version"], 1);
+        assert!(parsed_big["data"]["playtime_constraints"].is_object());
+
+        // 6) N4: Malformed error response with a 3,000-character string `sim_tick`
+        // still compacts strictly within 960 encoded bytes!
+        let mut malformed_sim_tick = json!({
+            "ok": false,
+            "op": "finish",
+            "sim_tick": "X".repeat(3000),
+            "export_outcome": "uncertain",
+            "cleanup_uncertain": true,
+            "session_closed": true,
+            "error": "boom",
+        });
+        compact_stage_session_response(&mut malformed_sim_tick);
+        assert!(
+            encoded_stage_tool_message_bytes(&malformed_sim_tick) <= 960,
+            "malformed sim_tick evaded compaction: {} B",
+            encoded_stage_tool_message_bytes(&malformed_sim_tick)
+        );
+        assert_eq!(malformed_sim_tick["ok"], false);
+        assert_eq!(malformed_sim_tick["op"], "finish");
+        assert_eq!(malformed_sim_tick["export_outcome"], "uncertain");
+        assert!(malformed_sim_tick.get("sim_tick").is_none());
+
+        // B2: response envelope & strict request_id correlation checks (NO missing-id loophole).
+        let good = json!({"schema_version": 1, "ok": true, "op": "step", "request_id": 7});
+        assert!(validate_stage_response_envelope(&good, "step", Some(7)).is_ok());
+        assert!(validate_stage_response_envelope(&good, "finish", Some(7)).is_err());
+        assert!(validate_stage_response_envelope(&good, "step", Some(8)).is_err());
+
+        let missing_id = json!({"schema_version": 1, "ok": true, "op": "step"});
+        assert!(validate_stage_response_envelope(&missing_id, "step", Some(7)).is_err());
+
+        let parse_err_no_id =
+            json!({"schema_version": 1, "ok": false, "op": "request", "error": "bad json"});
+        assert!(
+            validate_stage_response_envelope(&parse_err_no_id, "step", Some(7)).is_err(),
+            "B2: missing request_id must be rejected even on op='request' errors"
+        );
+        let parse_err_with_id = json!({"schema_version": 1, "ok": false, "op": "request", "request_id": 7, "error": "bad field"});
+        assert!(validate_stage_response_envelope(&parse_err_with_id, "step", Some(7)).is_ok());
+
+        let parse_err_wrong_id = json!({"schema_version": 1, "ok": false, "op": "request", "request_id": 3, "error": "stale"});
+        assert!(validate_stage_response_envelope(&parse_err_wrong_id, "step", Some(7)).is_err());
+
+        let bad_ver = json!({"schema_version": 2, "ok": true, "op": "step", "request_id": 7});
+        assert!(validate_stage_response_envelope(&bad_ver, "step", Some(7)).is_err());
+
+        // B4: BoundedLineReader preserves partial frame bytes across cancellation!
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut framed = BoundedLineReader::new(reader, 1024);
+        writer
+            .write_all(b"{\"event\":\"cleaned\",\"confirmed\":true}")
+            .await
+            .unwrap();
+        let cancel_mid = CancellationToken::new();
+        let cancel_trigger = cancel_mid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+        let interrupted = tokio::select! {
+            _ = cancel_mid.cancelled() => true,
+            _ = framed.next_line() => false,
+        };
+        assert!(interrupted, "read should cancel mid-frame before newline");
+        assert!(
+            framed.has_buffered(),
+            "partial bytes must remain buffered across cancellation"
+        );
+        writer.write_all(b"\n").await.unwrap();
+        let ev = read_supervisor_event(&mut framed).await;
+        assert_eq!(
+            ev,
+            SupervisorEvent::Cleaned {
+                confirmed: true,
+                leader_exited_early: false,
+                exit_code: None,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_refuses_preexisting_symlink_and_writes_regular_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-write-atomic-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let link = dir.join("dest.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = write_atomic(&link, b"overwrite").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let regular = dir.join("regular.txt");
+        write_atomic(&regular, b"first").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"first");
+        write_atomic(&regular, b"second").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"second");
+
+        // No stray `.tmp` files remain in `dir`.
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_stage_cleanup_resumes_interrupted_control_write() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        // B1.5 regression (zero child processes): dropping `await_cleaned()` while
+        // the first `terminate\n` write is pending due to Tokio coop exhaustion
+        // must preserve exact `command_written` so the retry delivers all 10 bytes.
+        for interrupt_first_poll in [true, false] {
+            let (client, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let (r, w) = client.into_split();
+            let mut pending = PendingStageCleanup {
+                control_writer: Some(w),
+                control_reader: Some(BoundedLineReader::new(r, 1024)),
+                supervisor: None,
+                stderr_task: None,
+                session_root: PathBuf::new(),
+                command_bytes: b"terminate\n",
+                command_written: 0,
+                write_deadline: None,
+                had_control_channel: true,
+                saw_ready: true,
+                confirmed_event: None,
+                leader_exit_code: None,
+                supervisor_reaped: false,
+                supervisor_exit_code: None,
+                settled: false,
+                permanently_uncertain: false,
+            };
+            pending
+                .control_writer
+                .as_ref()
+                .unwrap()
+                .writable()
+                .await
+                .unwrap();
+
+            if interrupt_first_poll {
+                for _ in 0..256 {
+                    if !tokio::task::coop::has_budget_remaining() {
+                        break;
+                    }
+                    tokio::task::consume_budget().await;
+                }
+                assert!(!tokio::task::coop::has_budget_remaining());
+                {
+                    let mut fut =
+                        Box::pin(pending.await_cleaned(Instant::now() + Duration::from_secs(1)));
+                    let waker = Waker::noop();
+                    let mut cx = Context::from_waker(waker);
+                    assert!(
+                        fut.as_mut().poll(&mut cx).is_pending(),
+                        "first poll with exhausted coop budget must yield Pending"
+                    );
+                }
+                assert_eq!(
+                    pending.command_written, 0,
+                    "cancelled pending write must NOT advance command_written"
+                );
+                assert!(pending.control_writer.is_some());
+                tokio::task::yield_now().await;
+            }
+
+            let mut buf = [0u8; 32];
+            let (_res, read_res) = tokio::join!(
+                pending.await_cleaned(Instant::now() + Duration::from_millis(80)),
+                tokio::time::timeout(Duration::from_millis(60), peer.read(&mut buf))
+            );
+            let n = read_res
+                .expect("peer must receive teardown command even after interrupted poll")
+                .expect("peer read ok");
+            assert_eq!(
+                &buf[..n],
+                b"terminate\n",
+                "interrupted_first_poll={interrupt_first_poll}"
+            );
+        }
     }
 }

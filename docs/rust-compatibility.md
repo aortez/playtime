@@ -2385,3 +2385,27 @@ and tool schema participate in saved-session fingerprints, start a fresh Space
 Wars session rather than reopening older saved Space Wars sessions. Coding and
 Mouse profiles, conversation schema versions, model locks, and goldens are
 unchanged.
+
+## SpacewarsV1 interactive stage session pass-through (2026-12-29)
+
+`ToolProfile::SpacewarsV1` and `prompts/playtime-spacewars-v1.txt` add
+`spacewars_stage_session`, a thin JSON-lines pass-through to
+`engine-client --stage-session` for interactive freeze-think-step directing,
+deterministic time travel (`bookmark`/`rewind`), automatic multimodal PNG
+snapshot attachment (both for the model and inline in `playtime-chat-ui`), and
+headless MP4 export into `--spacewars-film-dir`. Requires a Linux host with
+`PR_SET_CHILD_SUBREAPER` and `pidfd` / `waitid(P_PIDFD)` support, the sibling
+`playtime-stage-supervisor` helper binary (installed alongside `playtime-chat`
+by `scripts/install-chat-launcher.sh`, or configured via
+`PLAYTIME_STAGE_SUPERVISOR_BIN`), and a Space Wars `engine-client` build
+supporting `--stage-session`, `--stage-session-schema`, and `request_id`
+correlation echoes. Playtime manages snapshot and export paths
+(`start.snapshot_dir`, `request_id`, and
+`finish.{output,film_dir,save_script,overwrite}` are disallowed) and terminates
+any open session at chat-turn cleanup. When running Space Wars against a 64K
+context window, pass `--tokens-per-call 2048 --summary-tokens 2048 --output-bytes 8192`
+so the 37-tool schema retains startup headroom. Because the Space Wars prompt
+and tool schema participate in saved-session fingerprints, start a fresh Space
+Wars session rather than reopening older saved Space Wars sessions. Coding and
+Mouse profiles, conversation schema versions, model locks, and goldens are
+unchanged.
