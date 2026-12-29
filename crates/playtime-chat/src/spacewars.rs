@@ -17,8 +17,9 @@ use playtime_engine::{Effect, EffectKind, ImageAttachment, Outcome, ToolRequest}
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
-    io::Cursor,
+    io::{Cursor, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -74,6 +75,8 @@ pub enum SpacewarsTarget {
         training_remote: Option<String>,
         spacewars_cli: PathBuf,
         engine_agent: PathBuf,
+        engine_client: PathBuf,
+        film_dir: Option<PathBuf>,
     },
     Simulated,
 }
@@ -84,6 +87,8 @@ impl SpacewarsTarget {
         training_remote: Option<String>,
         spacewars_cli: Option<PathBuf>,
         engine_agent: Option<PathBuf>,
+        engine_client: Option<PathBuf>,
+        film_dir: Option<PathBuf>,
     ) -> Self {
         let socket = socket
             .or_else(|| std::env::var_os("SPACEWARS_CONTROL_SOCKET").map(PathBuf::from))
@@ -94,6 +99,11 @@ impl SpacewarsTarget {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         });
+        let film_dir = film_dir.or_else(|| {
+            std::env::var_os("SPACEWARS_FILM_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
         Self::Live {
             socket,
             training_remote,
@@ -103,6 +113,12 @@ impl SpacewarsTarget {
                 "SPACEWARS_ENGINE_AGENT_BIN",
                 "engine-agent",
             ),
+            engine_client: resolve_helper_bin(
+                engine_client,
+                "SPACEWARS_ENGINE_CLIENT_BIN",
+                "engine-client",
+            ),
+            film_dir,
         }
     }
 }
@@ -161,6 +177,9 @@ struct SimSpacewars {
     frame_id: u64,
     next_lease_id: u64,
     leases: BTreeMap<String, SimLease>,
+    speech: BTreeMap<String, (String, u64)>,
+    duck_present: bool,
+    crow_count: usize,
     brains: BTreeMap<String, (String, Option<String>)>,
     ship_on_foot: bool,
     slots: u64,
@@ -188,6 +207,9 @@ impl Default for SimSpacewars {
             frame_id: 0,
             next_lease_id: 0,
             leases: BTreeMap::new(),
+            speech: BTreeMap::new(),
+            duck_present: false,
+            crow_count: 0,
             brains: BTreeMap::new(),
             ship_on_foot: false,
             slots: 4,
@@ -304,6 +326,24 @@ impl SimSpacewars {
             .unwrap_or_else(|| (default_ctrl.to_owned(), default_brain.map(str::to_owned)))
     }
 
+    fn active_speech(&self, actor: &str) -> Option<&str> {
+        self.speech
+            .get(actor)
+            .filter(|(_, expires)| self.sim_tick < *expires)
+            .map(|(text, _)| text.as_str())
+    }
+
+    fn prune_expired_speech(&mut self) {
+        let now = self.sim_tick;
+        self.speech.retain(|_, (_, expires)| now < *expires);
+    }
+
+    fn has_actor(&self, actor: &str) -> bool {
+        self.scene_state_json()["actors"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry["id"].as_str() == Some(actor)))
+    }
+
     fn scene_state_json(&self) -> Value {
         let mut actors = Vec::new();
         let mut clock = Value::Null;
@@ -311,7 +351,8 @@ impl SimSpacewars {
 
         if self.scenario.starts_with("clock") {
             let mut active_visitors = Vec::new();
-            if self.clock_event.as_deref() == Some("duck") {
+            let duck_active = self.duck_present || self.clock_event.as_deref() == Some("duck");
+            if duck_active {
                 active_visitors.push("duck");
                 let (ctrl, brain) = self.brain_for("clock.duck", "scripted", Some("scripted"));
                 actors.push(json!({
@@ -323,37 +364,51 @@ impl SimSpacewars {
                     "energy": 0.92,
                     "controller": ctrl,
                     "brain": brain,
+                    "saying": self.active_speech("clock.duck"),
                     "lease": self.lease_json("clock.duck"),
                 }));
+            }
+            let effective_crows = if self.crow_count > 0 {
+                self.crow_count
             } else if self.clock_event.as_deref() == Some("crow") {
+                1
+            } else {
+                0
+            };
+            if effective_crows > 0 {
                 active_visitors.push("crow");
-                let (ctrl, brain) = self.brain_for("clock.crow:0", "scripted", Some("scripted"));
-                let lease = self
-                    .leases
-                    .get("clock.crow:0")
-                    .or_else(|| self.leases.get("clock.crow"))
-                    .map(|l| {
-                        json!({
-                            "lease_id": l.lease_id,
-                            "directive": l.directive,
-                            "target": l.target,
-                            "status": l.status,
-                            "remaining_ms": l.remaining_ms,
+                for member in 0..effective_crows {
+                    let id = format!("clock.crow:{member}");
+                    let (ctrl, brain) = self.brain_for(&id, "scripted", Some("scripted"));
+                    let lease = self
+                        .leases
+                        .get(&id)
+                        .or_else(|| self.leases.get("clock.crow"))
+                        .map(|l| {
+                            json!({
+                                "lease_id": l.lease_id,
+                                "directive": l.directive,
+                                "target": l.target,
+                                "status": l.status,
+                                "remaining_ms": l.remaining_ms,
+                            })
                         })
-                    })
-                    .unwrap_or(Value::Null);
-                actors.push(json!({
-                    "id": "clock.crow:0",
-                    "kind": "crow",
-                    "pos": [-12.0, 14.0],
-                    "vel": [1.5, 0.0],
-                    "posture": "perched",
-                    "energy": 0.88,
-                    "controller": ctrl,
-                    "brain": brain,
-                    "lease": lease,
-                }));
-            } else if self.clock_event.as_deref() == Some("tanks") {
+                        .unwrap_or(Value::Null);
+                    actors.push(json!({
+                        "id": id,
+                        "kind": "crow",
+                        "pos": [-12.0 + (member as f32) * 8.0, 14.0],
+                        "vel": [1.5, 0.0],
+                        "posture": "perched",
+                        "energy": 0.88,
+                        "controller": ctrl,
+                        "brain": brain,
+                        "saying": self.active_speech(&id),
+                        "lease": lease,
+                    }));
+                }
+            }
+            if self.clock_event.as_deref() == Some("tanks") {
                 active_visitors.push("tanks");
                 for (slot, x) in [(0usize, -28.0f32), (1usize, 28.0f32)] {
                     let id = format!("clock.tank:{slot}");
@@ -368,9 +423,23 @@ impl SimSpacewars {
                         "health": 1.0,
                         "controller": ctrl,
                         "brain": brain,
+                        "saying": self.active_speech(&id),
                         "lease": self.lease_json(&id),
                     }));
                 }
+            }
+            for (id, x) in [("clock.lamp:left", -60.0f32), ("clock.lamp:right", 60.0f32)] {
+                actors.push(json!({
+                    "id": id,
+                    "kind": "lamp",
+                    "pos": [x, 30.0],
+                    "vel": [0.0, 0.0],
+                    "posture": "mounted",
+                    "controller": "scripted",
+                    "brain": "lamp-brain",
+                    "saying": self.active_speech(id),
+                    "lease": self.lease_json(id),
+                }));
             }
             clock = json!({
                 "time_label": "12:34:56",
@@ -656,15 +725,18 @@ impl SpacewarsWorkspace {
             SpacewarsTarget::Live {
                 spacewars_cli,
                 engine_agent,
+                engine_client,
                 ..
             } => {
                 let has_cli = binary_resolvable(spacewars_cli);
                 let has_agent = binary_resolvable(engine_agent);
-                if !has_cli && !has_agent {
+                let has_client = binary_resolvable(engine_client);
+                if !has_cli && !has_agent && !has_client {
                     return Err(format!(
-                        "neither spacewars-cli ({}) nor engine-agent ({}) could be found; install them into ~/.local/bin or pass --spacewars-cli / --engine-agent",
+                        "none of spacewars-cli ({}), engine-agent ({}), or engine-client ({}) could be found; install them into ~/.local/bin or pass --spacewars-cli / --engine-agent / --engine-client",
                         spacewars_cli.display(),
-                        engine_agent.display()
+                        engine_agent.display(),
+                        engine_client.display()
                     )
                     .into());
                 }
@@ -758,6 +830,10 @@ impl SpacewarsWorkspace {
                 .tool_scene_wait(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
+            "spacewars_film_play" => self
+                .tool_film_play(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
 
             // Mutating app tools (governed by allow_app_control)
             "spacewars_ui_activate"
@@ -771,6 +847,7 @@ impl SpacewarsWorkspace {
             | "spacewars_input_press"
             | "spacewars_scene_brain"
             | "spacewars_scene_direct"
+            | "spacewars_scene_say"
             | "spacewars_scene_clear" => self
                 .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
                 .await
@@ -846,6 +923,7 @@ impl SpacewarsWorkspace {
             socket,
             training_remote,
             spacewars_cli,
+            film_dir,
             ..
         } = &self.target
         else {
@@ -858,8 +936,15 @@ impl SpacewarsWorkspace {
         ];
         let mut out = run_cli_command(spacewars_cli, &args, deadline, cancel).await;
         if let Some(obj) = out.as_object_mut() {
-            obj.insert("socket".into(), json!(socket));
+            obj.insert(
+                "socket".into(),
+                json!(socket.to_string_lossy().into_owned()),
+            );
             obj.insert("training_remote".into(), json!(training_remote));
+            obj.insert(
+                "film_dir".into(),
+                json!(film_dir.as_ref().map(|p| p.to_string_lossy().into_owned())),
+            );
             obj.insert(
                 "authority".into(),
                 json!({
@@ -867,6 +952,153 @@ impl SpacewarsWorkspace {
                     "allow_training_mutations": self.allow_training_mutations,
                 }),
             );
+        }
+        Ok(out)
+    }
+
+    async fn tool_film_play(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let get_schema = args
+            .get("get_schema")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let validate_only = args
+            .get("validate_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let no_narration = args
+            .get("no_narration")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fps = args.get("fps").and_then(Value::as_u64);
+
+        if self.sim.is_some() {
+            if get_schema {
+                return Ok(json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "authoritative": false,
+                    "note": "Simulated summary only; run live against `engine-client --film-schema` for the authoritative schema and example.",
+                    "data": {
+                        "schema_version": 1,
+                        "supported_scenarios": ["clock", "spacewars", "spacewars-classic", "spaceling-lab", "pizza"],
+                        "beats": ["caption", "trigger", "direct", "say", "clear", "brain", "wait", "hold", "parallel"],
+                    }
+                }));
+            }
+            let title = args["script"]["title"]
+                .as_str()
+                .unwrap_or("Stage Play")
+                .to_owned();
+            let scenario = args["script"]["scenario"]
+                .as_str()
+                .unwrap_or("clock")
+                .to_owned();
+            let beats = args["script"]["beats"].as_array().map_or(0, Vec::len);
+            let effective_fps = fps.or_else(|| args["script"]["fps"].as_u64()).unwrap_or(30);
+            let effective_narrated = !no_narration
+                && args["script"]["narration"]["enabled"]
+                    .as_bool()
+                    .unwrap_or(true);
+            if validate_only {
+                return Ok(json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "validated_only": true,
+                    "authoritative": false,
+                    "note": "Simulated acknowledgement only (not validated by engine-client); run live against `engine-client --film-validate` for authoritative schema checking.",
+                    "title": title,
+                    "scenario": scenario,
+                    "total_beats": beats,
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "source": "simulated",
+                "authoritative": false,
+                "note": "Simulated acknowledgement only (no MP4 file rendered or validated); run live against `engine-client --film` to render video.",
+                "data": {
+                    "schema_version": 1,
+                    "ok": true,
+                    "title": title,
+                    "scenario": scenario,
+                    "fps": effective_fps,
+                    "narrated": effective_narrated,
+                    "beats_completed": beats,
+                    "total_beats": beats,
+                    "output_path": Value::Null,
+                }
+            }));
+        }
+
+        let SpacewarsTarget::Live {
+            engine_client,
+            film_dir,
+            ..
+        } = &self.target
+        else {
+            unreachable!();
+        };
+
+        if get_schema {
+            let cli_args = vec![OsString::from("--film-schema")];
+            return Ok(run_cli_command_os(engine_client, &cli_args, deadline, cancel).await);
+        }
+
+        let Some(script) = args.get("script") else {
+            return Ok(json!({
+                "ok": false,
+                "error": "spacewars_film_play requires `script` unless get_schema=true",
+            }));
+        };
+
+        if !validate_only && film_dir.is_none() {
+            return Ok(json!({
+                "ok": false,
+                "error": "film_dir is not configured; pass --spacewars-film-dir <DIR> or set SPACEWARS_FILM_DIR (outside any Git repository)",
+            }));
+        }
+
+        let script_bytes = serde_json::to_vec_pretty(script)
+            .map_err(|e| format!("failed serializing stage-play script: {e}"))?;
+        let token = playtime_local::Token::generate()
+            .map_err(|e| format!("failed generating temp script token: {e}"))?;
+        let tmp_path =
+            std::env::temp_dir().join(format!("playtime-stage-play-{}.json", token.expose()));
+        let mut guard = write_private_temp_script(&tmp_path, &script_bytes)?;
+
+        let cli_args: Vec<OsString> = if validate_only {
+            vec![
+                OsString::from("--film-validate"),
+                tmp_path.as_os_str().to_owned(),
+            ]
+        } else {
+            let mut argv = vec![
+                OsString::from("--film"),
+                tmp_path.as_os_str().to_owned(),
+                OsString::from("--film-dir"),
+                film_dir.as_ref().unwrap().as_os_str().to_owned(),
+                OsString::from("--film-json"),
+            ];
+            if let Some(fps) = fps {
+                argv.push(OsString::from("--film-fps"));
+                argv.push(OsString::from(fps.to_string()));
+            }
+            if no_narration {
+                argv.push(OsString::from("--film-no-narration"));
+            }
+            argv
+        };
+
+        let mut out = run_cli_command_os(engine_client, &cli_args, deadline, cancel).await;
+        if let Err(cleanup_err) = guard.cleanup_now()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("temp_cleanup_error".into(), json!(cleanup_err));
         }
         Ok(out)
     }
@@ -1189,6 +1421,7 @@ impl SpacewarsWorkspace {
         }
         if let Some(sim) = &mut self.sim {
             sim.sim_tick += 60;
+            sim.prune_expired_speech();
             if let Some(target_status) = args.get("lease_status").and_then(Value::as_str) {
                 let target_actor = args.get("actor").and_then(Value::as_str);
                 let target_id = args.get("lease_id").and_then(Value::as_u64);
@@ -1206,6 +1439,8 @@ impl SpacewarsWorkspace {
                 sim.clock_lifecycle = "idle".into();
                 sim.clock_event = None;
                 sim.clock_phase = None;
+                sim.duck_present = false;
+                sim.crow_count = 0;
             }
             return Ok(json!({
                 "ok": true,
@@ -1817,6 +2052,17 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
                 cli.push("--expect-event-id".into());
                 cli.push(e.to_string());
             }
+            if let Some(c) = args.get("crow_count").and_then(Value::as_u64) {
+                cli.push("--crow-count".into());
+                cli.push(c.to_string());
+            }
+            if args.get("flat_stage").and_then(Value::as_bool) == Some(true) {
+                cli.push("--flat-stage".into());
+            }
+            if let Some(side) = args.get("entry_side").and_then(Value::as_str) {
+                cli.push("--entry-side".into());
+                cli.push(side.into());
+            }
             if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
                 cli.push("--timeout".into());
                 cli.push(format!("{t}s"));
@@ -1996,6 +2242,27 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
                 cli.push("--stand-off".into());
                 cli.push(so.to_string());
             }
+            if let Some(face) = args
+                .get("face")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cli.push("--face".into());
+                cli.push(face.to_owned());
+            }
+            if let Some(emote) = args.get("emote").and_then(Value::as_str) {
+                cli.push("--emote".into());
+                cli.push(emote.to_owned());
+            }
+            if let Some(narrow) = args.get("narrow").and_then(Value::as_f64) {
+                cli.push("--narrow".into());
+                cli.push(narrow.to_string());
+            }
+            if let Some(brightness) = args.get("brightness").and_then(Value::as_f64) {
+                cli.push("--brightness".into());
+                cli.push(brightness.to_string());
+            }
             if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
                 cli.push("--expect-scenario-revision".into());
                 cli.push(r.to_string());
@@ -2013,6 +2280,51 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
             let summary = match &target {
                 Some(tgt) => format!("Direct `{actor}`: {directive}({tgt})"),
                 None => format!("Direct `{actor}`: {directive}"),
+            };
+            Ok((cli, summary))
+        }
+        "spacewars_scene_say" => {
+            let actor = args["actor"]
+                .as_str()
+                .ok_or("missing actor")?
+                .trim()
+                .to_owned();
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut cli = vec!["scene".into(), "say".into(), "--json".into()];
+            if let Some(ttl_ms) = args.get("ttl_ms").and_then(Value::as_u64) {
+                cli.push("--ttl".into());
+                cli.push(format!("{ttl_ms}ms"));
+            }
+            if let Some(style) = args.get("style").and_then(Value::as_str) {
+                cli.push("--style".into());
+                cli.push(style.to_owned());
+            }
+            if clear {
+                cli.push("--clear".into());
+            }
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            cli.push("--".into());
+            cli.push(actor.clone());
+            if !clear && let Some(ref line) = text {
+                cli.push(line.clone());
+            }
+            let summary = if clear {
+                format!("Clear speech bubble on `{actor}`")
+            } else {
+                format!("Speak on `{actor}`: \"{}\"", text.as_deref().unwrap_or(""))
             };
             Ok((cli, summary))
         }
@@ -2249,6 +2561,16 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
             sim.clock_lifecycle = "active".into();
             sim.clock_event = Some(event.clone());
             sim.clock_phase = Some("entering".into());
+            if event == "duck" {
+                sim.duck_present = true;
+            } else if event == "crow" {
+                let count = args
+                    .get("crow_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 4) as usize;
+                sim.crow_count = count;
+            }
             json!({"ok": true, "source": "simulated", "triggered": event, "state": sim.clock_state_json()})
         }
         "spacewars_clock_message" => {
@@ -2386,6 +2708,58 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
                 }
             })
         }
+        "spacewars_scene_say" => {
+            let actor = args["actor"].as_str().unwrap_or("").trim().to_owned();
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let style = args
+                .get("style")
+                .and_then(Value::as_str)
+                .unwrap_or("speech");
+            let ttl_ms = args
+                .get("ttl_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(4_000)
+                .clamp(300, 30_000) as u32;
+            sim.prune_expired_speech();
+            let text = if clear {
+                sim.speech.remove(&actor);
+                None
+            } else {
+                let line = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if line.is_some() && !sim.has_actor(&actor) {
+                    return json!({
+                        "ok": false,
+                        "source": "simulated",
+                        "error": format!("actor {actor:?} is not currently present in scene"),
+                    });
+                }
+                if let Some(ref spoken) = line {
+                    let ttl_ticks = (u64::from(ttl_ms) * 60).div_ceil(1_000).max(1);
+                    let expires = sim.sim_tick.saturating_add(ttl_ticks);
+                    sim.speech.insert(actor.clone(), (spoken.clone(), expires));
+                } else {
+                    sim.speech.remove(&actor);
+                }
+                line
+            };
+            json!({
+                "ok": true,
+                "source": "simulated",
+                "data": {
+                    "schema_version": 1,
+                    "actor": actor,
+                    "text": text,
+                    "style": style,
+                    "ttl_ms": ttl_ms,
+                    "state": sim.scene_state_json(),
+                }
+            })
+        }
         "spacewars_scene_clear" => {
             let actor = args
                 .get("actor")
@@ -2398,6 +2772,7 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
                     if sim.leases.remove(id).is_some() {
                         cleared.push(id.to_owned());
                     }
+                    sim.speech.remove(id);
                     let prefix = format!("{id}:");
                     let children: Vec<String> = sim
                         .leases
@@ -2407,12 +2782,23 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
                         .collect();
                     for child in children {
                         sim.leases.remove(&child);
+                        sim.speech.remove(&child);
                         cleared.push(child);
+                    }
+                    let speech_children: Vec<String> = sim
+                        .speech
+                        .keys()
+                        .filter(|k| k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for child in speech_children {
+                        sim.speech.remove(&child);
                     }
                 }
                 None => {
                     cleared.extend(sim.leases.keys().cloned());
                     sim.leases.clear();
+                    sim.speech.clear();
                 }
             }
             json!({
@@ -2540,9 +2926,126 @@ fn apply_sim_training_mutation(sim: &mut SimSpacewars, name: &str, args: &Value)
     }
 }
 
+struct TempScriptGuard {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+impl TempScriptGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cleaned: false,
+        }
+    }
+
+    fn cleanup_now(&mut self) -> std::result::Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
+        self.cleaned = true;
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "failed removing temp script {}: {e}",
+                self.path.display()
+            )),
+        }
+    }
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            let _ = fs::remove_file(&self.path);
+            self.cleaned = true;
+        }
+    }
+}
+
+/// Creates a private (`0600` on Unix) exclusive temp script file, installs the
+/// cleanup guard immediately after file creation, writes `bytes`, and removes
+/// the file cleanly if writing fails mid-stream.
+fn write_private_temp_script(path: &Path, bytes: &[u8]) -> Result<TempScriptGuard> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path).map_err(|e| {
+        format!(
+            "failed creating temp stage-play script {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut guard = TempScriptGuard::new(path.to_path_buf());
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let cleanup_suffix = match guard.cleanup_now() {
+            Ok(()) => String::new(),
+            Err(cleanup_err) => format!(" (cleanup also failed: {cleanup_err})"),
+        };
+        return Err(format!(
+            "failed writing temp stage-play script {}: {e}{cleanup_suffix}",
+            path.display()
+        )
+        .into());
+    }
+    drop(file);
+    Ok(guard)
+}
+
+/// Sends `SIGTERM` to the entire child process group, waits briefly for clean
+/// teardown, then escalates to `SIGKILL` on the whole process group and bounds
+/// reaping. Returns `true` if exit could not be confirmed within the grace window.
+async fn terminate_process_group(
+    child: &mut tokio::process::Child,
+    #[cfg(unix)] pgid: Option<rustix::process::Pid>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Signal, kill_process_group};
+        if let Some(pgid) = pgid {
+            let _ = kill_process_group(pgid, Signal::TERM);
+            if tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .is_ok()
+            {
+                return false;
+            }
+            let _ = kill_process_group(pgid, Signal::KILL);
+        } else {
+            let _ = child.kill().await;
+        }
+        tokio::time::timeout(Duration::from_millis(200), child.wait())
+            .await
+            .is_err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill().await;
+        tokio::time::timeout(Duration::from_millis(200), child.wait())
+            .await
+            .is_err()
+    }
+}
+
 async fn run_cli_command(
     program: &Path,
     args: &[String],
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Value {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    run_cli_command_os(program, &os_args, deadline, cancel).await
+}
+
+async fn run_cli_command_os(
+    program: &Path,
+    args: &[OsString],
     deadline: Instant,
     cancel: CancellationToken,
 ) -> Value {
@@ -2552,6 +3055,9 @@ async fn run_cli_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -2561,9 +3067,14 @@ async fn run_cli_command(
             });
         }
     };
+    #[cfg(unix)]
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(rustix::process::Pid::from_raw);
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(ref mut out) = stdout {
             let _ = out
@@ -2573,7 +3084,7 @@ async fn run_cli_command(
         }
         buf
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         if let Some(ref mut err) = stderr {
             let _ = err
@@ -2592,32 +3103,55 @@ async fn run_cli_command(
         .filter(|d| *d > Instant::now() + Duration::from_secs(1))
         .unwrap_or(deadline);
     let mut timed_out = false;
+    let mut cleanup_uncertain = false;
     let wait_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let _ = child.kill().await;
+            cleanup_uncertain = terminate_process_group(&mut child, #[cfg(unix)] pgid).await;
             Err("command cancelled".to_owned())
         }
         _ = tokio::time::sleep_until(soft_deadline) => {
-            let _ = child.kill().await;
+            cleanup_uncertain = terminate_process_group(&mut child, #[cfg(unix)] pgid).await;
             timed_out = true;
             Err("command timed out".to_owned())
         }
         status = child.wait() => status.map_err(|e| format!("wait failed: {e}")),
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    // Bound pipe reader joins so a lingering grandchild holding an inherited fd
+    // can never stall cancellation or timeout recovery past our deadline.
+    let pipe_grace = Duration::from_millis(100);
+    let stdout_bytes = match tokio::time::timeout(pipe_grace, &mut stdout_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stdout_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr_bytes = match tokio::time::timeout(pipe_grace, &mut stderr_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stderr_task.abort();
+            Vec::new()
+        }
+    };
     let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
     let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
 
     match wait_res {
-        Err(err) => json!({
-            "ok": false,
-            "timed_out": timed_out,
-            "error": err,
-            "stderr": (!stderr_str.is_empty()).then_some(stderr_str),
-        }),
+        Err(err) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(false));
+            obj.insert("timed_out".into(), json!(timed_out));
+            obj.insert("error".into(), json!(err));
+            if cleanup_uncertain {
+                obj.insert("cleanup_uncertain".into(), json!(true));
+            }
+            if !stderr_str.is_empty() {
+                obj.insert("stderr".into(), json!(stderr_str));
+            }
+            Value::Object(obj)
+        }
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
             let parsed_json =
@@ -2909,6 +3443,8 @@ mod tests {
             training_remote: Some("framework.local:7878".into()),
             spacewars_cli: PathBuf::from("spacewars-cli"),
             engine_agent: PathBuf::from("engine-agent"),
+            engine_client: PathBuf::from("engine-client"),
+            film_dir: None,
         };
         let ws00 = SpacewarsWorkspace::open(target.clone(), false, false, notes.clone()).unwrap();
         let ws10 = SpacewarsWorkspace::open(target.clone(), true, false, notes.clone()).unwrap();
@@ -3591,6 +4127,408 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage_director_cli_builders_sim_say_and_film_play_passthrough() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. CLI arg building for #1219 Clock trigger, Direct, and Say options.
+        let (trig_cli, _) = build_app_mutation_cli(
+            "spacewars_clock_trigger",
+            &json!({"event": "duck", "flat_stage": true, "entry_side": "left"}),
+        )
+        .unwrap();
+        assert!(trig_cli.contains(&"--flat-stage".to_owned()));
+        assert!(trig_cli.windows(2).any(|w| w == ["--entry-side", "left"]));
+
+        let (crow_cli, _) = build_app_mutation_cli(
+            "spacewars_clock_trigger",
+            &json!({"event": "crow", "crow_count": 3}),
+        )
+        .unwrap();
+        assert!(crow_cli.windows(2).any(|w| w == ["--crow-count", "3"]));
+
+        let (dir_cli, _) = build_app_mutation_cli(
+            "spacewars_scene_direct",
+            &json!({
+                "actor": "clock.lamp:left",
+                "directive": "follow",
+                "target": "actor(clock.duck)",
+                "face": "floor(-12)",
+                "narrow": 0.7,
+                "brightness": 1.1
+            }),
+        )
+        .unwrap();
+        assert!(dir_cli.windows(2).any(|w| w == ["--face", "floor(-12)"]));
+        assert!(dir_cli.windows(2).any(|w| w == ["--narrow", "0.7"]));
+        assert!(dir_cli.windows(2).any(|w| w == ["--brightness", "1.1"]));
+
+        let (say_cli, _) = build_app_mutation_cli(
+            "spacewars_scene_say",
+            &json!({"actor": "clock.duck", "text": "Quack!", "style": "shout", "ttl_ms": 2500}),
+        )
+        .unwrap();
+        assert_eq!(
+            say_cli,
+            vec![
+                "scene",
+                "say",
+                "--json",
+                "--ttl",
+                "2500ms",
+                "--style",
+                "shout",
+                "--",
+                "clock.duck",
+                "Quack!",
+            ]
+        );
+
+        let (clear_say_cli, _) = build_app_mutation_cli(
+            "spacewars_scene_say",
+            &json!({"actor": "clock.duck", "clear": true}),
+        )
+        .unwrap();
+        assert!(clear_say_cli.contains(&"--clear".to_owned()));
+
+        // 2. Simulated spacewars_scene_say + spacewars_film_play.
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-stage-test-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.md");
+        let mut sim_ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, true, false, notes.clone())
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let cancel = CancellationToken::new();
+
+        let _ = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(say_res) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_say".into(),
+                    arguments: json!({"actor": "clock.duck", "text": "Showtime!", "style": "speech"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected say tool outcome");
+        };
+        assert_eq!(say_res["ok"], true);
+        assert_eq!(say_res["data"]["state"]["actors"][0]["saying"], "Showtime!");
+
+        let Outcome::Tool(sim_film) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_film_play".into(),
+                    arguments: json!({
+                        "script": {
+                            "title": "Sim Show",
+                            "beats": [{"type": "hold", "seconds": 1.0}]
+                        },
+                        "fps": 30
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected film tool outcome");
+        };
+        assert_eq!(sim_film["ok"], true);
+        assert_eq!(sim_film["authoritative"], false);
+        assert_eq!(sim_film["data"]["title"], "Sim Show");
+        assert!(sim_film["data"]["output_path"].is_null());
+
+        // N5 regression: simulated co-staging duck + 3 crows, speech expiry, and absent actor rejection.
+        let _ = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_clock_trigger".into(),
+                    arguments: json!({"event": "crow", "crow_count": 3}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(st) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_state".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene state");
+        };
+        let ids: Vec<&str> = st["data"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"clock.duck"), "duck must remain co-staged");
+        assert!(ids.contains(&"clock.crow:0"));
+        assert!(ids.contains(&"clock.crow:2"));
+
+        let Outcome::Tool(missing_say) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_say".into(),
+                    arguments: json!({"actor": "clock.tank:0", "text": "Ghost!"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected say result");
+        };
+        assert_eq!(missing_say["ok"], false);
+
+        let _ = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_say".into(),
+                    arguments: json!({"actor": "clock.duck", "text": "Brief!", "ttl_ms": 300}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(after_wait) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_wait".into(),
+                    arguments: json!({"actor": "clock.duck"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected scene wait");
+        };
+        assert!(
+            after_wait["data"]["actors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "clock.duck")
+                .unwrap()["saying"]
+                .is_null(),
+            "300ms speech bubble must expire after 60 simulated ticks"
+        );
+
+        // B1 regression: private 0600 permissions + check_ready with engine-client-only (N2).
+        let priv_script = dir.join("priv-test.json");
+        {
+            let mut guard = write_private_temp_script(&priv_script, b"{\"ok\":true}").unwrap();
+            let mode = fs::metadata(&priv_script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "temp cue sheet must have mode 0600");
+            guard.cleanup_now().unwrap();
+        }
+        assert!(!priv_script.exists());
+
+        // 3. Live thin pass-through via fake engine-client binary (verifying temp script cleanup + missing film_dir guard + N2 check_ready).
+        let fake_client = dir.join("fake-engine-client.sh");
+        let argv_log = dir.join("argv.log");
+        let script_path_log = dir.join("script-path.log");
+        fs::write(
+            &fake_client,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 echo \"$*\" > {:?}\n\
+                 if [[ \"$1\" == \"--film-schema\" ]]; then\n\
+                   echo '{{\"schema_version\":1,\"example\":{{\"title\":\"Ex\"}}}}'\n\
+                 elif [[ \"$1\" == \"--film-validate\" ]]; then\n\
+                   echo \"$2\" > {:?}\n\
+                   echo 'OK: validated'\n\
+                 elif [[ \"$1\" == \"--film\" ]]; then\n\
+                   echo \"$2\" > {:?}\n\
+                   test -f \"$2\" || exit 2\n\
+                   echo '{{\"schema_version\":1,\"ok\":true,\"output_path\":\"/tmp/fake.mp4\"}}'\n\
+                 else\n\
+                   exit 1\n\
+                 fi\n",
+                argv_log.to_string_lossy(),
+                script_path_log.to_string_lossy(),
+                script_path_log.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let film_dir = dir.join("films");
+        let live_target = SpacewarsTarget::Live {
+            socket: dir.join("unused.sock"),
+            training_remote: None,
+            spacewars_cli: dir.join("missing-spacewars-cli"),
+            engine_agent: dir.join("missing-engine-agent"),
+            engine_client: fake_client.clone(),
+            film_dir: Some(film_dir.clone()),
+        };
+        let mut live_ws =
+            SpacewarsWorkspace::open(live_target, false, false, notes.clone()).unwrap();
+        // N2: engine-client-only installation passes readiness check.
+        live_ws
+            .check_ready(deadline, cancel.clone())
+            .await
+            .expect("engine-client alone must satisfy check_ready");
+
+        // B2 regression: timeout terminates entire process group (including inherited-pipe grandchild) promptly.
+        let sleeper = dir.join("fake-sleeper.sh");
+        fs::write(&sleeper, "#!/usr/bin/env bash\nsleep 5 &\nwait\n").unwrap();
+        fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let timeout_res = run_cli_command_os(
+            &sleeper,
+            &[],
+            Instant::now() + Duration::from_millis(120),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(timeout_res["ok"], false);
+        assert_eq!(timeout_res["timed_out"], true);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "process-group timeout must not wait for 5s grandchild (took {:?})",
+            started.elapsed()
+        );
+
+        // N6 regression: non-UTF-8 film_dir never panics tool_status serialization.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8_dir = PathBuf::from(OsString::from_vec(b"/tmp/films-\xff".to_vec()));
+            let non_utf8_target = SpacewarsTarget::Live {
+                socket: dir.join("unused.sock"),
+                training_remote: None,
+                spacewars_cli: dir.join("missing-spacewars-cli"),
+                engine_agent: dir.join("missing-engine-agent"),
+                engine_client: fake_client.clone(),
+                film_dir: Some(non_utf8_dir),
+            };
+            let mut non_utf8_ws =
+                SpacewarsWorkspace::open(non_utf8_target, false, false, notes.clone()).unwrap();
+            let Outcome::Tool(status_res) = non_utf8_ws
+                .execute_tool(
+                    &ToolRequest {
+                        name: "spacewars_status".into(),
+                        arguments: json!({}),
+                    },
+                    deadline,
+                    cancel.clone(),
+                )
+                .await
+            else {
+                panic!("expected status outcome");
+            };
+            assert!(status_res["film_dir"].is_string());
+        }
+
+        let Outcome::Tool(schema_res) = live_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_film_play".into(),
+                    arguments: json!({"get_schema": true}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected schema outcome");
+        };
+        assert_eq!(schema_res["ok"], true);
+        assert_eq!(schema_res["data"]["schema_version"], 1);
+
+        let Outcome::Tool(film_res) = live_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_film_play".into(),
+                    arguments: json!({
+                        "script": {
+                            "title": "Live Test",
+                            "beats": [{"type": "hold", "seconds": 1.0}]
+                        },
+                        "fps": 60,
+                        "no_narration": true
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected film outcome");
+        };
+        assert_eq!(film_res["ok"], true);
+        assert_eq!(film_res["data"]["output_path"], "/tmp/fake.mp4");
+        let logged_argv = fs::read_to_string(&argv_log).unwrap();
+        assert!(logged_argv.contains("--film-dir"));
+        assert!(logged_argv.contains("--film-json"));
+        assert!(logged_argv.contains("--film-fps 60"));
+        assert!(logged_argv.contains("--film-no-narration"));
+        let temp_script = PathBuf::from(fs::read_to_string(&script_path_log).unwrap().trim());
+        assert!(
+            !temp_script.exists(),
+            "temp cue-sheet JSON must be deleted after engine-client returns"
+        );
+
+        // Missing film_dir must fail cleanly without spawning engine-client.
+        let no_dir_target = SpacewarsTarget::Live {
+            socket: dir.join("unused.sock"),
+            training_remote: None,
+            spacewars_cli: PathBuf::from("spacewars-cli"),
+            engine_agent: PathBuf::from("engine-agent"),
+            engine_client: fake_client,
+            film_dir: None,
+        };
+        let mut no_dir_ws = SpacewarsWorkspace::open(no_dir_target, false, false, notes).unwrap();
+        let Outcome::Tool(err_res) = no_dir_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_film_play".into(),
+                    arguments: json!({
+                        "script": {"title": "No Dir", "beats": [{"type": "hold", "seconds": 1.0}]}
+                    }),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!("expected missing film_dir error");
+        };
+        assert_eq!(err_res["ok"], false);
+        assert!(
+            err_res["error"]
+                .as_str()
+                .unwrap()
+                .contains("SPACEWARS_FILM_DIR")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     #[ignore = "requires live Space Wars control socket (SPACEWARS_CONTROL_SOCKET + SPACEWARS_CLI_BIN)"]
     async fn live_scene_director_choreography_e2e_against_engine_client() {
         let dir = std::env::temp_dir().join(format!(
@@ -3599,7 +4537,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let notes = dir.join("spacewars-notes.md");
-        let target = SpacewarsTarget::live(None, None, None, None);
+        let target = SpacewarsTarget::live(None, None, None, None, None, None);
         let mut ws = SpacewarsWorkspace::open(target, true, false, notes).unwrap();
         async fn call(ws: &mut SpacewarsWorkspace, name: &str, arguments: Value) -> Value {
             let req = ToolRequest {

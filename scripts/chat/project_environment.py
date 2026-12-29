@@ -188,9 +188,13 @@ def chat_options(args):
     values = {'--workspace', '--state-dir', '--session', '--recover-compaction', '--recover-interrupted',
               '--inspect-interrupted', '--prompt', '--prompt-file', '--completion-receipt', '--launch-id', '--context-tokens', '--wall-seconds', '--tokens-per-call',
               '--generated-tokens', '--summary-tokens', '--output-bytes', '--agent-prompt', '--preset',
-              '--mouse-url', '--notes-file'}
+              '--mouse-url', '--notes-file', '--memory-file', '--scratch-dir',
+              '--spacewars-socket', '--training-remote', '--spacewars-cli',
+              '--engine-agent', '--engine-client', '--spacewars-film-dir'}
     switches = {'--json', '--stream', '--select-session', '--list-sessions', '--acknowledge-uncertain-tools',
-                '--mouse-sim', '--mouse-sim-unplugged', '--mouse-sim-fixed-camera', '--allow-motion'}
+                '--mouse-sim', '--mouse-sim-unplugged', '--mouse-sim-fixed-camera', '--allow-motion',
+                '--scratchpad', '--no-scratchpad',
+                '--spacewars-sim', '--allow-app-control', '--allow-training-mutations'}
     parsed = {}
     i = 0
     while i < len(args):

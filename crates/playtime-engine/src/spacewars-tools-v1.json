@@ -300,19 +300,19 @@
         "properties": {
           "actor": {
             "type": "string",
-            "description": "Stable actor ID (e.g. clock.duck, clock.crow, clock.crow:0, clock.tank:0, spacewars.ship:0, spacewars.pilot:0, spaceling_lab.spaceling)."
+            "description": "Stable actor ID (e.g. clock.duck, clock.crow, clock.crow:0, clock.tank:0, clock.lamp:left, clock.lamp:right, spacewars.ship:0, spacewars.pilot:0, spaceling_lab.spaceling)."
           },
           "directive": {
             "type": "string",
             "enum": [
               "go_to", "follow", "hold", "engage", "land_on", "escort",
-              "perch", "peck", "exit", "dwell", "grip", "board_ship", "exit_ship"
+              "perch", "peck", "exit", "dwell", "grip", "board_ship", "exit_ship", "emote"
             ],
             "description": "High-level executive directive supported by the target actor."
           },
           "target": {
             "type": "string",
-            "description": "Dynamic semantic or world-meter target: point(x,y), actor(<id>), planet(<id>), nearest_unowned, digit(<0..3>), exit(left|right), or self. Optional when directive has a default target (hold/board_ship/exit_ship -> self, land_on -> nearest_unowned, exit -> exit(right))."
+            "description": "Dynamic semantic or world-meter target: point(x,y), floor(x), actor(<id>), planet(<id>), nearest_unowned, digit(<0..3>), exit(left|right|auto), or self. Optional when directive has a default target (hold/board_ship/exit_ship/emote -> self, land_on -> nearest_unowned, exit -> exit(auto))."
           },
           "ttl_ms": {
             "type": "integer",
@@ -334,7 +334,28 @@
             "type": "number",
             "minimum": 0,
             "maximum": 500,
-            "description": "Standoff distance in canonical Space Wars meters (for follow/escort)."
+            "description": "Standoff distance in canonical Space Wars meters (for follow/escort/perch)."
+          },
+          "face": {
+            "type": "string",
+            "description": "Optional target to turn/face toward while holding, dwelling, perching, pecking, or emoting (e.g. actor(clock.crow:0), point(0,0), floor(0))."
+          },
+          "emote": {
+            "type": "string",
+            "enum": ["hop", "dive", "flap", "look"],
+            "description": "Optional physical emote beat used with directive='emote'."
+          },
+          "narrow": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Optional spotlight beam narrow factor (0.0..=1.0, for clock.lamp:left|right)."
+          },
+          "brightness": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1.2,
+            "description": "Optional spotlight brightness factor (0.0..=1.2, for clock.lamp:left|right)."
           },
           "expect_scenario_revision": {
             "type": "integer",
@@ -349,6 +370,88 @@
           }
         },
         "required": ["actor", "directive"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_scene_say",
+      "description": "Attach (or clear) an ephemeral in-world comic speech, thought, or shout bubble anchored above a live actor. App-control gated (queues Confirm & Run when App is Read-only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string",
+            "description": "Stable actor ID (e.g. clock.duck, clock.crow:0, spacewars.ship:0, spacewars.pilot:0)."
+          },
+          "text": {
+            "type": "string",
+            "description": "Speech bubble text (1-120 characters). Omit when clear=true."
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "minimum": 300,
+            "maximum": 30000,
+            "description": "Bubble display duration in milliseconds (300..=30000, default 4000)."
+          },
+          "style": {
+            "type": "string",
+            "enum": ["speech", "thought", "shout"],
+            "description": "Visual bubble style (default speech)."
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "When true, immediately dismiss any active speech bubble on this actor."
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reject the speech request if the active scenario instance changed."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "Maximum seconds to wait for the host to apply the bubble (default 3)."
+          }
+        },
+        "required": ["actor"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_film_play",
+      "description": "Headlessly validate or render a deterministic, narrated Space Wars stage-play cue sheet to an MP4 video via `engine-client --film` without touching the live app screen or training cluster. Pass `get_schema: true` first to fetch the authoritative v1 schema guide and reference example play directly from `engine-client --film-schema`, `validate_only: true` to dry-validate a script, or `script` to render an MP4 into the configured film output directory (`--spacewars-film-dir` / `SPACEWARS_FILM_DIR`).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "get_schema": {
+            "type": "boolean",
+            "description": "When true (with no script), query `engine-client --film-schema` and return the live StagePlayScript v1 guide and example."
+          },
+          "script": {
+            "type": "object",
+            "description": "StagePlayScript v1 JSON cue sheet (`title`, `scenario`, `beats`, optional `clock`, `narration`, `width`, `height`, `fps`, `seed`, `title_card_seconds`, `max_duration_seconds`)."
+          },
+          "validate_only": {
+            "type": "boolean",
+            "description": "When true, validate `script` as written via `engine-client --film-validate` without rendering video (cannot be combined with export overrides `fps` or `no_narration`)."
+          },
+          "no_narration": {
+            "type": "boolean",
+            "description": "When true, disable spoken espeak-ng audio while retaining subtitle bar and readable holds (`--film-no-narration`)."
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [15, 20, 30, 60],
+            "description": "Optional export framerate override (`--film-fps`)."
+          }
+        },
         "additionalProperties": false
       }
     }
@@ -440,7 +543,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_trigger",
-      "description": "Trigger a named Clock event preview from idle (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Trigger a named Clock event preview (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Most timed events start from idle, while `duck` and `crow` support co-staging beside each other (wait for actor presence via `spacewars_scene_wait` rather than `lifecycle='idle'` when co-staging). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -464,6 +567,21 @@
             "type": "integer",
             "minimum": 0,
             "description": "Optional expected event ID guard."
+          },
+          "crow_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Optional explicit flock size (1..=4), valid only when event='crow'."
+          },
+          "flat_stage": {
+            "type": "boolean",
+            "description": "Optional flat stage floor without pits or obstacles, valid only when event='duck'."
+          },
+          "entry_side": {
+            "type": "string",
+            "enum": ["left", "right"],
+            "description": "Optional doorway entry side ('left' or 'right'), valid only when event='duck'."
           },
           "timeout_secs": {
             "type": "integer",

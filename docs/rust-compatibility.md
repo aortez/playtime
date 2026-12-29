@@ -2372,3 +2372,16 @@ Simulated floor inspection requests use reachable angles or report
 `visual_turn_required` when part of the route is out of view. Start a fresh
 Mouse session for the updated tool descriptions. Archived exposures retain
 their recorded angles.
+
+## SpacewarsV1 stage director and headless film pass-throughs (2026-12-28)
+
+`ToolProfile::SpacewarsV1` and `prompts/playtime-spacewars-v1.txt` add
+`spacewars_scene_say`, `spacewars_film_play` (forwarding to `engine-client --film`),
+and staged options on `spacewars_clock_trigger` (`crow_count`, `flat_stage`,
+`entry_side`) and `spacewars_scene_direct` (`emote`, `face`, `narrow`,
+`brightness`, `floor(x)`). `validate_object` also accepts `"object"` properties
+for structured or pass-through object arguments. Because the Space Wars prompt
+and tool schema participate in saved-session fingerprints, start a fresh Space
+Wars session rather than reopening older saved Space Wars sessions. Coding and
+Mouse profiles, conversation schema versions, model locks, and goldens are
+unchanged.

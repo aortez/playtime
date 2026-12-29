@@ -117,6 +117,14 @@ struct Args {
     #[arg(long)]
     engine_agent: Option<PathBuf>,
 
+    /// Optional explicit path to `engine-client` (--preset spacewars, for stage-play filming).
+    #[arg(long)]
+    engine_client: Option<PathBuf>,
+
+    /// Output directory for rendered stage-play MP4s (--preset spacewars; overrides SPACEWARS_FILM_DIR).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    spacewars_film_dir: Option<PathBuf>,
+
     /// Start Space Wars sessions with live app/UI/Clock controls armed (default: read-only).
     #[arg(long)]
     allow_app_control: bool,
@@ -182,6 +190,8 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
         || args.spacewars_sim
         || args.spacewars_cli.is_some()
         || args.engine_agent.is_some()
+        || args.engine_client.is_some()
+        || args.spacewars_film_dir.is_some()
         || args.allow_app_control
         || args.allow_training_mutations;
     let preset = match args.preset {
@@ -249,6 +259,8 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
             training_remote: args.training_remote,
             spacewars_cli: args.spacewars_cli,
             engine_agent: args.engine_agent,
+            engine_client: args.engine_client,
+            film_dir: args.spacewars_film_dir,
             sim: args.spacewars_sim,
             initial_authority: SpacewarsAuthority {
                 app_control: args.allow_app_control,
