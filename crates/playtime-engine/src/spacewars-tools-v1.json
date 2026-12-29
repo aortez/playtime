@@ -426,30 +426,55 @@
     "type": "function",
     "function": {
       "name": "spacewars_film_play",
-      "description": "Headlessly validate or render a deterministic, narrated Space Wars stage-play cue sheet to an MP4 video via `engine-client --film` without touching the live app screen or training cluster. Pass `get_schema: true` first to fetch the authoritative v1 schema guide and reference example play directly from `engine-client --film-schema`, `validate_only: true` to dry-validate a script, or `script` to render an MP4 into the configured film output directory (`--spacewars-film-dir` / `SPACEWARS_FILM_DIR`).",
+      "description": "Headlessly validate or render a deterministic narrated Space Wars stage-play cue sheet to MP4 via `engine-client --film` without touching the live screen. Pass `get_schema: true` first for the StagePlayScript v1 schema and example, `validate_only: true` to dry-validate, or `script` to render into the configured film dir.",
       "parameters": {
         "type": "object",
         "properties": {
           "get_schema": {
             "type": "boolean",
-            "description": "When true (with no script), query `engine-client --film-schema` and return the live StagePlayScript v1 guide and example."
+            "description": "Query `engine-client --film-schema` (cannot combine with script/options)."
           },
           "script": {
             "type": "object",
-            "description": "StagePlayScript v1 JSON cue sheet (`title`, `scenario`, `beats`, optional `clock`, `narration`, `width`, `height`, `fps`, `seed`, `title_card_seconds`, `max_duration_seconds`)."
+            "description": "StagePlayScript v1 JSON cue sheet (`title`, `scenario`, `beats`, optional `clock`/`narration`/dimensions)."
           },
           "validate_only": {
             "type": "boolean",
-            "description": "When true, validate `script` as written via `engine-client --film-validate` without rendering video (cannot be combined with export overrides `fps` or `no_narration`)."
+            "description": "Dry-validate `script` via `--film-validate` without rendering."
           },
           "no_narration": {
             "type": "boolean",
-            "description": "When true, disable spoken espeak-ng audio while retaining subtitle bar and readable holds (`--film-no-narration`)."
+            "description": "Disable spoken TTS audio while keeping subtitles and holds."
           },
           "fps": {
             "type": "integer",
             "enum": [15, 20, 30, 60],
-            "description": "Optional export framerate override (`--film-fps`)."
+            "description": "Optional export framerate override."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_stage_session",
+      "description": "Interactive freeze-think-step & time-travel headless stage directing session (`engine-client --stage-session`) without touching the live screen. World time stays frozen between calls; snapshots auto-attach as PNG images. Pass `get_schema: true` first for the protocol guide, or `request` (`op`: `start`, `cue`, `step`, `snapshot`, `state`, `bookmark`, `rewind`, `finish`, `close`).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "get_schema": {
+            "type": "boolean",
+            "description": "Query `engine-client --stage-session-schema`."
+          },
+          "request": {
+            "type": "object",
+            "description": "StageSessionRequest JSON (`op`, etc.). Host output/snapshot paths are managed by Playtime."
+          },
+          "no_narration": {
+            "type": "boolean",
+            "description": "Valid only with `op: 'start'`; passes `--film-no-narration`."
           }
         },
         "additionalProperties": false

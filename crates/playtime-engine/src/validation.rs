@@ -439,6 +439,116 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 }
             }
         }
+        "spacewars_stage_session" => {
+            let get_schema = arguments
+                .get("get_schema")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if get_schema {
+                if arguments.contains_key("request") || arguments.contains_key("no_narration") {
+                    return Some(
+                        "spacewars_stage_session get_schema=true cannot be combined with request or no_narration"
+                            .into(),
+                    );
+                }
+            } else {
+                let Some(request) = arguments.get("request").and_then(Value::as_object) else {
+                    return Some(
+                        "spacewars_stage_session requires either get_schema=true or a `request` object"
+                            .into(),
+                    );
+                };
+                let Some(op) = request.get("op").and_then(Value::as_str) else {
+                    return Some(
+                        "spacewars_stage_session request.op must be a string (start, cue, step, snapshot, state, bookmark, rewind, finish, close)"
+                            .into(),
+                    );
+                };
+                if !matches!(
+                    op,
+                    "start"
+                        | "cue"
+                        | "step"
+                        | "snapshot"
+                        | "state"
+                        | "bookmark"
+                        | "rewind"
+                        | "finish"
+                        | "close"
+                ) {
+                    return Some(format!(
+                        "spacewars_stage_session unsupported request.op {op:?}"
+                    ));
+                }
+                if arguments.contains_key("no_narration") && op != "start" {
+                    return Some(
+                        "spacewars_stage_session no_narration is only valid when request.op == \"start\""
+                            .into(),
+                    );
+                }
+                if serde_json::to_vec(request).is_ok_and(|bytes| bytes.len() > 64 * 1024) {
+                    return Some(
+                        "spacewars_stage_session request exceeds maximum 64 KiB JSON payload"
+                            .into(),
+                    );
+                }
+                if request.contains_key("request_id") {
+                    return Some(
+                        "spacewars_stage_session request_id is managed internally by Playtime"
+                            .into(),
+                    );
+                }
+                match op {
+                    "start" => {
+                        if request
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            return Some(
+                                "spacewars_stage_session start requires a non-empty string `title`"
+                                    .into(),
+                            );
+                        }
+                        if request.contains_key("snapshot_dir") {
+                            return Some(
+                                "spacewars_stage_session start does not accept host `snapshot_dir`; snapshots are managed privately by Playtime"
+                                    .into(),
+                            );
+                        }
+                    }
+                    "bookmark" => {
+                        if request
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            return Some(
+                                "spacewars_stage_session bookmark requires a non-empty string `name`"
+                                    .into(),
+                            );
+                        }
+                    }
+                    "finish" => {
+                        for forbidden in ["output", "film_dir", "save_script", "overwrite"] {
+                            if request.contains_key(forbidden) {
+                                return Some(format!(
+                                    "spacewars_stage_session finish does not accept `{forbidden}`; output is managed inside Playtime's configured film directory"
+                                ));
+                            }
+                        }
+                    }
+                    "close" | "state" | "snapshot" => {
+                        if request.len() > 1 {
+                            return Some(format!(
+                                "spacewars_stage_session op {op:?} does not accept additional fields"
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         "spacewars_scene_clear" => {
             if let Some(actor) = arguments.get("actor")
                 && actor.as_str().is_none_or(|s| s.trim().is_empty())
@@ -1074,7 +1184,7 @@ mod tests {
     #[test]
     fn spacewars_tools_validate_live_and_training_contracts() {
         let tools = ToolProfile::SpacewarsV1.tools(false);
-        assert_eq!(tools.len(), 36);
+        assert_eq!(tools.len(), 37);
         assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
         assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
         assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
@@ -1431,6 +1541,127 @@ mod tests {
                 })
             )
             .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"get_schema": true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "start", "title": "Take One", "snapshot": true}, "no_narration": true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "rewind", "to_bookmark": "intro", "snapshot": true}})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "finish"}})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_stage_session", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"get_schema": true, "request": {"op": "state"}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "state"}, "no_narration": true})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "start", "title": "Bad", "snapshot_dir": "/tmp/escape"}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "finish", "output": "/tmp/escape.mp4"}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "finish", "save_script": "/tmp/escape.json"}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "bogus"}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "close", "snapshot": true}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "state", "extra": 1}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "snapshot", "extra": 1}})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "close"}})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_stage_session",
+                &json!({"request": {"op": "state", "request_id": 7}})
+            )
+            .is_some()
         );
     }
 }

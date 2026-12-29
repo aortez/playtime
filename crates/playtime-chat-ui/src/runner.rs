@@ -2,7 +2,7 @@
 //! manager, and Mouse read-only motion proposal execution.
 //!
 //! Uses zero `unsafe` code (process-group isolation via std `CommandExt::process_group`
-//! and cancellation via `rustix::process::kill_process_group`).
+//! and kernel-verified `pidfd` signaling on Linux).
 
 use crate::{
     autonomy::{BehaviorConfig, MissionSnapshot, MissionState, MissionStatus, StepDecision},
@@ -22,19 +22,17 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    collections::HashMap,
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -206,6 +204,8 @@ struct SessionMeta {
 
 struct ActiveHold {
     child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<rustix::fd::OwnedFd>,
     stdin: Option<std::process::ChildStdin>,
 }
 
@@ -217,14 +217,48 @@ impl ActiveHold {
         }
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    // Ownership lost (e.g. ECHILD): never escalate to raw numeric kill.
+                    Err(_) => return,
+                }
+                if Instant::now() >= deadline {
+                    break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref fd) = self.pidfd
+                    && matches!(
+                        signal_verified_child_pidfd(fd, rustix::process::Signal::KILL),
+                        Ok(PidfdSignalOutcome::Signaled)
+                    )
+                {
+                    let reap_deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return,
+                            Ok(None) => {}
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return,
+                        }
+                        if Instant::now() >= reap_deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                handoff_unresolved_ui_child(child, None);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -286,6 +320,10 @@ pub struct PlaytimeRunner {
     sessions: Vec<SessionMeta>,
     selected_session: Option<String>,
     active_turn: Option<ActiveTurnHandle>,
+    /// Per-session unresolved-child counters decremented ONLY when the
+    /// wait-only reaper confirms child exit, preventing overlapping turns or
+    /// recovery while an unresolved subprocess may still be running (B1.4c).
+    unresolved_children: HashMap<String, Arc<AtomicUsize>>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     pending_events: Vec<ChatEvent>,
@@ -306,12 +344,23 @@ impl PlaytimeRunner {
             sessions: Vec::new(),
             selected_session: None,
             active_turn: None,
+            unresolved_children: HashMap::new(),
             tx,
             rx,
             pending_events: Vec::new(),
         };
         runner.init(ctx);
         runner
+    }
+
+    fn session_fence(&mut self, sid: &str) -> Arc<AtomicUsize> {
+        Arc::clone(self.unresolved_children.entry(sid.to_owned()).or_default())
+    }
+
+    fn has_unresolved_child(&self, sid: &str) -> bool {
+        self.unresolved_children
+            .get(sid)
+            .is_some_and(|cnt| cnt.load(Ordering::Acquire) > 0)
     }
 
     fn init(&mut self, ctx: Option<egui::Context>) {
@@ -755,16 +804,26 @@ impl PlaytimeRunner {
             if let Ok(bytes) = fs::read(self.turn_path(&meta.id, tid))
                 && let Ok(mut turn) = serde_json::from_slice::<ChatTurn>(&bytes)
             {
-                // Reload persisted inline images stored alongside the turn.
+                // Reload persisted inline images stored alongside the turn using
+                // a single-component ID guard, no-follow regular-file bounded
+                // reader, and SHA-256 verification.
                 let img_dir = self.session_dir(&meta.id).join("images");
                 for img in &mut turn.images {
+                    if !is_safe_image_id(&img.id) {
+                        continue;
+                    }
                     let ext = if img.mime.contains("png") {
                         "png"
                     } else {
                         "jpg"
                     };
-                    let path = img_dir.join(format!("{}.{ext}", img.id));
-                    if let Ok(raw) = fs::read(path) {
+                    let filename = format!("{}.{ext}", img.id);
+                    if let Some(raw) = read_bounded_cached_image(&img_dir, &filename) {
+                        let is_sha_id =
+                            img.id.len() == 64 && img.id.bytes().all(|b| b.is_ascii_hexdigit());
+                        if is_sha_id && !sha256_hex(&raw).eq_ignore_ascii_case(&img.id) {
+                            continue;
+                        }
                         img.bytes = raw;
                     }
                 }
@@ -1227,6 +1286,13 @@ impl PlaytimeRunner {
             };
 
         let sid = meta.id.clone();
+        if self.has_unresolved_child(&sid) {
+            self.pending_events.push(ChatEvent::Error(Some(
+                "Previous turn subprocess for this session is still exiting; wait for cleanup before starting another turn.".into(),
+            )));
+            return;
+        }
+        let session_fence = self.session_fence(&sid);
         let tid = new_unique_id("turn");
         let mut updated_meta = meta.clone();
         if updated_meta.turns.is_empty() {
@@ -1353,6 +1419,7 @@ impl PlaytimeRunner {
                 memory_path,
                 new_memory_sig,
                 cancel,
+                session_fence,
                 tx,
                 ctx,
             );
@@ -1360,6 +1427,12 @@ impl PlaytimeRunner {
     }
 
     fn recover_session(&mut self, sid: &str) {
+        if self.has_unresolved_child(sid) {
+            self.pending_events.push(ChatEvent::Error(Some(
+                "Cannot recover session while a previous subprocess is still exiting.".into(),
+            )));
+            return;
+        }
         let sdir = self.session_dir(sid);
         let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid) else {
             return;
@@ -1387,6 +1460,14 @@ impl PlaytimeRunner {
         turn_id: String,
         card_id: String,
     ) {
+        // B4: Refuse to launch confirmed commands on a session with an
+        // unresolved child subprocess.
+        if self.has_unresolved_child(&session_id) {
+            self.pending_events.push(ChatEvent::Error(Some(
+                "Cannot execute confirmed command while a previous subprocess for this session is still exiting.".into(),
+            )));
+            return;
+        }
         let turn_path = self.turn_path(&session_id, &turn_id);
         let Ok(bytes) = fs::read(&turn_path) else {
             return;
@@ -1493,6 +1574,8 @@ impl PlaytimeRunner {
 
         let mouse_url = self.config.mouse.url.clone();
         let spacewars_cfg = self.config.spacewars.clone();
+        let playtime_chat_bin = self.config.playtime_chat_bin.clone();
+        let session_fence = self.session_fence(&session_id);
         let pmttm_url = (self.config.preset == ChatPreset::Pmttm).then(|| self.config.pmttm_url());
         let demo = matches!(self.config.endpoint_source, EndpointSource::Demo);
         let tx = self.tx.clone();
@@ -1515,7 +1598,12 @@ impl PlaytimeRunner {
                     finished.progress_phase = Some(format!("Confirmed in sim: {preview}"));
                     finished.error = None;
                 } else {
-                    match execute_spacewars_proposal(&spacewars_cfg, &finished) {
+                    match execute_spacewars_proposal(
+                        &playtime_chat_bin,
+                        &spacewars_cfg,
+                        &finished,
+                        &session_fence,
+                    ) {
                         Ok(summary) => {
                             finished.status = ProposalStatus::Completed;
                             finished.progress_phase = Some(summary);
@@ -2928,6 +3016,24 @@ impl TurnStreamReducer {
                             fallback_snapshot: false,
                         }]));
                     }
+                    if ok
+                        && tool_name.as_deref() == Some("spacewars_stage_session")
+                        && let Some(sha) = val["snapshot_image"]["sha256"].as_str()
+                        && sha.len() == 64
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let label = match (val["sim_tick"].as_u64(), val["sim_seconds"].as_f64()) {
+                            (Some(t), Some(s)) => format!("Space Wars stage (tick {t}, {s:.2}s)"),
+                            (Some(t), None) => format!("Space Wars stage (tick {t})"),
+                            _ => "Space Wars stage snapshot".into(),
+                        };
+                        return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                            sha256: Some(sha.to_owned()),
+                            ext: "png",
+                            label,
+                            fallback_snapshot: false,
+                        }]));
+                    }
                 }
                 None
             }
@@ -3970,9 +4076,311 @@ fn resolve_spacewars_helper_bin(explicit: Option<&Path>, env_var: &str, name: &s
     PathBuf::from(name)
 }
 
+#[cfg(target_os = "linux")]
+fn resolve_ui_stage_supervisor_bin(playtime_chat_bin: &Path) -> Result<PathBuf, String> {
+    if let Some(env_bin) = std::env::var_os("PLAYTIME_STAGE_SUPERVISOR_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Some(dir) = playtime_chat_bin.parent() {
+        let sibling = dir.join("playtime-stage-supervisor");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for cand in [
+            dir.join("playtime-stage-supervisor"),
+            dir.parent()
+                .map(|p| p.join("playtime-stage-supervisor"))
+                .unwrap_or_default(),
+        ] {
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("playtime-stage-supervisor");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(
+        "cannot locate `playtime-stage-supervisor` binary required for supervised confirmed commands"
+            .into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_supervised_ui_command_linux(
+    supervisor_bin: &Path,
+    bin: &Path,
+    argv: &[String],
+    timeout: Duration,
+    session_fence: &Arc<AtomicUsize>,
+) -> Result<(Option<i32>, String, String), String> {
+    use std::os::unix::net::UnixListener;
+
+    // Pre-establish wait-only reaper BEFORE admitting any subprocess (B3/B4).
+    ensure_ui_reaper_started()?;
+
+    let root = std::env::temp_dir().join(format!(
+        "pt-ui-{}",
+        &new_unique_id("c").replace('-', "")[..16.min(new_unique_id("c").len())]
+    ));
+    ensure_private_dir(&root).map_err(|e| format!("failed creating private dir: {e}"))?;
+    let tmp_dir = root.join("t");
+    if let Err(e) = ensure_private_dir(&tmp_dir) {
+        let _ = fs::remove_dir_all(&root);
+        return Err(format!("failed creating supervisor temp dir: {e}"));
+    }
+    let sock_path = root.join("c.sock");
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&root);
+            return Err(format!("failed binding supervisor control socket: {e}"));
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+
+    // B4: Acquire session fence BEFORE spawning so overlapping turns/proposals
+    // are blocked for the entire lifetime until confirmed ECHILD cleanup.
+    session_fence.fetch_add(1, Ordering::AcqRel);
+
+    let mut cmd = Command::new(supervisor_bin);
+    cmd.arg("--control-sock")
+        .arg(&sock_path)
+        .arg("--tmp-dir")
+        .arg(&tmp_dir)
+        .arg("--")
+        .arg(bin)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut sup = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            session_fence.fetch_sub(1, Ordering::AcqRel);
+            let _ = fs::remove_dir_all(&root);
+            return Err(format!("failed to spawn {}: {e}", supervisor_bin.display()));
+        }
+    };
+
+    let out_rx = spawn_bounded_pipe_reader(sup.stdout.take(), 32 * 1024);
+    let err_rx = spawn_bounded_pipe_reader(sup.stderr.take(), 16 * 1024);
+
+    let deadline = Instant::now() + timeout;
+    let handshake_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let mut control = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break Some(stream),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= handshake_deadline {
+                    break None;
+                }
+                if matches!(sup.try_wait(), Ok(Some(_))) {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    drop(listener);
+
+    let mut saw_ready = false;
+    let mut spawn_err: Option<String> = None;
+    let mut confirmed_cleaned: Option<bool> = None;
+    let mut leader_exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    let mut ctrl_buf = Vec::new();
+
+    if let Some(ref mut stream) = control {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+        let mut chunk = [0u8; 1024];
+        let mut sent_terminate = false;
+        let mut teardown_deadline: Option<Instant> = None;
+        loop {
+            if !sent_terminate && Instant::now() >= deadline {
+                timed_out = true;
+                sent_terminate = true;
+                teardown_deadline = Some(Instant::now() + Duration::from_secs(3));
+                if stream.write_all(b"terminate\n").is_err() {
+                    // Drop stream below to signal EOF escalation.
+                    break;
+                }
+            }
+            if let Some(td) = teardown_deadline
+                && Instant::now() >= td
+            {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    ctrl_buf.extend_from_slice(&chunk[..n]);
+                    if ctrl_buf.len() > 64 * 1024 {
+                        break;
+                    }
+                    while let Some(pos) = ctrl_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = ctrl_buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                            match val.get("event").and_then(Value::as_str) {
+                                Some("ready") => saw_ready = true,
+                                Some("spawn_error") => {
+                                    spawn_err = Some(
+                                        val.get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("supervisor failed to spawn command")
+                                            .to_owned(),
+                                    );
+                                }
+                                Some("cleaned") => {
+                                    confirmed_cleaned = Some(
+                                        val.get("confirmed")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                    );
+                                    leader_exit_code = val
+                                        .get("exit_code")
+                                        .and_then(Value::as_i64)
+                                        .and_then(|c| i32::try_from(c).ok());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if confirmed_cleaned.is_some() || spawn_err.is_some() {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    // Always close control socket before reaping supervisor so any stalled
+    // supervisor immediately receives EOF and escalates to SIGKILL + ECHILD.
+    drop(control);
+
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    let mut sup_exit_code: Option<i32> = None;
+    let mut sup_reaped = false;
+    while Instant::now() < reap_deadline {
+        match sup.try_wait() {
+            Ok(Some(st)) => {
+                sup_exit_code = st.code();
+                sup_reaped = true;
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                // Non-retryable wait error (ownership uncertain): NEVER treat as reaped!
+                break;
+            }
+        }
+    }
+
+    let clean_pre_spawn =
+        !saw_ready && confirmed_cleaned.is_none() && sup_reaped && sup_exit_code == Some(3);
+    let clean_confirmed = confirmed_cleaned == Some(true) && sup_reaped && sup_exit_code == Some(0);
+
+    if clean_pre_spawn || clean_confirmed {
+        let _ = fs::remove_dir_all(&root);
+        session_fence.fetch_sub(1, Ordering::AcqRel);
+    } else if sup_reaped {
+        // Supervisor exited non-zero/unconfirmed: leave `root` cleanup only if
+        // supervisor actually exited; keep session fence released ONLY if
+        // supervisor confirmed exit 0/3 (keep fence elevated on uncertain cleanup!).
+        let _ = fs::remove_dir_all(&root);
+    } else {
+        // Still running or wait error: transfer already-elevated fence to the
+        // wait-only reaper so session stays fenced until supervisor exits!
+        handoff_already_fenced_ui_child(sup, Arc::clone(session_fence));
+    }
+
+    let stdout_txt = String::from_utf8_lossy(
+        &out_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default(),
+    )
+    .trim()
+    .to_owned();
+    let stderr_txt = String::from_utf8_lossy(
+        &err_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default(),
+    )
+    .trim()
+    .to_owned();
+
+    if let Some(err) = spawn_err {
+        return Err(err);
+    }
+    if timed_out {
+        return if clean_confirmed {
+            Err(format!(
+                "confirmed command timed out after {}s",
+                timeout.as_secs()
+            ))
+        } else {
+            Err(format!(
+                "confirmed command timed out after {}s (cleanup confirmation unresolved)",
+                timeout.as_secs()
+            ))
+        };
+    }
+    if !clean_confirmed {
+        return Err(format!(
+            "confirmed command supervision did not confirm clean teardown (exit={sup_exit_code:?})"
+        ));
+    }
+    Ok((leader_exit_code, stdout_txt, stderr_txt))
+}
+
 fn execute_spacewars_proposal(
+    playtime_chat_bin: &Path,
     cfg: &SpacewarsRunnerConfig,
     card: &ProposalCard,
+    session_fence: &Arc<AtomicUsize>,
+) -> Result<String, String> {
+    execute_spacewars_proposal_with_timeout(
+        playtime_chat_bin,
+        cfg,
+        card,
+        session_fence,
+        Duration::from_secs(30),
+        None,
+    )
+}
+
+fn execute_spacewars_proposal_with_timeout(
+    playtime_chat_bin: &Path,
+    cfg: &SpacewarsRunnerConfig,
+    card: &ProposalCard,
+    session_fence: &Arc<AtomicUsize>,
+    timeout: Duration,
+    explicit_supervisor_bin: Option<&Path>,
 ) -> Result<String, String> {
     let cli_program = card.payload["cli_program"]
         .as_str()
@@ -4050,55 +4458,81 @@ fn execute_spacewars_proposal(
         }
     };
 
-    let mut child = Command::new(&bin)
-        .args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(32 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s.take(16 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(st) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            if let Some(pid) = pgid {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            } else {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-            return Err("confirmed command timed out after 30s".into());
-        }
-        thread::sleep(Duration::from_millis(25));
+    #[cfg(target_os = "linux")]
+    let (exit_code, stdout_txt, stderr_txt) = {
+        let sup_bin = match explicit_supervisor_bin {
+            Some(p) => p.to_path_buf(),
+            None => resolve_ui_stage_supervisor_bin(playtime_chat_bin)?,
+        };
+        run_supervised_ui_command_linux(&sup_bin, &bin, &argv, timeout, session_fence)?
     };
-    let stdout_txt = String::from_utf8_lossy(&out_handle.join().unwrap_or_default())
+    #[cfg(not(target_os = "linux"))]
+    let (exit_code, stdout_txt, stderr_txt) = {
+        let _ = (playtime_chat_bin, explicit_supervisor_bin);
+        ensure_ui_reaper_started()?;
+        session_fence.fetch_add(1, Ordering::AcqRel);
+        let mut child = match Command::new(&bin)
+            .args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                session_fence.fetch_sub(1, Ordering::AcqRel);
+                return Err(format!("failed to spawn {}: {e}", bin.display()));
+            }
+        };
+        let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+        let out_rx = spawn_bounded_pipe_reader(child.stdout.take(), 32 * 1024);
+        let err_rx = spawn_bounded_pipe_reader(child.stderr.take(), 16 * 1024);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    session_fence.fetch_sub(1, Ordering::AcqRel);
+                    break st;
+                }
+                Ok(None) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    // Leave session_fence elevated on ownership uncertainty (B3/B4).
+                    return Err(format!("wait error (ownership uncertain): {err}"));
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = pgid;
+                let _ = child.kill();
+                match child.wait() {
+                    Ok(_) => session_fence.fetch_sub(1, Ordering::AcqRel),
+                    Err(_) => {}
+                }
+                return Err(format!(
+                    "confirmed command timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let out = String::from_utf8_lossy(
+            &out_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default(),
+        )
         .trim()
         .to_owned();
-    let stderr_txt = String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
+        let err = String::from_utf8_lossy(
+            &err_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default(),
+        )
         .trim()
         .to_owned();
-    if status.success() {
+        (status.code(), out, err)
+    };
+    if exit_code == Some(0) {
         let summary = stdout_txt
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -4111,7 +4545,7 @@ fn execute_spacewars_proposal(
         } else if !stdout_txt.is_empty() {
             truncate_chars(&stdout_txt, 240)
         } else {
-            format!("{} exited with {status}", bin.display())
+            format!("{} exited with status {:?}", bin.display(), exit_code)
         };
         Err(detail)
     }
@@ -4365,11 +4799,17 @@ fn recover_playtime_session(
     notes_path: &Path,
     memory_path: Option<&Path>,
     cancel: &Arc<AtomicBool>,
+    session_fence: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
-    let staging_dir = session_dir.join("recover-staging");
-    let _ = fs::remove_dir_all(&staging_dir);
+    // B3: Use a unique staging directory per recovery attempt so a new recovery
+    // never deletes an earlier unresolved child's directory.
+    let staging_dir = session_dir.join(format!("recover-staging-{}", new_unique_id("stg")));
     ensure_private_dir(&staging_dir)
         .map_err(|e| format!("failed to prepare recovery staging dir: {e}"))?;
+    if let Err(err) = ensure_ui_reaper_started() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
 
     let mut cmd = Command::new(&cfg.playtime_chat_bin);
     cmd.arg("--preset")
@@ -4402,6 +4842,13 @@ fn recover_playtime_session(
         .stderr(Stdio::piped())
         .process_group(0);
 
+    #[cfg(target_os = "linux")]
+    if let Err(err) = preflight_linux_pidfd() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!(
+            "recovery process-supervision preflight failed: {err}"
+        ));
+    }
     let mut child = cmd.spawn().map_err(|err| {
         let _ = fs::remove_dir_all(&staging_dir);
         format!(
@@ -4409,45 +4856,89 @@ fn recover_playtime_session(
             cfg.playtime_chat_bin.display()
         )
     })?;
-    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
-    let stderr = child.stderr.take();
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(err_stream) = stderr {
-            let _ = err_stream
-                .take(MAX_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
+    #[cfg(target_os = "linux")]
+    let child_pidfd = match open_verified_child_pidfd(&child) {
+        Ok(fd) => fd,
+        Err(err) => {
+            // B1.4c: Retain unresolved ownership and preserve `staging_dir`
+            // because the child may still be writing inside it.
+            handoff_unresolved_ui_child(child, Some(Arc::clone(session_fence)));
+            return Err(format!("failed verifying recovery child pidfd: {err}"));
         }
-        buf
-    });
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+    let stderr_rx = spawn_bounded_pipe_reader(child.stderr.take(), MAX_STDERR_BYTES);
 
     let mut sent_term: Option<Instant> = None;
+    let mut cancel_deadline: Option<Instant> = None;
     let status = loop {
-        if let Some(st) = child
-            .try_wait()
-            .map_err(|e| format!("recovery wait failed: {e}"))?
-        {
-            break st;
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                // B3: Ownership uncertain — elevate session fence fail-closed and
+                // preserve `staging_dir` instead of deleting under child.
+                session_fence.fetch_add(1, Ordering::AcqRel);
+                return Err(format!("recovery wait failed: {err}"));
+            }
         }
-        if cancel.load(Ordering::Acquire)
-            && let Some(pid) = pgid
-        {
+        if cancel.load(Ordering::Acquire) {
+            let bound =
+                *cancel_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(6));
+            #[cfg(target_os = "linux")]
             match sent_term {
                 None => {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                    if let Err(err) =
+                        signal_verified_child_pidfd(&child_pidfd, rustix::process::Signal::TERM)
+                    {
+                        handoff_unresolved_ui_child(child, Some(Arc::clone(session_fence)));
+                        return Err(format!("recovery cancel signal failed: {err}"));
+                    }
                     sent_term = Some(Instant::now());
                 }
                 Some(t) if t.elapsed() >= Duration::from_secs(3) => {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    if let Err(err) =
+                        signal_verified_child_pidfd(&child_pidfd, rustix::process::Signal::KILL)
+                    {
+                        handoff_unresolved_ui_child(child, Some(Arc::clone(session_fence)));
+                        return Err(format!("recovery cancel kill signal failed: {err}"));
+                    }
                     sent_term = Some(Instant::now() + Duration::from_secs(60));
                 }
                 _ => {}
+            }
+            #[cfg(not(target_os = "linux"))]
+            if let Some(pid) = pgid {
+                match sent_term {
+                    None => {
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                        sent_term = Some(Instant::now());
+                    }
+                    Some(t) if t.elapsed() >= Duration::from_secs(3) => {
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                        sent_term = Some(Instant::now() + Duration::from_secs(60));
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= bound {
+                // B1.4c: Preserve `staging_dir` and session fence until child exits.
+                handoff_unresolved_ui_child(child, Some(Arc::clone(session_fence)));
+                return Err(
+                    "Session recovery cancelled (cleanup confirmation timed out).".to_owned(),
+                );
             }
         }
         thread::sleep(Duration::from_millis(25));
     };
 
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
     if cancel.load(Ordering::Acquire) {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -4496,6 +4987,7 @@ fn run_playtime_chat_turn(
     memory_path: Option<PathBuf>,
     injected_memory_sig: Option<String>,
     cancel: Arc<AtomicBool>,
+    session_fence: Arc<AtomicUsize>,
     tx: Sender<WorkerMsg>,
     ctx: egui::Context,
 ) {
@@ -4537,6 +5029,7 @@ fn run_playtime_chat_turn(
             &notes_path,
             memory_path.as_deref(),
             &cancel,
+            &session_fence,
         ) {
             let mut failed = initial_turn;
             failed.status = if cancel.load(Ordering::Acquire) {
@@ -4544,6 +5037,7 @@ fn run_playtime_chat_turn(
             } else {
                 TurnStatus::Failed
             };
+            failed.needs_recovery = true;
             failed.finished_at = Some(now_rfc3339());
             failed.error = Some(err);
             let _ = write_atomic_private(
@@ -4598,6 +5092,47 @@ fn run_playtime_chat_turn(
         .stderr(Stdio::piped())
         .process_group(0);
 
+    if let Err(err) = ensure_ui_reaper_started() {
+        let mut failed = initial_turn;
+        failed.status = TurnStatus::Failed;
+        failed.finished_at = Some(now_rfc3339());
+        failed.error = Some(err);
+        let _ = write_atomic_private(
+            &turn_path,
+            &serde_json::to_vec_pretty(&failed).unwrap_or_default(),
+        );
+        let _ = tx.send(WorkerMsg::TurnDone {
+            session_id,
+            turn: failed,
+            context: None,
+            forked_ready: false,
+            injected_memory_sig: None,
+        });
+        ctx.request_repaint();
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Err(err) = preflight_linux_pidfd() {
+        let mut failed = initial_turn;
+        failed.status = TurnStatus::Failed;
+        failed.finished_at = Some(now_rfc3339());
+        failed.error = Some(format!("Process supervision preflight failed: {err}"));
+        let _ = write_atomic_private(
+            &turn_path,
+            &serde_json::to_vec_pretty(&failed).unwrap_or_default(),
+        );
+        let _ = tx.send(WorkerMsg::TurnDone {
+            session_id,
+            turn: failed,
+            context: None,
+            forked_ready: false,
+            injected_memory_sig: None,
+        });
+        ctx.request_repaint();
+        return;
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -4624,41 +5159,98 @@ fn run_playtime_chat_turn(
         }
     };
 
-    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(err_stream) = stderr {
-            let _ = err_stream
-                .take(MAX_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
+    #[cfg(target_os = "linux")]
+    let child_pidfd = match open_verified_child_pidfd(&child) {
+        Ok(fd) => Arc::new(fd),
+        Err(err) => {
+            // B1.4c: Keep session fence closed until child exits and require recovery.
+            handoff_unresolved_ui_child(child, Some(Arc::clone(&session_fence)));
+            let mut failed = initial_turn;
+            failed.status = TurnStatus::Failed;
+            failed.needs_recovery = true;
+            failed.finished_at = Some(now_rfc3339());
+            failed.error = Some(format!("Failed verifying chat child pidfd: {err}"));
+            let _ = write_atomic_private(
+                &turn_path,
+                &serde_json::to_vec_pretty(&failed).unwrap_or_default(),
+            );
+            let _ = tx.send(WorkerMsg::TurnDone {
+                session_id,
+                turn: failed,
+                context: None,
+                forked_ready: false,
+                injected_memory_sig: None,
+            });
+            ctx.request_repaint();
+            return;
         }
-        buf
-    });
+    };
+    #[cfg(not(target_os = "linux"))]
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32);
+    let stdout_stop = Arc::new(AtomicBool::new(false));
+    let stdout_rx = spawn_bounded_line_reader(
+        child.stdout.take(),
+        MAX_LINE_BYTES,
+        Arc::clone(&stdout_stop),
+    );
+    let stderr_rx = spawn_bounded_pipe_reader(child.stderr.take(), MAX_STDERR_BYTES);
 
+    // Signal strictly via kernel-verified `waitid(P_PIDFD, EXITED|NOHANG|NOWAIT)`
+    // + `pidfd_send_signal` (zero raw numeric PGID broadcasts, immune to PGID
+    // reuse even under inherited `SIGCHLD=SIG_IGN`).
+    #[cfg(target_os = "linux")]
+    let watch_pidfd = Arc::clone(&child_pidfd);
     let done_flag = Arc::new(AtomicBool::new(false));
     let watch_done = Arc::clone(&done_flag);
     let watch_cancel = Arc::clone(&cancel);
+    let watch_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let watch_err_tx = Arc::clone(&watch_err);
     let watcher = thread::spawn(move || {
         let mut sent_term: Option<Instant> = None;
         while !watch_done.load(Ordering::Acquire) {
-            if watch_cancel.load(Ordering::Acquire)
-                && let Some(pid) = pgid
-            {
+            if watch_cancel.load(Ordering::Acquire) {
+                #[cfg(target_os = "linux")]
                 match sent_term {
-                    None => {
-                        let _ =
-                            rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-                        sent_term = Some(Instant::now());
-                    }
+                    None => match signal_verified_child_pidfd(
+                        &watch_pidfd,
+                        rustix::process::Signal::TERM,
+                    ) {
+                        Ok(PidfdSignalOutcome::Signaled) => sent_term = Some(Instant::now()),
+                        Ok(PidfdSignalOutcome::NotLive) => break,
+                        Err(err) => {
+                            *watch_err_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            break;
+                        }
+                    },
                     Some(at) if at.elapsed() >= Duration::from_secs(5) => {
-                        let _ =
-                            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                        if let Err(err) =
+                            signal_verified_child_pidfd(&watch_pidfd, rustix::process::Signal::KILL)
+                        {
+                            *watch_err_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
                         break;
                     }
                     _ => {}
+                }
+                #[cfg(not(target_os = "linux"))]
+                if let Some(pid) = pgid {
+                    match sent_term {
+                        None => {
+                            let _ = rustix::process::kill_process_group(
+                                pid,
+                                rustix::process::Signal::TERM,
+                            );
+                            sent_term = Some(Instant::now());
+                        }
+                        Some(at) if at.elapsed() >= Duration::from_secs(5) => {
+                            let _ = rustix::process::kill_process_group(
+                                pid,
+                                rustix::process::Signal::KILL,
+                            );
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             thread::sleep(Duration::from_millis(50));
@@ -4671,88 +5263,219 @@ fn run_playtime_chat_turn(
     let mut reducer =
         TurnStreamReducer::new(initial_turn, cfg.preset, motion_mode, init_ctx, init_trig);
     let mut last_flush = Instant::now();
+    let mut cancel_deadline: Option<Instant> = None;
+    let mut cancel_aborted_wait = false;
+    let mut leader_exited_at: Option<Instant> = None;
 
-    if let Some(out) = stdout {
-        let mut reader = BufReader::new(out);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader
-                .by_ref()
-                .take(MAX_LINE_BYTES as u64)
-                .read_line(&mut line)
+    // B1.4c + B2: Poll bounded stdout channel concurrently with non-blocking
+    // pidfd exit observation! Even when `cancel` is inactive, a descendant
+    // retaining an inherited stdout pipe cannot hang the UI past the bounded
+    // 200ms post-exit drain window.
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            let bound =
+                *cancel_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(7));
+            if watch_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+                || Instant::now() >= bound
             {
-                Ok(0) => break,
-                Ok(_) => {
-                    if reducer.context_tokens.is_none()
-                        && let Some((c, t)) = read_playtime_config_context(&playtime_session_dir)
-                    {
-                        reducer.context_tokens = Some(c);
-                        reducer.usage.context_tokens = Some(c);
-                        reducer.trigger_percent = t;
-                    }
-                    let hook = reducer.apply_json_line(&line);
-                    if let Some(StreamHook::AttachMouseImages(refs)) = hook {
-                        for img_ref in refs {
-                            let loaded = load_mouse_tool_image(
-                                notes_path.parent(),
-                                &playtime_session_dir,
-                                &img_ref,
-                                cfg.mouse.url.as_deref(),
-                            );
-                            if let Some((ext, bytes)) = loaded {
-                                let img_id = img_ref.sha256.unwrap_or_else(|| {
-                                    format!(
-                                        "{}-img-{}",
-                                        reducer.turn.id,
-                                        reducer.turn.images.len() + 1
-                                    )
-                                });
-                                let img_dir = session_dir.join("images");
-                                if ensure_private_dir(&img_dir).is_ok() {
-                                    let _ = write_atomic_private(
-                                        &img_dir.join(format!("{img_id}.{ext}")),
-                                        &bytes,
-                                    );
-                                }
-                                let mime = if ext == "png" {
-                                    "image/png"
-                                } else {
-                                    "image/jpeg"
-                                };
-                                reducer.turn.images.push(TurnImage {
-                                    id: img_id,
-                                    label: img_ref.label,
-                                    mime: mime.into(),
-                                    bytes,
-                                });
+                cancel_aborted_wait = true;
+                break;
+            }
+        }
+        if leader_exited_at.is_none() {
+            #[cfg(target_os = "linux")]
+            let exited = {
+                use std::os::fd::AsFd;
+                match rustix::process::waitid(
+                    rustix::process::WaitId::PidFd(child_pidfd.as_fd()),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(Some(_)) | Err(rustix::io::Errno::CHILD) => true,
+                    Ok(None) | Err(rustix::io::Errno::INTR) | Err(_) => false,
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let exited = false;
+            if exited {
+                leader_exited_at = Some(Instant::now());
+            }
+        }
+        match stdout_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(BoundedLineEvent::Line(line)) => {
+                if reducer.context_tokens.is_none()
+                    && let Some((c, t)) = read_playtime_config_context(&playtime_session_dir)
+                {
+                    reducer.context_tokens = Some(c);
+                    reducer.usage.context_tokens = Some(c);
+                    reducer.trigger_percent = t;
+                }
+                let hook = reducer.apply_json_line(&line);
+                if let Some(StreamHook::AttachMouseImages(refs)) = hook {
+                    for img_ref in refs {
+                        let loaded = load_mouse_tool_image(
+                            notes_path.parent(),
+                            &playtime_session_dir,
+                            &img_ref,
+                            cfg.mouse.url.as_deref(),
+                        );
+                        if let Some((ext, bytes)) = loaded {
+                            let img_id = img_ref.sha256.unwrap_or_else(|| {
+                                format!("{}-img-{}", reducer.turn.id, reducer.turn.images.len() + 1)
+                            });
+                            let img_dir = session_dir.join("images");
+                            if ensure_private_dir(&img_dir).is_ok() {
+                                let _ = write_atomic_private(
+                                    &img_dir.join(format!("{img_id}.{ext}")),
+                                    &bytes,
+                                );
                             }
+                            let mime = if ext == "png" {
+                                "image/png"
+                            } else {
+                                "image/jpeg"
+                            };
+                            reducer.turn.images.push(TurnImage {
+                                id: img_id,
+                                label: img_ref.label,
+                                mime: mime.into(),
+                                bytes,
+                            });
                         }
                     }
-                    let _ = tx.send(WorkerMsg::TurnEvent(ChatEvent::TurnUpdated {
-                        session_id: session_id.clone(),
-                        turn: reducer.turn.clone(),
-                        live_status: reducer.live_status.clone(),
-                        context: reducer.context_summary(),
-                    }));
-                    ctx.request_repaint();
-                    if last_flush.elapsed() >= Duration::from_millis(250) {
-                        let _ = write_atomic_private(
-                            &turn_path,
-                            &serde_json::to_vec_pretty(&reducer.turn).unwrap_or_default(),
-                        );
-                        last_flush = Instant::now();
-                    }
                 }
-                Err(_) => break,
+                let _ = tx.send(WorkerMsg::TurnEvent(ChatEvent::TurnUpdated {
+                    session_id: session_id.clone(),
+                    turn: reducer.turn.clone(),
+                    live_status: reducer.live_status.clone(),
+                    context: reducer.context_summary(),
+                }));
+                ctx.request_repaint();
+                if last_flush.elapsed() >= Duration::from_millis(250) {
+                    let _ = write_atomic_private(
+                        &turn_path,
+                        &serde_json::to_vec_pretty(&reducer.turn).unwrap_or_default(),
+                    );
+                    last_flush = Instant::now();
+                }
+            }
+            Ok(BoundedLineEvent::Oversized) => {
+                if reducer.turn.error.is_none() {
+                    reducer.turn.error = Some(format!(
+                        "Ignored oversized JSON stream line exceeding {MAX_LINE_BYTES} bytes."
+                    ));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(exited_at) = leader_exited_at
+                    && exited_at.elapsed() >= Duration::from_millis(200)
+                {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stdout_stop.store(true, Ordering::Release);
+    drop(stdout_rx);
+
+    // B1.4c: Deadline-aware exit observation without reaping (`NOHANG | NOWAIT`)
+    // so the watcher can still service cancellation AND a failed signal or
+    // stubborn child never blocks the worker indefinitely.
+    if !cancel_aborted_wait {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                let bound =
+                    *cancel_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(7));
+                if watch_err
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                    || Instant::now() >= bound
+                {
+                    cancel_aborted_wait = true;
+                    break;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsFd;
+                match rustix::process::waitid(
+                    rustix::process::WaitId::PidFd(child_pidfd.as_fd()),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(None) => thread::sleep(Duration::from_millis(25)),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Ok(Some(_)) | Err(_) => break,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                match child.try_wait() {
+                    Ok(None) => thread::sleep(Duration::from_millis(25)),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Some(_)) | Err(_) => break,
+                }
             }
         }
     }
 
-    let status = child.wait();
     done_flag.store(true, Ordering::Release);
     let _ = watcher.join();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let watcher_signal_err = watch_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+    // Reap non-blockingly (with a brief 250ms grace when child already exited);
+    // if still live, hand off to the wait-only reaper with `session_fence` held!
+    let mut unresolved_exit = false;
+    let status: io::Result<Option<std::process::ExitStatus>> = {
+        let reap_deadline = if cancel_aborted_wait {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_millis(250)
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(Some(st)),
+                Ok(None) if Instant::now() < reap_deadline => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Ok(None) => {
+                    unresolved_exit = true;
+                    handoff_unresolved_ui_child(child, Some(Arc::clone(&session_fence)));
+                    break Ok(None);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    // B3: Non-retryable wait error leaves exit unconfirmed; hold
+                    // session fence elevated fail-closed!
+                    session_fence.fetch_add(1, Ordering::AcqRel);
+                    break Err(err);
+                }
+            }
+        }
+    };
+
+    if let Some(sig_err) = watcher_signal_err {
+        reducer.turn.needs_recovery = true;
+        if reducer.turn.error.is_none() {
+            reducer.turn.error = Some(format!("Stop signal warning: {sig_err}"));
+        }
+    } else if unresolved_exit {
+        reducer.turn.needs_recovery = true;
+        if reducer.turn.error.is_none() {
+            reducer.turn.error =
+                Some("Turn stopped while subprocess cleanup is still completing.".into());
+        }
+    }
+    let stderr_bytes = stderr_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
 
     if reducer.usage.elapsed_ms.is_none() {
         reducer.usage.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
@@ -4763,19 +5486,19 @@ fn run_playtime_chat_turn(
 
     let was_cancelled = cancel.load(Ordering::Acquire);
     let forked_ready = playtime_session_dir.join("config.json").is_file();
-    if was_cancelled {
+    if was_cancelled || unresolved_exit {
         reducer.turn.status = TurnStatus::Stopped;
         reducer.turn.needs_recovery = true;
     } else {
         match status {
-            Ok(st) if st.success() => {
+            Ok(Some(st)) if st.success() => {
                 reducer.turn.status = if reducer.turn.needs_recovery {
                     TurnStatus::Stopped
                 } else {
                     TurnStatus::Completed
                 };
             }
-            Ok(st) => {
+            Ok(Some(st)) => {
                 reducer.turn.status = TurnStatus::Failed;
                 let err_tail = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
                 reducer.turn.error = Some(if err_tail.is_empty() {
@@ -4787,8 +5510,13 @@ fn run_playtime_chat_turn(
                     reducer.turn.needs_recovery = true;
                 }
             }
+            Ok(None) => {
+                reducer.turn.status = TurnStatus::Stopped;
+                reducer.turn.needs_recovery = true;
+            }
             Err(err) => {
                 reducer.turn.status = TurnStatus::Failed;
+                reducer.turn.needs_recovery = true;
                 reducer.turn.error = Some(format!("wait error: {err}"));
             }
         }
@@ -4822,6 +5550,19 @@ fn spawn_profile_hold(
                 c.request_repaint();
             }
         };
+        if let Err(err) = ensure_ui_reaper_started() {
+            let _ = tx.send(WorkerMsg::HoldFailed(err));
+            notify();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(err) = preflight_linux_pidfd() {
+            let _ = tx.send(WorkerMsg::HoldFailed(format!(
+                "Hold process-supervision preflight failed: {err}"
+            )));
+            notify();
+            return;
+        }
         let mut cmd = Command::new("python3");
         cmd.arg("-u")
             .arg(&launcher)
@@ -4841,46 +5582,79 @@ fn spawn_profile_hold(
                 return;
             }
         };
+        #[cfg(target_os = "linux")]
+        let child_pidfd = match open_verified_child_pidfd(&child) {
+            Ok(fd) => Some(fd),
+            Err(err) => {
+                handoff_unresolved_ui_child(child, None);
+                let _ = tx.send(WorkerMsg::HoldFailed(format!(
+                    "Failed verifying hold child pidfd: {err}"
+                )));
+                notify();
+                return;
+            }
+        };
         let stdin = child.stdin.take();
         let stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
-                let _ = child.kill();
+                let mut hold = ActiveHold {
+                    child: Some(child),
+                    #[cfg(target_os = "linux")]
+                    pidfd: child_pidfd,
+                    stdin,
+                };
+                hold.release();
                 let _ = tx.send(WorkerMsg::HoldFailed("Hold stdout unavailable".into()));
                 notify();
                 return;
             }
         };
-        let stderr = child.stderr.take();
-        let stderr_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr {
-                let _ = s.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf);
-            }
-            buf
-        });
+        let stderr_rx = spawn_bounded_pipe_reader(child.stderr.take(), MAX_STDERR_BYTES);
+        let hold_stop = Arc::new(AtomicBool::new(false));
+        let stdout_rx =
+            spawn_bounded_line_reader(Some(stdout), MAX_LINE_BYTES, Arc::clone(&hold_stop));
+        let startup_deadline = Instant::now() + Duration::from_secs(180);
+        let mut hold_exited_at: Option<Instant> = None;
 
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    let _ = child.wait();
-                    let err_txt =
-                        String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default())
-                            .trim()
-                            .to_owned();
-                    let msg = if err_txt.is_empty() {
-                        format!("Hold for {profile} exited before reporting an endpoint")
-                    } else {
-                        truncate_chars(&err_txt, 500)
-                    };
-                    let _ = tx.send(WorkerMsg::HoldFailed(msg));
-                    notify();
-                    return;
+            if Instant::now() >= startup_deadline {
+                hold_stop.store(true, Ordering::Release);
+                let mut hold = ActiveHold {
+                    child: Some(child),
+                    #[cfg(target_os = "linux")]
+                    pidfd: child_pidfd,
+                    stdin,
+                };
+                hold.release();
+                let _ = tx.send(WorkerMsg::HoldFailed(format!(
+                    "Hold startup for {profile} timed out after 180s"
+                )));
+                notify();
+                return;
+            }
+            if hold_exited_at.is_none() {
+                #[cfg(target_os = "linux")]
+                let exited = child_pidfd.as_ref().is_some_and(|fd| {
+                    use std::os::fd::AsFd;
+                    matches!(
+                        rustix::process::waitid(
+                            rustix::process::WaitId::PidFd(fd.as_fd()),
+                            rustix::process::WaitIdOptions::EXITED
+                                | rustix::process::WaitIdOptions::NOHANG
+                                | rustix::process::WaitIdOptions::NOWAIT,
+                        ),
+                        Ok(Some(_)) | Err(rustix::io::Errno::CHILD)
+                    )
+                });
+                #[cfg(not(target_os = "linux"))]
+                let exited = false;
+                if exited {
+                    hold_exited_at = Some(Instant::now());
                 }
-                Ok(_) => {
+            }
+            match stdout_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(BoundedLineEvent::Line(line)) => {
                     let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
                         continue;
                     };
@@ -4892,6 +5666,7 @@ fn spawn_profile_hold(
                             let Some(lock) = ev["model_lock"].as_str() else {
                                 continue;
                             };
+                            hold_stop.store(true, Ordering::Release);
                             let model_lock = resolve_held_model_lock(&launcher, lock);
                             let _ = tx.send(WorkerMsg::HoldReady {
                                 resolved: ResolvedEndpoint {
@@ -4901,6 +5676,8 @@ fn spawn_profile_hold(
                                 },
                                 hold: ActiveHold {
                                     child: Some(child),
+                                    #[cfg(target_os = "linux")]
+                                    pidfd: child_pidfd,
                                     stdin,
                                 },
                             });
@@ -4908,12 +5685,19 @@ fn spawn_profile_hold(
                             return;
                         }
                         Some("failed") | Some("error") => {
+                            hold_stop.store(true, Ordering::Release);
                             let reason = ev["message"]
                                 .as_str()
                                 .or_else(|| ev["reason"].as_str())
                                 .unwrap_or("hold failed")
                                 .to_owned();
-                            let _ = child.wait();
+                            let mut hold = ActiveHold {
+                                child: Some(child),
+                                #[cfg(target_os = "linux")]
+                                pidfd: child_pidfd,
+                                stdin,
+                            };
+                            hold.release();
                             let _ = tx.send(WorkerMsg::HoldFailed(reason));
                             notify();
                             return;
@@ -4925,9 +5709,90 @@ fn spawn_profile_hold(
                         None => {}
                     }
                 }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = tx.send(WorkerMsg::HoldFailed(format!("Hold read error: {err}")));
+                Ok(BoundedLineEvent::Oversized) => {
+                    hold_stop.store(true, Ordering::Release);
+                    let mut hold = ActiveHold {
+                        child: Some(child),
+                        #[cfg(target_os = "linux")]
+                        pidfd: child_pidfd,
+                        stdin,
+                    };
+                    hold.release();
+                    let _ = tx.send(WorkerMsg::HoldFailed(format!(
+                        "Hold for {profile} emitted an oversized stdout line exceeding {MAX_LINE_BYTES} bytes"
+                    )));
+                    notify();
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(exited_at) = hold_exited_at
+                        && exited_at.elapsed() >= Duration::from_millis(200)
+                    {
+                        hold_stop.store(true, Ordering::Release);
+                        let reap_deadline = Instant::now() + Duration::from_secs(2);
+                        let mut reaped = false;
+                        while Instant::now() < reap_deadline {
+                            match child.try_wait() {
+                                Ok(Some(_)) => {
+                                    reaped = true;
+                                    break;
+                                }
+                                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        if !reaped {
+                            handoff_unresolved_ui_child(child, None);
+                        }
+                        let err_txt = String::from_utf8_lossy(
+                            &stderr_rx
+                                .recv_timeout(Duration::from_millis(200))
+                                .unwrap_or_default(),
+                        )
+                        .trim()
+                        .to_owned();
+                        let msg = if err_txt.is_empty() {
+                            format!("Hold for {profile} exited before reporting an endpoint")
+                        } else {
+                            truncate_chars(&err_txt, 500)
+                        };
+                        let _ = tx.send(WorkerMsg::HoldFailed(msg));
+                        notify();
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    hold_stop.store(true, Ordering::Release);
+                    let reap_deadline = Instant::now() + Duration::from_secs(2);
+                    let mut reaped = false;
+                    while Instant::now() < reap_deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                reaped = true;
+                                break;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(20)),
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if !reaped {
+                        handoff_unresolved_ui_child(child, None);
+                    }
+                    let err_txt = String::from_utf8_lossy(
+                        &stderr_rx
+                            .recv_timeout(Duration::from_millis(200))
+                            .unwrap_or_default(),
+                    )
+                    .trim()
+                    .to_owned();
+                    let msg = if err_txt.is_empty() {
+                        format!("Hold for {profile} exited before reporting an endpoint")
+                    } else {
+                        truncate_chars(&err_txt, 500)
+                    };
+                    let _ = tx.send(WorkerMsg::HoldFailed(msg));
                     notify();
                     return;
                 }
@@ -4957,6 +5822,116 @@ fn resolve_held_model_lock(launcher: &Path, lock_name: &str) -> PathBuf {
     raw
 }
 
+const MAX_CACHED_TOOL_IMAGE_BYTES: usize = 1024 * 1024;
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+fn read_bounded_cached_image(dir: &Path, filename: &str) -> Option<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let dir_fd = openat(
+        rustix::fs::CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let dir_file = fs::File::from(dir_fd);
+    let file_fd = openat(
+        &dir_file,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(file_fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CACHED_TOOL_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CACHED_TOOL_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_CACHED_TOOL_IMAGE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn load_mouse_tool_image(
     notes_dir: Option<&Path>,
     playtime_session_dir: &Path,
@@ -4978,10 +5953,11 @@ fn load_mouse_tool_image(
         }
         for dir in search_dirs {
             for ext in [img_ref.ext, alt_ext] {
-                let path = dir.join(format!("{sha}.{ext}"));
-                if let Ok(bytes) = fs::read(&path)
-                    && !bytes.is_empty()
-                {
+                let filename = format!("{sha}.{ext}");
+                if let Some(bytes) = read_bounded_cached_image(&dir, &filename) {
+                    if sha.len() == 64 && !sha256_hex(&bytes).eq_ignore_ascii_case(sha) {
+                        continue;
+                    }
                     return Some((ext, bytes));
                 }
             }
@@ -5052,20 +6028,402 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+fn is_safe_image_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut stream) = pipe {
+        let _ = thread::Builder::new()
+            .name("playtime-ui-pipe".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stream.by_ref().take(limit as u64).read_to_end(&mut buf);
+                // Keep draining past the capture cap to avoid spurious SIGPIPE on verbose children.
+                let _ = io::copy(&mut stream, &mut io::sink());
+                let _ = tx.send(buf);
+            });
+    } else {
+        let _ = tx.send(Vec::new());
     }
-    let tmp = path.with_extension("tmp");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+    rx
+}
+
+enum BoundedLineEvent {
+    Line(String),
+    Oversized,
+}
+
+fn spawn_bounded_line_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_line_bytes: usize,
+    stop: Arc<AtomicBool>,
+) -> Receiver<BoundedLineEvent> {
+    // B2: Use a bounded `sync_channel` so queued stdout memory cannot grow without limit.
+    let (tx, rx) = mpsc::sync_channel::<BoundedLineEvent>(256);
+    if let Some(stream) = pipe {
+        let _ = thread::Builder::new()
+            .name("playtime-ui-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stream);
+                let mut raw = Vec::new();
+                let send_event = |ev: BoundedLineEvent| -> bool {
+                    let mut pending = ev;
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        match tx.try_send(pending) {
+                            Ok(()) => return true,
+                            Err(TrySendError::Full(returned)) => {
+                                pending = returned;
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(TrySendError::Disconnected(_)) => return false,
+                        }
+                    }
+                };
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    raw.clear();
+                    match reader
+                        .by_ref()
+                        .take((max_line_bytes + 1) as u64)
+                        .read_until(b'\n', &mut raw)
+                    {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if raw.len() > max_line_bytes && !raw.ends_with(b"\n") {
+                                // Explicitly drain and reject oversized lines instead of
+                                // splitting them into malformed JSON fragments (B2).
+                                let mut discard = [0u8; 4096];
+                                loop {
+                                    if stop.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    match reader.read(&mut discard) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if discard[..n].contains(&b'\n') {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !send_event(BoundedLineEvent::Oversized) {
+                                    break;
+                                }
+                            } else {
+                                let line = String::from_utf8_lossy(&raw).into_owned();
+                                if !send_event(BoundedLineEvent::Line(line)) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+    rx
+}
+
+type UiReaperEntry = (Child, Option<Arc<AtomicUsize>>);
+
+/// Evaluates one `try_wait()` poll for a fenced child in the wait-only reaper (B3).
+/// Returns `true` to retain the child for future polling, `false` to remove it.
+///
+/// INVARIANT: `fence` is decremented ONLY on confirmed exit (`Ok(Some(_))`).
+/// Non-retryable wait errors (such as `EPERM` / `ECHILD`) remove the unpollable
+/// handle while leaving `fence` permanently elevated fail-closed!
+fn reap_step_with_fence(
+    wait_res: io::Result<Option<std::process::ExitStatus>>,
+    fence: Option<&AtomicUsize>,
+) -> bool {
+    match wait_res {
+        Ok(Some(_)) => {
+            if let Some(f) = fence {
+                f.fetch_sub(1, Ordering::AcqRel);
+            }
+            false
+        }
+        Ok(None) => true,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => true,
+        Err(_) => {
+            // Ownership/exit unconfirmed: keep session fence elevated fail-closed!
+            false
+        }
+    }
+}
+
+fn ensure_ui_reaper_started() -> Result<Sender<UiReaperEntry>, String> {
+    static UI_REAPER_TX: Mutex<Option<Sender<UiReaperEntry>>> = Mutex::new(None);
+    let mut guard = UI_REAPER_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref tx) = *guard {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<UiReaperEntry>();
+    thread::Builder::new()
+        .name("playtime-ui-reaper".into())
+        .spawn(move || {
+            let mut children: Vec<UiReaperEntry> = Vec::new();
+            loop {
+                if children.is_empty() {
+                    match rx.recv() {
+                        Ok(item) => children.push(item),
+                        Err(_) => break,
+                    }
+                } else {
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(item) => children.push(item),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                while let Ok(item) = rx.try_recv() {
+                    children.push(item);
+                }
+                children
+                    .retain_mut(|(c, fence)| reap_step_with_fence(c.try_wait(), fence.as_deref()));
+            }
+        })
+        .map_err(|e| format!("failed spawning pre-established UI reaper thread: {e}"))?;
+    *guard = Some(tx.clone());
+    Ok(tx)
+}
+
+fn handoff_unresolved_ui_child_inner(
+    mut child: Child,
+    session_fence: Option<Arc<AtomicUsize>>,
+    already_elevated: bool,
+) {
+    let _ = child.stdin.take();
+    let _ = child.stdout.take();
+    let _ = child.stderr.take();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if already_elevated && let Some(ref fence) = session_fence {
+                    fence.fetch_sub(1, Ordering::AcqRel);
+                }
+                return;
+            }
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                // Non-retryable wait error: keep fence elevated fail-closed!
+                if !already_elevated && let Some(ref fence) = session_fence {
+                    fence.fetch_add(1, Ordering::AcqRel);
+                }
+                return;
+            }
+        }
+    }
+
+    if !already_elevated && let Some(ref fence) = session_fence {
+        fence.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Ok(tx) = ensure_ui_reaper_started()
+        && let Err(mpsc::SendError((still_child, fence))) = tx.send((child, session_fence))
+    {
+        // Retain ownership in a dedicated fallback wait thread if the channel
+        // ever closed; only clear fence on confirmed exit.
+        let _ = thread::Builder::new()
+            .name("playtime-ui-reaper-fallback".into())
+            .spawn(move || {
+                let mut c = still_child;
+                if c.wait().is_ok()
+                    && let Some(f) = fence
+                {
+                    f.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+    }
+}
+
+/// Hands an unreaped UI child to the pre-established wait-only reaper service
+/// (B1.4c/B3), closing all inherited pipes and elevating `session_fence` until
+/// `try_wait()` confirms child exit.
+fn handoff_unresolved_ui_child(child: Child, session_fence: Option<Arc<AtomicUsize>>) {
+    handoff_unresolved_ui_child_inner(child, session_fence, false);
+}
+
+/// Transfers an unreaped UI child whose `session_fence` was already incremented
+/// prior to spawn directly to the wait-only reaper service without double-counting.
+#[cfg(target_os = "linux")]
+fn handoff_already_fenced_ui_child(child: Child, session_fence: Arc<AtomicUsize>) {
+    handoff_unresolved_ui_child_inner(child, Some(session_fence), true);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidfdSignalOutcome {
+    Signaled,
+    NotLive,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ui_sigchld_ignored(status_text: &str) -> Result<bool, String> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("SigIgn:") {
+            let mask = u64::from_str_radix(rest.trim(), 16)
+                .map_err(|e| format!("invalid SigIgn hex in /proc/self/status: {e}"))?;
+            return Ok((mask & (1u64 << 16)) != 0);
+        }
+    }
+    Err("missing SigIgn line in /proc/self/status".into())
+}
+
+#[cfg(target_os = "linux")]
+fn preflight_linux_pidfd() -> Result<(), String> {
+    use std::os::fd::AsFd;
+    let status = fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("failed reading /proc/self/status: {e}"))?;
+    if parse_ui_sigchld_ignored(&status)? {
+        return Err("SIGCHLD is ignored (SIG_IGN); cannot guarantee safe child reaping".into());
+    }
+    let me = rustix::process::getpid();
+    let self_fd = rustix::process::pidfd_open(me, rustix::process::PidfdFlags::empty())
+        .map_err(|e| format!("pidfd_open unsupported: {e}"))?;
+    match rustix::process::waitid(
+        rustix::process::WaitId::PidFd(self_fd.as_fd()),
+        rustix::process::WaitIdOptions::EXITED
+            | rustix::process::WaitIdOptions::NOHANG
+            | rustix::process::WaitIdOptions::NOWAIT,
+    ) {
+        Err(rustix::io::Errno::CHILD) => Ok(()),
+        Err(e) => Err(format!("waitid(P_PIDFD) unsupported: {e}")),
+        Ok(_) => Err("unexpected waitid(P_PIDFD) success on self".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_verified_child_pidfd(child: &std::process::Child) -> Result<rustix::fd::OwnedFd, String> {
+    use std::os::fd::AsFd;
+    let raw = i32::try_from(child.id()).map_err(|_| "child PID out of i32 range".to_owned())?;
+    let pid = rustix::process::Pid::from_raw(raw).ok_or("invalid child PID 0")?;
+    let fd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        .map_err(|e| format!("pidfd_open({raw}) failed: {e}"))?;
+    loop {
+        match rustix::process::waitid(
+            rustix::process::WaitId::PidFd(fd.as_fd()),
+            rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => return Ok(fd),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(format!("waitid(P_PIDFD) rejected child {raw}: {e}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_verified_with_ops<W, S>(
+    mut check_waitid: W,
+    mut send_sig: S,
+) -> Result<PidfdSignalOutcome, String>
+where
+    W: FnMut() -> Result<Option<()>, rustix::io::Errno>,
+    S: FnMut() -> Result<(), rustix::io::Errno>,
+{
+    loop {
+        match check_waitid() {
+            Ok(None) => match send_sig() {
+                Ok(()) => return Ok(PidfdSignalOutcome::Signaled),
+                Err(rustix::io::Errno::SRCH) => return Ok(PidfdSignalOutcome::NotLive),
+                Err(e) => return Err(format!("pidfd_send_signal failed: {e}")),
+            },
+            Ok(Some(())) | Err(rustix::io::Errno::CHILD) => {
+                return Ok(PidfdSignalOutcome::NotLive);
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(format!("waitid(P_PIDFD) failed: {e}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_verified_child_pidfd(
+    fd: &rustix::fd::OwnedFd,
+    sig: rustix::process::Signal,
+) -> Result<PidfdSignalOutcome, String> {
+    use std::os::fd::AsFd;
+    signal_verified_with_ops(
+        || {
+            rustix::process::waitid(
+                rustix::process::WaitId::PidFd(fd.as_fd()),
+                rustix::process::WaitIdOptions::EXITED
+                    | rustix::process::WaitIdOptions::NOHANG
+                    | rustix::process::WaitIdOptions::NOWAIT,
+            )
+            .map(|opt| opt.map(|_| ()))
+        },
+        || rustix::process::pidfd_send_signal(fd, sig),
+    )
+}
+
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('/'))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid destination filename")
+        })?;
+    ensure_private_dir(parent)?;
+    let dir_fd = openat(
+        rustix::fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let dir_file = fs::File::from(dir_fd);
+    if let Ok(st) = statat(&dir_file, filename, AtFlags::SYMLINK_NOFOLLOW)
+        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink {}", path.display()),
+        ));
+    }
+    let tmp_name = format!(".{filename}.{}.tmp", new_unique_id("w"));
+    let tmp_fd = openat(
+        &dir_file,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let mut file = fs::File::from(tmp_fd);
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = renameat(&dir_file, &tmp_name, &dir_file, filename).map_err(io::Error::from) {
+        let _ = unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn append_bounded(dst: &mut String, src: &str, max_bytes: usize) {
@@ -5470,7 +6828,8 @@ printf '{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"k
 printf '{"schema_version":1,"event":{"type":"chunk","chunk":{"content":"Hello from fake playtime-chat!"}}}\n'
 printf '{"schema_version":1,"event":{"type":"stopped","result":{"reason":"agent_finished","usage":{"known_generated_tokens":19}}}}\n'
 "#;
-        let mut f = OpenOptions::new()
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
@@ -5903,7 +7262,139 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert_eq!(ext2, "png");
         assert_eq!(bytes2, b"legacy-ring-bytes");
 
+        // N2: full 64-hex digests verify bytes against SHA-256 and reject tampering/symlinks.
+        let good_bytes = b"verified-stage-png-bytes";
+        let good_sha = sha256_hex(good_bytes);
+        fs::write(
+            session_dir.join(format!("tool-images/{good_sha}.png")),
+            good_bytes,
+        )
+        .unwrap();
+        let (ext3, bytes3) = load_mouse_tool_image(
+            Some(&session_dir),
+            &playtime_dir,
+            &MouseImageRef {
+                sha256: Some(good_sha.clone()),
+                ext: "png",
+                label: "stage".into(),
+                fallback_snapshot: false,
+            },
+            None,
+        )
+        .expect("verified digest must load");
+        assert_eq!(ext3, "png");
+        assert_eq!(bytes3, good_bytes);
+
+        let wrong_sha = "0".repeat(64);
+        fs::write(
+            session_dir.join(format!("tool-images/{wrong_sha}.png")),
+            b"tampered-bytes",
+        )
+        .unwrap();
+        assert!(
+            load_mouse_tool_image(
+                Some(&session_dir),
+                &playtime_dir,
+                &MouseImageRef {
+                    sha256: Some(wrong_sha),
+                    ext: "png",
+                    label: "tampered".into(),
+                    fallback_snapshot: false,
+                },
+                None,
+            )
+            .is_none(),
+            "digest mismatch must be rejected"
+        );
+
+        // Use the EXACT matching digest so the symlink check itself (not digest
+        // mismatch) is what rejects the symlinked cache entry.
+        let sym_sha = good_sha.clone();
+        let sym_dir = tmp.join("sym-case");
+        fs::create_dir_all(sym_dir.join("tool-images")).unwrap();
+        let outside = tmp.join("outside.png");
+        fs::write(&outside, good_bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_dir.join(format!("tool-images/{sym_sha}.png")))
+            .unwrap();
+        assert!(
+            load_mouse_tool_image(
+                Some(&sym_dir),
+                &playtime_dir,
+                &MouseImageRef {
+                    sha256: Some(sym_sha.clone()),
+                    ext: "png",
+                    label: "symlink".into(),
+                    fallback_snapshot: false,
+                },
+                None,
+            )
+            .is_none(),
+            "symlinked cached tool image with matching digest must be rejected"
+        );
+
+        // NIST FIPS 180-4 known-answer test vector for SHA-256("abc").
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Safe image ID validation rejects traversal & absolute paths.
+        assert!(is_safe_image_id(&good_sha));
+        assert!(!is_safe_image_id("../outside"));
+        assert!(!is_safe_image_id("/etc/passwd"));
+        assert!(!is_safe_image_id("sub/file"));
+        assert!(!is_safe_image_id(".."));
+
+        // `write_atomic_private` refuses a preexisting symlink at destination.
+        let link_dest = tmp.join("link-dest.png");
+        std::os::unix::fs::symlink(&outside, &link_dest).unwrap();
+        assert!(write_atomic_private(&link_dest, b"overwritten").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), good_bytes);
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ui_pidfd_signal_gate_handles_sigchld_eintr_echild_and_signal_errors() {
+        assert!(!parse_ui_sigchld_ignored("SigIgn:\t0000000000000000\n").unwrap());
+        assert!(parse_ui_sigchld_ignored("SigIgn:\t0000000000010000\n").unwrap());
+        assert!(parse_ui_sigchld_ignored("Name:\tmissing\n").is_err());
+
+        // ECHILD (ownership lost / not a direct child) -> NotLive, ZERO signals sent!
+        let mut sent = 0usize;
+        let res = signal_verified_with_ops(
+            || Err(rustix::io::Errno::CHILD),
+            || {
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(PidfdSignalOutcome::NotLive));
+        assert_eq!(sent, 0);
+
+        // EINTR retries waitid, then delivers signal when live.
+        let mut calls = 0usize;
+        let res = signal_verified_with_ops(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(rustix::io::Errno::INTR)
+                } else {
+                    Ok(None)
+                }
+            },
+            || {
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(PidfdSignalOutcome::Signaled));
+        assert_eq!(calls, 2);
+        assert_eq!(sent, 1);
+
+        // pidfd_send_signal EPERM surfaces an explicit Err rather than returning Ok.
+        let err = signal_verified_with_ops(|| Ok(None), || Err(rustix::io::Errno::PERM));
+        assert!(err.is_err());
     }
 
     #[test]
@@ -6314,6 +7805,8 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"pending_confirmation":true,"vetoed":true,"category":"training_mutation","reason":"training_mutation_requires_confirmation","tool":"training_queue_move","summary":"Move training job #20 up by 1","cli_program":"engine-agent","cli_args":["queue","move","--steps","1","20","up"],"training_remote":"framework.local:7878","display_command":"engine-agent queue move --remote framework.local:7878 --steps 1 20 up"}}}"#,
             r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":3,"kind":{"kind":"tool","data":{"name":"spacewars_clock_trigger","arguments":{"event":"duck"}}}}}}"#,
             r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"pending_confirmation":true,"vetoed":true,"category":"app_control","reason":"app_control_disabled","tool":"spacewars_clock_trigger","summary":"Trigger Clock event `duck`","cli_program":"spacewars-cli","cli_args":["clock","trigger","--json","duck"],"display_command":"spacewars-cli clock trigger --json duck"}}}"#,
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":4,"kind":{"kind":"tool","data":{"name":"spacewars_stage_session","arguments":{"request":{"op":"snapshot"}}}}}}}"#,
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"op":"snapshot","sim_tick":60,"sim_seconds":1.0,"snapshot_image":{"width":640,"height":360,"bytes":1234,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}}"#,
         ];
         let mut hooks = Vec::new();
         for line in lines {
@@ -6323,12 +7816,22 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         }
         assert_eq!(
             hooks,
-            vec![StreamHook::AttachMouseImages(vec![MouseImageRef {
-                sha256: Some("feedface".into()),
-                ext: "png",
-                label: "Space Wars (gameplay · duck)".into(),
-                fallback_snapshot: false,
-            }])]
+            vec![
+                StreamHook::AttachMouseImages(vec![MouseImageRef {
+                    sha256: Some("feedface".into()),
+                    ext: "png",
+                    label: "Space Wars (gameplay · duck)".into(),
+                    fallback_snapshot: false,
+                }]),
+                StreamHook::AttachMouseImages(vec![MouseImageRef {
+                    sha256: Some(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()
+                    ),
+                    ext: "png",
+                    label: "Space Wars stage (tick 60, 1.00s)".into(),
+                    fallback_snapshot: false,
+                }]),
+            ]
         );
         assert_eq!(reducer.turn.proposals.len(), 2);
         assert_eq!(reducer.turn.proposals[0].action, "spacewars_training");
@@ -6419,7 +7922,21 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             }),
         )
         .unwrap();
-        let out = execute_spacewars_proposal(&sw_cfg, &card).unwrap();
+        #[cfg(target_os = "linux")]
+        let sup_bin = test_supervisor_bin(&tmp);
+        #[cfg(not(target_os = "linux"))]
+        let sup_bin = tmp.join("unused-sup");
+        let fence = Arc::new(AtomicUsize::new(0));
+        let out = execute_spacewars_proposal_with_timeout(
+            &tmp.join("missing-chat"),
+            &sw_cfg,
+            &card,
+            &fence,
+            Duration::from_secs(10),
+            Some(&sup_bin),
+        )
+        .unwrap();
+        assert_eq!(fence.load(Ordering::Acquire), 0);
         assert_eq!(out, "Moved job #20 up 1 slot");
         let argv_logged = fs::read_to_string(&log).unwrap();
         assert_eq!(
@@ -6456,7 +7973,16 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
             }),
         )
         .unwrap();
-        let scene_out = execute_spacewars_proposal(&sw_cli_cfg, &scene_card).unwrap();
+        let scene_out = execute_spacewars_proposal_with_timeout(
+            &tmp.join("missing-chat"),
+            &sw_cli_cfg,
+            &scene_card,
+            &fence,
+            Duration::from_secs(10),
+            Some(&sup_bin),
+        )
+        .unwrap();
+        assert_eq!(fence.load(Ordering::Acquire), 0);
         assert!(scene_out.contains("clock.duck"));
         let cli_logged = fs::read_to_string(&cli_log).unwrap();
         assert!(
@@ -6467,7 +7993,17 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         // Disallowed subcommand must be rejected.
         let mut bad = card;
         bad.payload["cli_args"] = json!(["train", "duck-clock"]);
-        assert!(execute_spacewars_proposal(&sw_cfg, &bad).is_err());
+        assert!(
+            execute_spacewars_proposal_with_timeout(
+                &tmp.join("missing-chat"),
+                &sw_cfg,
+                &bad,
+                &fence,
+                Duration::from_secs(10),
+                Some(&sup_bin),
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -7038,6 +8574,343 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert_eq!(b0["reason"], "done for today");
         assert_eq!(b1["confirm"], true);
         assert_eq!(b1["reason"], "operator_chat_ui");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ui_unresolved_child_fence_blocks_overlapping_turns_and_recovery_until_reaped() {
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-ui-fence"));
+        ensure_private_dir(&tmp).unwrap();
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Spacewars,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig::default(),
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let meta = runner.create_session(None).unwrap();
+        let sid = meta.id.clone();
+
+        // Simulate an unresolved child owning this session's fence.
+        let fence = runner.session_fence(&sid);
+        fence.fetch_add(1, Ordering::AcqRel);
+        assert!(runner.has_unresolved_child(&sid));
+
+        // 1. Starting a new turn MUST be blocked while the fence is elevated.
+        runner.start_turn(&ctx, Some(sid.clone()), "Hello".into());
+        assert!(
+            runner.active_turn.is_none(),
+            "B1.4c: start_turn must not launch while unresolved child fence is active"
+        );
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ChatEvent::Error(Some(msg)) if msg.contains("still exiting")
+        )));
+
+        // 2. Recovering the session MUST also be blocked while the fence is elevated.
+        runner.recover_session(&sid);
+        let events2 = runner.poll(&ctx);
+        assert!(events2.iter().any(|ev| matches!(
+            ev,
+            ChatEvent::Error(Some(msg)) if msg.contains("Cannot recover session")
+        )));
+
+        // 3. Clearing the fence allows normal turns to proceed again.
+        fence.fetch_sub(1, Ordering::AcqRel);
+        assert!(!runner.has_unresolved_child(&sid));
+        runner.start_turn(&ctx, Some(sid), "Hello after cleanup".into());
+        assert!(runner.active_turn.is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ui_reaper_step_keeps_fence_elevated_on_wait_errors_and_clears_only_on_confirmed_exit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // B3: Exercise the REAL `reap_step_with_fence` transition with injected outcomes.
+        let fence = AtomicUsize::new(1);
+
+        // Still running: retained, fence stays 1.
+        assert!(reap_step_with_fence(Ok(None), Some(&fence)));
+        assert_eq!(fence.load(Ordering::Acquire), 1);
+
+        // Interrupted (EINTR): retained, fence stays 1.
+        assert!(reap_step_with_fence(
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Some(&fence)
+        ));
+        assert_eq!(fence.load(Ordering::Acquire), 1);
+
+        // Non-retryable error (EPERM / ECHILD): removed from polling, fence STAYS 1 (fail-closed)!
+        assert!(!reap_step_with_fence(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Some(&fence)
+        ));
+        assert_eq!(
+            fence.load(Ordering::Acquire),
+            1,
+            "B3 regression: non-retryable wait error must NOT clear session fence"
+        );
+
+        // Confirmed exit (Ok(Some(status))): removed from polling, fence decrements to 0!
+        assert!(!reap_step_with_fence(
+            Ok(Some(std::process::ExitStatus::from_raw(0))),
+            Some(&fence)
+        ));
+        assert_eq!(fence.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ui_turn_completes_promptly_when_descendant_inherits_stdout_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // B2: Fake `playtime-chat` emits a terminal assistant event, spawns a
+        // 1.8-second helper inheriting stdout, and exits immediately. The UI turn
+        // must finish promptly (~200ms drain, NOT 1.8s!) and reap the leader.
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-ui-b2-pipe"));
+        ensure_private_dir(&tmp).unwrap();
+        let fake_chat = tmp.join("fake-chat-inherited-pipe.py");
+        let script = r#"#!/usr/bin/env python3
+import json, subprocess, sys
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.8)"])
+print(json.dumps({"schema_version": 1, "event": {"type": "chunk", "chunk": {"content": "Done cleanly."}}}), flush=True)
+print(json.dumps({"schema_version": 1, "event": {"type": "stopped", "result": {"reason": "agent_finished"}}}), flush=True)
+sys.exit(0)
+"#;
+        fs::write(&fake_chat, script).unwrap();
+        fs::set_permissions(&fake_chat, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Spacewars,
+            endpoint_source: EndpointSource::Direct {
+                endpoint: "http://127.0.0.1:1".into(),
+                model_lock: tmp.join("lock.json"),
+                profile_label: "test".into(),
+            },
+            playtime_chat_bin: fake_chat,
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig::default(),
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let meta = runner.create_session(None).unwrap();
+        let sid = meta.id.clone();
+
+        let started = Instant::now();
+        runner.start_turn(&ctx, Some(sid.clone()), "Run test".into());
+        let mut finished: Option<ChatTurn> = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && finished.is_none() {
+            for ev in runner.poll(&ctx) {
+                if let ChatEvent::TurnFinished { turn, .. } = ev {
+                    finished = Some(turn);
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let elapsed = started.elapsed();
+        let turn = finished.expect("B2: turn must finish promptly despite inherited stdout helper");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "B2 regression: turn hung waiting for 1.8s inherited-pipe helper ({elapsed:?})"
+        );
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert!(!runner.has_unresolved_child(&sid));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_supervisor_bin(tmp: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        resolve_ui_stage_supervisor_bin(&tmp.join("missing")).unwrap_or_else(|_| {
+            let mock_sup = tmp.join("mock-stage-supervisor.py");
+            let mock_src = r#"#!/usr/bin/env python3
+import ctypes, json, os, select, signal, socket, subprocess, sys, time
+PR_SET_CHILD_SUBREAPER = 36
+ctypes.CDLL("libc.so.6").prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+args = sys.argv[1:]
+sock_path = args[args.index("--control-sock") + 1]
+sep = args.index("--")
+cmd = args[sep + 1:]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+s.sendall(b'{"event":"ready"}\n')
+while True:
+    if p.poll() is not None:
+        break
+    r, _, _ = select.select([s], [], [], 0.02)
+    if r:
+        data = s.recv(64)
+        if not data or b"terminate" in data:
+            break
+# Kill all kernel-verified direct + adopted descendants via pidfd until ECHILD.
+def kill_all_children():
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        fd = None
+        try:
+            fd = os.pidfd_open(pid, 0)
+            res = os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if res is None:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+deadline = time.time() + 5.0
+confirmed = False
+exit_code = p.poll()
+while time.time() < deadline:
+    kill_all_children()
+    try:
+        wpid, wst = os.waitpid(-1, os.WNOHANG)
+        if wpid == p.pid and exit_code is None:
+            exit_code = os.waitstatus_to_exitcode(wst) if hasattr(os, "waitstatus_to_exitcode") else -1
+        if wpid == 0:
+            time.sleep(0.02)
+    except ChildProcessError:
+        confirmed = True
+        break
+s.sendall((json.dumps({"event": "cleaned", "confirmed": confirmed, "exit_code": exit_code}) + "\n").encode())
+s.close()
+sys.exit(0 if confirmed else 1)
+"#;
+            fs::write(&mock_sup, mock_src).unwrap();
+            fs::set_permissions(&mock_sup, fs::Permissions::from_mode(0o755)).unwrap();
+            mock_sup
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ui_supervised_confirmed_command_kills_detached_grandchild_and_enforces_session_fence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(new_unique_id("playtime-ui-b4-sup"));
+        ensure_private_dir(&tmp).unwrap();
+
+        let sup_bin = test_supervisor_bin(&tmp);
+
+        // Detached setsid() grandchild ignoring SIGTERM!
+        let gc_pid_file = tmp.join("gc.pid");
+        let fake_cli = tmp.join("fake-spacewars-cli.py");
+        let cli_src = r#"#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+)
+tmp = __PID__ + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{gc.pid}\n")
+os.replace(tmp, __PID__)
+time.sleep(30)
+"#
+        .replace(
+            "__PID__",
+            &serde_json::to_string(&gc_pid_file.to_string_lossy().as_ref()).unwrap(),
+        );
+        fs::write(&fake_cli, cli_src).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sw_cfg = SpacewarsRunnerConfig {
+            spacewars_cli: Some(fake_cli),
+            socket: Some(tmp.join("unused.sock")),
+            ..Default::default()
+        };
+        let card = build_spacewars_proposal(
+            "t-b4",
+            1,
+            "spacewars_clock_trigger",
+            &json!({
+                "category": "app_control",
+                "summary": "Trigger duck",
+                "cli_program": "spacewars-cli",
+                "cli_args": ["clock", "trigger", "duck"],
+            }),
+        )
+        .unwrap();
+        let fence = Arc::new(AtomicUsize::new(0));
+        let err = execute_spacewars_proposal_with_timeout(
+            &tmp.join("missing-chat"),
+            &sw_cfg,
+            &card,
+            &fence,
+            Duration::from_millis(600),
+            Some(&sup_bin),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        // Confirmed ECHILD cleanup must release the session fence back to 0!
+        assert_eq!(fence.load(Ordering::Acquire), 0);
+
+        let gc_pid: i32 = fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let dead_by = Instant::now() + Duration::from_secs(2);
+        let mut dead = false;
+        while Instant::now() < dead_by {
+            if !Path::new(&format!("/proc/{gc_pid}")).exists() {
+                dead = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dead,
+            "B4 regression: detached SIGTERM-ignoring grandchild {gc_pid} survived confirmed UI timeout"
+        );
+
+        // Also verify `handle_proposal_confirm` refuses dispatch while session fence > 0.
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Spacewars,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: tmp.clone(),
+            state_dir: tmp.join("state"),
+            mouse: MouseRunnerConfig::default(),
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let ctx = egui::Context::default();
+        let mut runner = PlaytimeRunner::start(cfg, Some(ctx.clone()));
+        let _ = runner.poll(&ctx);
+        let meta = runner.create_session(None).unwrap();
+        let sid = meta.id.clone();
+        let sess_fence = runner.session_fence(&sid);
+        sess_fence.fetch_add(1, Ordering::AcqRel);
+        runner.handle_proposal_confirm(&ctx, sid.clone(), "turn-1".into(), "card-1".into());
+        let events = runner.poll(&ctx);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            ChatEvent::Error(Some(msg)) if msg.contains("still exiting")
+        )));
+        sess_fence.fetch_sub(1, Ordering::AcqRel);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

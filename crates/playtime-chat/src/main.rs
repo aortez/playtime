@@ -139,7 +139,7 @@ struct Args {
     /// Path override for `engine-agent` (--preset spacewars).
     #[arg(long)]
     engine_agent: Option<PathBuf>,
-    /// Path override for `engine-client` (--preset spacewars, used by spacewars_film_play).
+    /// Path override for `engine-client` (--preset spacewars, used by spacewars_film_play and spacewars_stage_session).
     #[arg(long)]
     engine_client: Option<PathBuf>,
     /// Output directory for rendered stage-play MP4s (--preset spacewars; overrides SPACEWARS_FILM_DIR).
