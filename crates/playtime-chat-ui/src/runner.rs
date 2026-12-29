@@ -139,6 +139,8 @@ pub struct SpacewarsRunnerConfig {
     pub training_remote: Option<String>,
     pub spacewars_cli: Option<PathBuf>,
     pub engine_agent: Option<PathBuf>,
+    pub engine_client: Option<PathBuf>,
+    pub film_dir: Option<PathBuf>,
     pub sim: bool,
     pub initial_authority: SpacewarsAuthority,
 }
@@ -4143,6 +4145,12 @@ fn append_preset_args(
                 }
                 if let Some(ref bin) = cfg.spacewars.engine_agent {
                     cmd.arg("--engine-agent").arg(bin);
+                }
+                if let Some(ref bin) = cfg.spacewars.engine_client {
+                    cmd.arg("--engine-client").arg(bin);
+                }
+                if let Some(ref dir) = cfg.spacewars.film_dir {
+                    cmd.arg("--spacewars-film-dir").arg(dir);
                 }
             }
             cmd.arg("--notes-file").arg(notes_path);

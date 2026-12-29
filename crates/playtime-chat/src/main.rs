@@ -139,6 +139,12 @@ struct Args {
     /// Path override for `engine-agent` (--preset spacewars).
     #[arg(long)]
     engine_agent: Option<PathBuf>,
+    /// Path override for `engine-client` (--preset spacewars, used by spacewars_film_play).
+    #[arg(long)]
+    engine_client: Option<PathBuf>,
+    /// Output directory for rendered stage-play MP4s (--preset spacewars; overrides SPACEWARS_FILM_DIR).
+    #[arg(long, conflicts_with = "spacewars_sim")]
+    spacewars_film_dir: Option<PathBuf>,
     /// Allow live Space Wars app/UI/Clock/input mutations without confirmation (--preset spacewars; default off).
     #[arg(long)]
     allow_app_control: bool,
@@ -484,6 +490,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
         || args.spacewars_sim
         || args.spacewars_cli.is_some()
         || args.engine_agent.is_some()
+        || args.engine_client.is_some()
+        || args.spacewars_film_dir.is_some()
         || args.allow_app_control
         || args.allow_training_mutations
     {
@@ -636,6 +644,8 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 args.training_remote.clone(),
                 args.spacewars_cli.clone(),
                 args.engine_agent.clone(),
+                args.engine_client.clone(),
+                args.spacewars_film_dir.clone(),
             )
         };
         let workspace = playtime_chat::spacewars::SpacewarsWorkspace::open(

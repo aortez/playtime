@@ -288,6 +288,21 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("spacewars_scene_brain requires a non-empty brain specifier".into());
             }
         }
+        "spacewars_clock_trigger" => {
+            let event = arguments.get("event").and_then(Value::as_str).unwrap_or("");
+            if arguments.contains_key("crow_count") && event != "crow" {
+                return Some(format!(
+                    "spacewars_clock_trigger crow_count is only valid for event='crow', not '{event}'"
+                ));
+            }
+            if (arguments.contains_key("flat_stage") || arguments.contains_key("entry_side"))
+                && event != "duck"
+            {
+                return Some(format!(
+                    "spacewars_clock_trigger flat_stage and entry_side are only valid for event='duck', not '{event}'"
+                ));
+            }
+        }
         "spacewars_scene_direct" => {
             if arguments
                 .get("actor")
@@ -302,7 +317,7 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 .unwrap_or("");
             let has_default_target = matches!(
                 directive,
-                "hold" | "board_ship" | "exit_ship" | "land_on" | "exit"
+                "hold" | "board_ship" | "exit_ship" | "land_on" | "exit" | "emote"
             );
             match arguments.get("target") {
                 Some(v) if v.as_str().is_none_or(|s| s.trim().is_empty()) => {
@@ -313,10 +328,107 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 }
                 None if !has_default_target => {
                     return Some(format!(
-                        "spacewars_scene_direct directive '{directive}' requires an explicit target (e.g. point(x,y), actor(id), planet(id), digit(slot), or self)"
+                        "spacewars_scene_direct directive '{directive}' requires an explicit target (e.g. point(x,y), floor(x), actor(id), planet(id), digit(slot), or self)"
                     ));
                 }
                 _ => {}
+            }
+            if let Some(face) = arguments.get("face")
+                && face.as_str().is_none_or(|s| s.trim().is_empty())
+            {
+                return Some(
+                    "spacewars_scene_direct face must be a non-empty string when supplied".into(),
+                );
+            }
+            if arguments.contains_key("emote") && directive != "emote" {
+                return Some(
+                    "spacewars_scene_direct emote option is only valid with directive='emote'"
+                        .into(),
+                );
+            }
+        }
+        "spacewars_scene_say" => {
+            if arguments
+                .get("actor")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Some("spacewars_scene_say requires a non-empty actor ID".into());
+            }
+            let clear = arguments
+                .get("clear")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let text = arguments.get("text").and_then(Value::as_str).map(str::trim);
+            if clear {
+                if text.is_some_and(|s| !s.is_empty()) {
+                    return Some(
+                        "spacewars_scene_say cannot combine clear=true with non-empty text".into(),
+                    );
+                }
+            } else {
+                match text {
+                    Some(s) if !s.is_empty() && s.chars().count() <= 120 => {}
+                    Some(s) if s.chars().count() > 120 => {
+                        return Some(
+                            "spacewars_scene_say text must be at most 120 characters".into(),
+                        );
+                    }
+                    _ => {
+                        return Some(
+                            "spacewars_scene_say requires non-empty text (<= 120 chars) unless clear=true"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        "spacewars_film_play" => {
+            let get_schema = arguments
+                .get("get_schema")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if get_schema {
+                if arguments.contains_key("script")
+                    || arguments.contains_key("validate_only")
+                    || arguments.contains_key("no_narration")
+                    || arguments.contains_key("fps")
+                {
+                    return Some(
+                        "spacewars_film_play get_schema=true cannot be combined with script, validate_only, no_narration, or fps"
+                            .into(),
+                    );
+                }
+            } else {
+                let Some(script) = arguments.get("script").and_then(Value::as_object) else {
+                    return Some(
+                        "spacewars_film_play requires either get_schema=true or a `script` cue-sheet object"
+                            .into(),
+                    );
+                };
+                if script
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Some(
+                        "spacewars_film_play script.title must be a non-empty string".into(),
+                    );
+                }
+                if script
+                    .get("beats")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    return Some(
+                        "spacewars_film_play script.beats must be a non-empty array".into(),
+                    );
+                }
+                if serde_json::to_vec(script).is_ok_and(|bytes| bytes.len() > 64 * 1024) {
+                    return Some(
+                        "spacewars_film_play script exceeds maximum 64 KiB JSON payload".into(),
+                    );
+                }
             }
         }
         "spacewars_scene_clear" => {
@@ -558,6 +670,13 @@ fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -
             "boolean" => value.is_boolean(),
             "integer" => value.is_i64() || value.is_u64(),
             "number" => value.is_number(),
+            "object" => value.as_object().is_some_and(|object| {
+                if property.get("properties").is_some() {
+                    validate_object(property, object).is_none()
+                } else {
+                    true
+                }
+            }),
             "array" => value.as_array().is_some_and(|items| {
                 let count = items.len() as u64;
                 if property["minItems"].as_u64().is_some_and(|min| count < min)
@@ -947,7 +1066,7 @@ mod tests {
     #[test]
     fn spacewars_tools_validate_live_and_training_contracts() {
         let tools = ToolProfile::SpacewarsV1.tools(false);
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
         assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
         assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
@@ -1172,5 +1291,115 @@ mod tests {
             .is_none()
         );
         assert!(validate_call(&tools, "spacewars_scene_clear", &json!({"actor": "  "})).is_some());
+
+        // Stage director additions: staged Clock trigger args, emote/spotlight direct args, say, and film_play.
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "duck", "flat_stage": true, "entry_side": "left"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "crow", "crow_count": 2})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "duck", "crow_count": 2})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_clock_trigger",
+                &json!({"event": "crow", "flat_stage": true})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "clock.duck", "directive": "emote", "emote": "hop", "face": "actor(clock.crow:0)"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "clock.lamp:left", "directive": "follow", "target": "actor(clock.duck)", "narrow": 0.7, "brightness": 1.1})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_direct",
+                &json!({"actor": "clock.duck", "directive": "hold", "emote": "hop"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck", "text": "Good evening!", "style": "speech", "ttl_ms": 3000})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck", "clear": true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck", "clear": true, "text": "Nope"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(&tools, "spacewars_film_play", &json!({"get_schema": true})).is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_film_play",
+                &json!({"script": {"title": "Show", "beats": [{"type": "hold", "seconds": 1.0}]}, "fps": 30})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_film_play", &json!({})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_film_play",
+                &json!({"get_schema": true, "fps": 30})
+            )
+            .is_some()
+        );
     }
 }
