@@ -3684,6 +3684,32 @@ fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<Prop
         .to_owned();
     let id = format!("{turn_id}-pmttm-{index}");
     match action {
+        "inspect_bed" => {
+            let target_z = val.get("target_z").and_then(Value::as_f64);
+            let mut fields = vec![(
+                "Mode".into(),
+                "Zero-heat XY park (no extrusion, no Z probe)".into(),
+            )];
+            if let Some(z) = target_z {
+                fields.push(("Target Z".into(), format!("{z:.1} mm")));
+            }
+            Some(ProposalCard {
+                id,
+                action: "pmttm_inspect_bed".into(),
+                label: "Inspect bed (clear gantry view)".into(),
+                rationale,
+                fields,
+                effects: vec![
+                    "Arms pmttmd safety and sends POST /api/v1/inspect-bed".into(),
+                    "Homes X/Y and parks rear-right without heating or recording a run".into(),
+                ],
+                status: ProposalStatus::Pending,
+                progress_phase: None,
+                error: None,
+                can_refresh: false,
+                payload: json!({"action": "inspect_bed", "target_z": target_z}),
+            })
+        }
         "start_print" => {
             let path = val["path"].as_str()?;
             Some(ProposalCard {
@@ -3736,6 +3762,31 @@ fn execute_pmttm_proposal(base_url: &str, card: &ProposalCard) -> Result<String,
         .as_str()
         .ok_or_else(|| "pmttm proposal missing action".to_owned())?;
     let (status, resp_body) = match action {
+        "inspect_bed" => {
+            let safety_body = json!({"armed": true});
+            let (sc, sb) = http_post_json(
+                base_url,
+                "/api/v1/safety",
+                Some(&safety_body),
+                Duration::from_secs(10),
+            )?;
+            if !(200..300).contains(&sc) {
+                return Err(format!(
+                    "arm failed (HTTP {sc}): {}",
+                    truncate_chars(&sb, 200)
+                ));
+            }
+            let body = match card.payload.get("target_z").and_then(Value::as_f64) {
+                Some(z) => json!({"target_z": z}),
+                None => json!({}),
+            };
+            http_post_json(
+                base_url,
+                "/api/v1/inspect-bed",
+                Some(&body),
+                Duration::from_secs(15),
+            )?
+        }
         "start_print" => {
             let path = card.payload["path"]
                 .as_str()
@@ -6988,5 +7039,75 @@ printf '{{"schema_version":1,"event":{{"type":"stopped","result":{{"reason":"age
         assert_eq!(b1["confirm"], true);
         assert_eq!(b1["reason"], "operator_chat_ui");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pmttm_inspect_bed_proposal_arms_and_posts_inspect_bed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+                let resp_body = if first_line.starts_with("POST /api/v1/safety ") {
+                    r#"{"armed":true,"bed_clear_confirmed_at_ms":null}"#
+                } else {
+                    r#"{"ok":true,"message":"started zero-heat bed inspection (/usb/pmttm_inspect_bed.gcode)"}"#
+                };
+                seen_bg.lock().unwrap().push((first_line, body));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-inspect".into(),
+                prompt: "move gantry out of the way".into(),
+                ..Default::default()
+            },
+            ChatPreset::Pmttm,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"inspect_bed","arguments":{"target_z":140.0,"rationale":"Clear gantry to inspect PEI sheet"}}}}}}"#,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":false,"pending_confirmation":true,"reason":"print_control_disabled","action":"inspect_bed","target_z":140.0,"rationale":"Clear gantry to inspect PEI sheet"}}}"#,
+        );
+        assert_eq!(reducer.turn.proposals.len(), 1);
+        let card = &reducer.turn.proposals[0];
+        assert_eq!(card.action, "pmttm_inspect_bed");
+        assert_eq!(card.label, "Inspect bed (clear gantry view)");
+        let msg = execute_pmttm_proposal(&format!("http://{addr}"), card).unwrap();
+        assert!(msg.contains("zero-heat bed inspection"));
+
+        srv.join().unwrap();
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].0.starts_with("POST /api/v1/safety "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].1).unwrap()["armed"],
+            true
+        );
+        assert!(reqs[1].0.starts_with("POST /api/v1/inspect-bed "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[1].1).unwrap()["target_z"],
+            140.0
+        );
     }
 }
