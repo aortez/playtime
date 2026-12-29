@@ -260,9 +260,11 @@
               "appraise",
               "run_frontier",
               "resume_frontier",
+              "archive_released",
               "groom",
               "create_task",
               "approve",
+              "work",
               "answer",
               "decision",
               "integrate_candidate",
@@ -277,7 +279,7 @@
           },
           "task_id": {
             "type": "string",
-            "description": "Task UUID for task-scoped actions (omit for project-scoped actions like goal_*, record_finding, queue_note, boundary_pause, appraise, run_frontier, resume_frontier, groom, create_task)."
+            "description": "Task UUID for task-scoped actions (omit for project-scoped actions like goal_*, record_finding, queue_note, boundary_pause, appraise, run_frontier, resume_frontier, archive_released, groom, create_task)."
           },
           "input": {
             "type": "object",

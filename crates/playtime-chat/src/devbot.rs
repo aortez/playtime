@@ -1369,12 +1369,15 @@ fn compact_frontier(frontier: &Value) -> Value {
                     "effective_profile",
                     "phase",
                     "mission_status",
+                    "boundary_decision",
                     "integrated",
                     "released",
                     "retired",
                     "detail",
                 ] {
-                    if let Some(v) = b.get(k) {
+                    if let Some(v) = b.get(k)
+                        && !v.is_null()
+                    {
                         row.insert(k.into(), v.clone());
                     }
                 }

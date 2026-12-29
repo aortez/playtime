@@ -1882,6 +1882,31 @@ mod tests {
                 &tools,
                 "devbot_propose_action",
                 &json!({
+                    "action": "work",
+                    "task_id": "cedf0981-0000-0000-0000-000000000001",
+                    "input": {"instruction": "Revert ONLY out-of-scope edits."},
+                    "rationale": "Clean up out-of-scope file edits without manual checkout changes."
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "archive_released",
+                    "input": {"keep_recent": 10},
+                    "rationale": "Delete older released local execution journals to free inventory slots."
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
                     "action": "shell_exec",
                     "input": {},
                     "rationale": "invalid action"
