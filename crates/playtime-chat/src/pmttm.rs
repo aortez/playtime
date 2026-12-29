@@ -265,6 +265,10 @@ impl PmttmWorkspace {
                 self.tool_add_run_note(&request.arguments, deadline, cancel)
                     .await
             }
+            "inspect_bed" => {
+                self.tool_inspect_bed(&request.arguments, deadline, cancel)
+                    .await
+            }
             "start_print" => {
                 self.tool_start_print(&request.arguments, deadline, cancel)
                     .await
@@ -422,6 +426,122 @@ impl PmttmWorkspace {
             obj.insert("ok".into(), json!(true));
         }
         Ok(Outcome::Tool(updated))
+    }
+
+    async fn tool_inspect_bed(
+        &self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let target_z = match args.get("target_z") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let z = v.as_f64().ok_or("target_z must be a number in 0..=200")?;
+                if !z.is_finite() || !(0.0..=200.0).contains(&z) {
+                    return Err("target_z must be between 0 and 200 mm".into());
+                }
+                Some(z)
+            }
+        };
+        if !self.allow_print {
+            return Ok(Outcome::Tool(json!({
+                "ok": false,
+                "pending_confirmation": true,
+                "reason": "print_control_disabled",
+                "action": "inspect_bed",
+                "target_z": target_z,
+                "rationale": args.get("rationale").and_then(Value::as_str).unwrap_or(""),
+                "message": "Print control is in Read-only mode. Prepared a Confirm & Run card for the operator.",
+            })));
+        }
+
+        // Explicitly arm safety on pmttmd before starting the zero-heat move.
+        let _ = self
+            .post_json(
+                "/api/v1/safety",
+                Some(&json!({"armed": true})),
+                deadline,
+                cancel.clone(),
+            )
+            .await?;
+
+        let payload = match target_z {
+            Some(z) => json!({"target_z": z}),
+            None => json!({}),
+        };
+        let mut res = self
+            .post_json(
+                "/api/v1/inspect-bed",
+                Some(&payload),
+                deadline,
+                cancel.clone(),
+            )
+            .await?;
+
+        // Poll briefly until the zero-heat XY park finishes so we can attach a clear snapshot.
+        let mut settled = false;
+        let poll_end = (Instant::now() + Duration::from_secs(30)).min(deadline);
+        for step in 0..30 {
+            let now = Instant::now();
+            if now >= poll_end || cancel.is_cancelled() {
+                break;
+            }
+            let sleep_for = Duration::from_secs(1).min(poll_end.saturating_duration_since(now));
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+            if step >= 2
+                && let Ok(st) = self
+                    .get_json("/api/v1/status", deadline, cancel.clone())
+                    .await
+            {
+                let state = st["printer"]["state"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if matches!(state.as_str(), "IDLE" | "FINISHED" | "STOPPED") {
+                    settled = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("settled".into(), json!(settled));
+        }
+
+        if !cancel.is_cancelled()
+            && Instant::now() < deadline
+            && let Ok(jpeg) = self
+                .get_bytes("/api/v1/camera/snapshot.jpg", deadline, cancel)
+                .await
+        {
+            let (w, h) = jpeg_dimensions(&jpeg).unwrap_or((1280, 720));
+            if let Ok(img) = ImageAttachment::from_bytes(
+                "image/jpeg",
+                &jpeg,
+                Some(w),
+                Some(h),
+                Some("Prusa CORE One+ Buddy3D Camera (after inspect_bed)".into()),
+            ) {
+                self.save_tool_image(&img.sha256, "jpg", &jpeg);
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("snapshot_width".into(), json!(w));
+                    obj.insert("snapshot_height".into(), json!(h));
+                    obj.insert("snapshot_bytes".into(), json!(jpeg.len()));
+                    obj.insert("snapshot_sha256".into(), json!(img.sha256));
+                }
+                return Ok(Outcome::ToolWithImages {
+                    result: res,
+                    images: vec![img],
+                });
+            }
+        }
+
+        Ok(Outcome::Tool(res))
     }
 
     async fn tool_start_print(
@@ -641,5 +761,49 @@ mod tests {
         };
         assert_eq!(val["pending_confirmation"], true);
         assert_eq!(val["reason"], "print_control_disabled");
+    }
+
+    #[tokio::test]
+    async fn inspect_bed_returns_pending_confirmation_when_read_only() {
+        let tmp = std::env::temp_dir().join("pmttm-ws-test-inspect-notes.md");
+        let mut ws = PmttmWorkspace::open("http://127.0.0.1:7431".into(), false, tmp).unwrap();
+        let out = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "inspect_bed".into(),
+                    arguments: json!({"target_z": 120.0, "rationale": "Clear gantry to view bed"}),
+                },
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await;
+        let Outcome::Tool(val) = out else {
+            panic!("expected Outcome::Tool");
+        };
+        assert_eq!(val["pending_confirmation"], true);
+        assert_eq!(val["reason"], "print_control_disabled");
+        assert_eq!(val["action"], "inspect_bed");
+        assert_eq!(val["target_z"], 120.0);
+    }
+
+    #[tokio::test]
+    async fn inspect_bed_rejects_out_of_range_target_z() {
+        let tmp = std::env::temp_dir().join("pmttm-ws-test-inspect-err-notes.md");
+        let mut ws = PmttmWorkspace::open("http://127.0.0.1:7431".into(), false, tmp).unwrap();
+        let out = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "inspect_bed".into(),
+                    arguments: json!({"target_z": 250.0}),
+                },
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await;
+        let Outcome::Tool(val) = out else {
+            panic!("expected Outcome::Tool");
+        };
+        assert_eq!(val["ok"], false);
+        assert!(val["error"].as_str().unwrap_or("").contains("0 and 200"));
     }
 }
