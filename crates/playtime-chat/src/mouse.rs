@@ -731,10 +731,12 @@ impl MouseWorkspace {
                             out["front_terrain"] = compact_terrain_telemetry(&terrain);
                         }
                         Err(err) => {
-                            out["front_terrain"] = json!({
+                            let err_val = json!({
                                 "ok": false,
                                 "error": err.to_string(),
                             });
+                            self.publish_scratch_json("terrain.json", &err_val);
+                            out["front_terrain"] = err_val;
                         }
                     }
                     if status["hardware"]["rear_depth"]["enabled"] == true {
@@ -744,14 +746,18 @@ impl MouseWorkspace {
                                 out["rear_terrain"] = compact_rear_terrain_telemetry(&rear);
                             }
                             Err(err) => {
-                                out["rear_terrain"] = json!({
+                                let err_val = json!({
                                     "ok": false,
+                                    "available": false,
                                     "error": err.to_string(),
                                 });
+                                self.publish_scratch_json("rear_terrain.json", &err_val);
+                                out["rear_terrain"] = err_val;
                             }
                         }
                     }
                 }
+                fit_vitals_to_budget(&mut out);
                 self.publish_scratch_json("vitals.json", &out);
                 Ok(out)
             }
@@ -2831,6 +2837,109 @@ fn compact_camera_profile(status: &Value) -> Option<Value> {
     Some(Value::Object(obj))
 }
 
+const MAX_DEPTH_CALIBRATION_LEN: usize = 64;
+const REAR_TERRAIN_STALE_MS: u64 = 2_000;
+const MAX_VITALS_TOOL_MSG_BYTES: usize = 7_600;
+
+fn bounded_calibration_str(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?.trim();
+    (!s.is_empty() && s.len() <= MAX_DEPTH_CALIBRATION_LEN).then(|| s.to_owned())
+}
+
+fn compact_depth_mount(v: Option<&Value>) -> Option<Value> {
+    let m = v?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in [
+        "forward_mm",
+        "height_mm",
+        "yaw_right_deg",
+        "pitch_down_deg",
+        "roll_right_down_deg",
+    ] {
+        if let Some(num) = m.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+            out.insert(key.into(), json!(num));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn validate_tof_raw_grid(v: Option<&Value>) -> Option<Value> {
+    let rows = v?.as_array()?;
+    if rows.len() != 8 {
+        return None;
+    }
+    let mut out_rows = Vec::with_capacity(8);
+    for row in rows {
+        let cols = row.as_array()?;
+        if cols.len() != 8 {
+            return None;
+        }
+        let mut out_cols = Vec::with_capacity(8);
+        for cell in cols {
+            let mm = cell.as_u64()?;
+            if mm > u64::from(u16::MAX) {
+                return None;
+            }
+            out_cols.push(json!(mm));
+        }
+        out_rows.push(Value::Array(out_cols));
+    }
+    Some(Value::Array(out_rows))
+}
+
+fn compact_tof_cell_kinds(v: Option<&Value>) -> Option<Value> {
+    let rows = v?.as_array()?;
+    if rows.len() != 8 {
+        return None;
+    }
+    let mut compact_rows = Vec::with_capacity(8);
+    for row in rows {
+        let cols = row.as_array()?;
+        if cols.len() != 8 {
+            return None;
+        }
+        let mut line = String::with_capacity(8);
+        for cell in cols {
+            let ch = match cell.as_str()? {
+                "floor" => 'f',
+                "low" => 'l',
+                "raised" => 'r',
+                "drop" => 'd',
+                "none" => '.',
+                _ => return None,
+            };
+            line.push(ch);
+        }
+        compact_rows.push(Value::String(line));
+    }
+    Some(Value::Array(compact_rows))
+}
+
+fn compact_rear_live_hazard(v: Option<&Value>) -> Option<Value> {
+    let haz = v?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in ["available", "tilt_applied"] {
+        if let Some(b) = haz.get(key).and_then(Value::as_bool) {
+            out.insert(key.into(), json!(b));
+        }
+    }
+    for key in ["age_ms", "low_points", "drop_points"] {
+        if let Some(n) = haz.get(key).and_then(Value::as_u64) {
+            out.insert(key.into(), json!(n));
+        }
+    }
+    for key in ["nearest_low_m", "nearest_drop_m"] {
+        if let Some(d) = haz
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=10.0).contains(d))
+        {
+            out.insert(key.into(), json!(d));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 fn compact_front_depth_capability(status: &Value) -> Option<Value> {
     let fd = status
         .get("hardware")
@@ -2840,11 +2949,11 @@ fn compact_front_depth_capability(status: &Value) -> Option<Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("enabled".into(), json!(enabled));
     obj.insert("sensor".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
-    if let Some(cal) = fd.get("calibration").filter(|v| !v.is_null()) {
-        obj.insert("calibration".into(), cal.clone());
+    if let Some(cal) = bounded_calibration_str(fd.get("calibration")) {
+        obj.insert("calibration".into(), json!(cal));
     }
-    if let Some(mount) = fd.get("mount").filter(|v| v.is_object()) {
-        obj.insert("mount".into(), mount.clone());
+    if let Some(mount) = compact_depth_mount(fd.get("mount")) {
+        obj.insert("mount".into(), mount);
     }
     if enabled {
         obj.insert(
@@ -2867,11 +2976,11 @@ fn compact_rear_depth_capability(status: &Value) -> Option<Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("enabled".into(), json!(true));
     obj.insert("sensor".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
-    if let Some(cal) = rd.get("calibration").filter(|v| !v.is_null()) {
-        obj.insert("calibration".into(), cal.clone());
+    if let Some(cal) = bounded_calibration_str(rd.get("calibration")) {
+        obj.insert("calibration".into(), json!(cal));
     }
-    if let Some(mount) = rd.get("mount").filter(|v| v.is_object()) {
-        obj.insert("mount".into(), mount.clone());
+    if let Some(mount) = compact_depth_mount(rd.get("mount")) {
+        obj.insert("mount".into(), mount);
     }
     obj.insert(
         "read_hint".into(),
@@ -2885,38 +2994,142 @@ fn compact_rear_terrain_telemetry(rear: &Value) -> Value {
         .get("available")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut obj = serde_json::Map::new();
-    obj.insert("ok".into(), json!(available));
-    obj.insert("available".into(), json!(available));
-    if let Some(reason) = rear.get("reason").and_then(Value::as_str) {
-        obj.insert("reason".into(), json!(reason));
-    }
-    if let Some(age_ms) = rear.get("age_ms").and_then(Value::as_u64) {
-        obj.insert("age_ms".into(), json!(age_ms));
-    }
-    if let Some(valid) = rear
+    let valid = rear
         .get("stamp")
         .and_then(|s| s.get("valid"))
         .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let age_ms = rear.get("age_ms").and_then(Value::as_u64);
+    let stale = age_ms.is_some_and(|a| a > REAR_TERRAIN_STALE_MS);
+    let raw_grid = validate_tof_raw_grid(rear.get("depth").and_then(|d| d.get("raw_mm")));
+    let kinds_grid = compact_tof_cell_kinds(rear.get("cell_kinds"));
+    let live_hazard = compact_rear_live_hazard(rear.get("live_hazard"));
+    let ok = available && valid && !stale && raw_grid.is_some();
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".into(), json!(ok));
+    obj.insert("available".into(), json!(available));
+    obj.insert("valid".into(), json!(valid));
+    obj.insert("stale".into(), json!(stale));
+    if let Some(age) = age_ms {
+        obj.insert("age_ms".into(), json!(age));
+    }
+    if let Some(reason) = rear
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 160)
     {
-        obj.insert("valid".into(), json!(valid));
+        obj.insert("reason".into(), json!(reason));
+    } else if !ok {
+        let diag = if !available {
+            "rear ToF unavailable"
+        } else if !valid {
+            "latest rear ToF frame invalid"
+        } else if stale {
+            "rear ToF frame stale"
+        } else {
+            "malformed rear ToF 8x8 grid"
+        };
+        obj.insert("reason".into(), json!(diag));
     }
-    if let Some(haz) = rear.get("live_hazard").filter(|v| v.is_object()) {
-        obj.insert("live_hazard".into(), haz.clone());
+    if let Some(haz) = live_hazard {
+        obj.insert("live_hazard".into(), haz);
     }
-    if available {
-        if let Some(raw_mm) = rear.get("depth").and_then(|d| d.get("raw_mm")) {
-            obj.insert("raw_mm".into(), raw_mm.clone());
+    if ok {
+        if let Some(raw_mm) = raw_grid {
+            obj.insert("raw_mm".into(), raw_mm);
             obj.insert(
                 "grid_note".into(),
-                json!("upright rear-facing 8x8 millimeter ranges: row 0 top/far to row 7 bottom/near-floor behind chassis (4000 = no return / far)"),
+                json!("upright rear-facing 8x8 mm (row 0 top/far to row 7 bottom/near-floor; 4000=no return); cell_kinds: f=floor l=low r=raised d=drop .=none"),
             );
         }
-        if let Some(kinds) = rear.get("cell_kinds").filter(|v| v.is_array()) {
-            obj.insert("cell_kinds".into(), kinds.clone());
+        if let Some(kinds) = kinds_grid {
+            obj.insert("cell_kinds".into(), kinds);
         }
     }
     Value::Object(obj)
+}
+
+fn encoded_vitals_tool_message_bytes(out: &Value) -> usize {
+    let content = serde_json::to_string(out).unwrap_or_default();
+    let msg = json!({"role": "tool", "tool_name": "get_vitals", "content": content});
+    serde_json::to_string(&msg).map_or(usize::MAX, |s| s.len())
+}
+
+fn fit_vitals_to_budget(out: &mut Value) {
+    if encoded_vitals_tool_message_bytes(out) <= MAX_VITALS_TOOL_MSG_BYTES {
+        return;
+    }
+    let Some(root) = out.as_object_mut() else {
+        return;
+    };
+    // 1. Strip explanatory prose hints first while keeping all measurements intact.
+    for (section, key) in [
+        ("front_depth", "read_hint"),
+        ("rear_depth", "read_hint"),
+        ("front_terrain", "grid_note"),
+        ("rear_terrain", "grid_note"),
+    ] {
+        if let Some(obj) = root.get_mut(section).and_then(Value::as_object_mut) {
+            obj.remove(key);
+        }
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
+    }
+    // 2. Trim older recent_steps history before touching live sensor grids.
+    for keep in [3usize, 1, 0] {
+        if let Some(arr) = root.get_mut("recent_steps").and_then(Value::as_array_mut)
+            && arr.len() > keep
+        {
+            let drop_n = arr.len() - keep;
+            arr.drain(..drop_n);
+            if keep == 0 {
+                root.remove("recent_steps");
+            }
+        }
+        if encoded_vitals_tool_message_bytes(&Value::Object(root.clone()))
+            <= MAX_VITALS_TOOL_MSG_BYTES
+        {
+            return;
+        }
+    }
+    // 3. Drop static mount geometry dicts (calibration label remains).
+    for section in ["front_depth", "rear_depth"] {
+        if let Some(obj) = root.get_mut(section).and_then(Value::as_object_mut) {
+            obj.remove("mount");
+        }
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
+    }
+    // 4. Drop raw 8x8 millimeter grids while preserving compact classifications,
+    //    forward_zones_m, floor_transition, live_hazard, and world.fusion summaries.
+    for (section, key) in [
+        ("rear_terrain", "raw_mm"),
+        ("front_terrain", "raw_mm"),
+        ("rear_terrain", "cell_kinds"),
+    ] {
+        if let Some(obj) = root.get_mut(section).and_then(Value::as_object_mut) {
+            obj.remove(key);
+        }
+        if encoded_vitals_tool_message_bytes(&Value::Object(root.clone()))
+            <= MAX_VITALS_TOOL_MSG_BYTES
+        {
+            return;
+        }
+    }
+    // 5. Last resort: trim non-safety telemetry panels so safety/power/fusion always survive.
+    for key in ["acoustic", "host", "last_step"] {
+        root.remove(key);
+        if encoded_vitals_tool_message_bytes(&Value::Object(root.clone()))
+            <= MAX_VITALS_TOOL_MSG_BYTES
+        {
+            return;
+        }
+    }
 }
 
 fn compact_terrain_telemetry(terrain: &Value) -> Value {
@@ -3888,9 +4101,64 @@ mod tests {
         }));
         assert_eq!(rear_ok["ok"], true);
         assert_eq!(rear_ok["valid"], true);
+        assert_eq!(rear_ok["stale"], false);
         assert_eq!(rear_ok["age_ms"], 33);
         assert!(rear_ok["raw_mm"].is_array());
-        assert!(rear_ok["cell_kinds"].is_array());
+        assert_eq!(rear_ok["cell_kinds"][0], "ffffffff");
+
+        // B1: invalid frame (valid=false) must NOT report ok=true or expose zero grid / grid_note.
+        let zero_grid = [[0u16; 8]; 8];
+        let rear_invalid = compact_rear_terrain_telemetry(&json!({
+            "available": true,
+            "age_ms": 20,
+            "stamp": {"valid": false, "seq": 13},
+            "depth": {"raw_mm": zero_grid},
+            "cell_kinds": kinds_grid,
+            "live_hazard": {"available": false, "low_points": 0, "drop_points": 0}
+        }));
+        assert_eq!(rear_invalid["ok"], false);
+        assert_eq!(rear_invalid["valid"], false);
+        assert!(rear_invalid.get("raw_mm").is_none());
+        assert!(rear_invalid.get("grid_note").is_none());
+
+        // B1: stale frame (> 2000 ms) must report stale=true, ok=false and suppress stale grid.
+        let rear_stale = compact_rear_terrain_telemetry(&json!({
+            "available": true,
+            "age_ms": 4_500,
+            "stamp": {"valid": true, "seq": 14},
+            "depth": {"raw_mm": raw_grid},
+            "cell_kinds": kinds_grid,
+            "live_hazard": {"available": false, "low_points": 0, "drop_points": 0}
+        }));
+        assert_eq!(rear_stale["ok"], false);
+        assert_eq!(rear_stale["stale"], true);
+        assert!(rear_stale.get("raw_mm").is_none());
+
+        // B1: malformed raw_mm=null must report ok=false and suppress grid_note.
+        let rear_bad_grid = compact_rear_terrain_telemetry(&json!({
+            "available": true,
+            "age_ms": 20,
+            "stamp": {"valid": true, "seq": 15},
+            "depth": {"raw_mm": null}
+        }));
+        assert_eq!(rear_bad_grid["ok"], false);
+        assert!(rear_bad_grid.get("grid_note").is_none());
+
+        // N2: oversized non-string calibration and arbitrary extra mount keys are ignored.
+        let huge = "x".repeat(17_000);
+        let status_oversized = json!({
+            "hardware": {
+                "rear_depth": {
+                    "enabled": true,
+                    "calibration": {"blob": huge},
+                    "mount": {"forward_mm": -104.2, "junk": "ignored"}
+                }
+            }
+        });
+        let rd_clean = compact_rear_depth_capability(&status_oversized).unwrap();
+        assert!(rd_clean.get("calibration").is_none());
+        assert!(rd_clean["mount"].get("junk").is_none());
+        assert_eq!(rd_clean["mount"]["forward_mm"], -104.2);
 
         let rear_unavail = compact_rear_terrain_telemetry(&json!({
             "available": false,

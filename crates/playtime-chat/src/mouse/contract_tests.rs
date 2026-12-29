@@ -3568,3 +3568,201 @@ async fn map_and_vitals_surface_tracked_low_obstacles_while_keeping_fusion_compa
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn get_vitals_dual_tof_fits_two_tool_budget_and_handles_invalid_and_failed_rear_refresh() {
+    let raw_front = [[300u16; 8]; 8];
+    let raw_rear = [[250u16; 8]; 8];
+    let raw_zero = [[0u16; 8]; 8];
+    let kinds_rear = [["floor"; 8]; 8];
+    let recent_steps: Vec<Value> = (1..=6)
+        .map(|i| {
+            json!({
+                "step_id": i,
+                "move_spec": format!("waypoint:+0.{i}2,+0.25"),
+                "stop_reason": "target_reached",
+                "travel_cm": 24.5,
+                "gyro_deg": 12.3,
+                "duration_ms": 1820,
+                "settled": true,
+                "start_pose": {"x_m": 0.1 * i as f64, "y_m": 0.2 * i as f64, "heading_deg": 15.0},
+                "end_pose": {"x_m": 0.1 * i as f64 + 0.12, "y_m": 0.2 * i as f64 + 0.25, "heading_deg": 27.3}
+            })
+        })
+        .collect();
+    let rich_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "uptime_s": 1245.5,
+                "sensor_rig": "centered",
+                "hardware": {
+                    "camera": {"mount": "fixed", "source": "rpicam", "horizontal_fov_deg": 102.0, "vertical_fov_deg": 67.0},
+                    "lidar": {"height_mm": 150.0},
+                    "front_depth": {
+                        "enabled": true,
+                        "calibration": "mouse_r06_3p5_v1",
+                        "mount": {"forward_mm": 101.5, "height_mm": 107.0, "yaw_right_deg": 5.8, "pitch_down_deg": 8.5, "roll_right_down_deg": 0.0}
+                    },
+                    "rear_depth": {
+                        "enabled": true,
+                        "calibration": "mouse_r02_rear_15_v1",
+                        "rotate_180": true,
+                        "mount": {"forward_mm": -104.2, "height_mm": 109.0, "yaw_right_deg": 180.0, "pitch_down_deg": 15.0, "roll_right_down_deg": 0.0}
+                    }
+                },
+                "host": {"cpu_usage_ratio": 0.14, "cpu_temp_c": 48.2, "cpu_freq_mhz": 1500.0, "cpu_governor": "ondemand", "cpu_cores": 4, "mem_used_mib": 320, "mem_total_mib": 4096},
+                "power": {"v_volts": 11.82, "state": "discharging", "tether_state": "disconnected", "soc_pct": 74.0, "remaining_wh": 11.8},
+                "world": {
+                    "revision": 9,
+                    "pose": {"x_m": 0.4, "y_m": 0.8, "heading_deg": 35.0},
+                    "fusion": {
+                        "live_tof_available": true,
+                        "live_tof_age_ms": 20,
+                        "live_tof_tilt_applied": true,
+                        "live_tof_low_points": 2,
+                        "live_tof_drop_points": 0,
+                        "nearest_tof_low_m": 0.42,
+                        "tracked_low_obstacles": 1,
+                        "low_points_body_m": [[0.0, 0.42, 0.06], [0.05, 0.43, 0.06]],
+                        "drop_points_body_m": [],
+                        "rear_tof_available": true,
+                        "rear_tof_age_ms": 18,
+                        "rear_tof_tilt_applied": true,
+                        "rear_tof_low_points": 3,
+                        "rear_tof_drop_points": 1,
+                        "nearest_rear_tof_low_m": 0.31,
+                        "nearest_rear_tof_drop_m": 0.26,
+                        "rear_low_points_body_m": [[0.0, -0.31, 0.05]],
+                        "rear_drop_points_body_m": [[0.0, -0.26, -0.14]]
+                    }
+                },
+                "motion": {
+                    "motion_enabled": true,
+                    "mode": "idle",
+                    "lidar": {"forward_clearance_m": 1.12},
+                    "recent_steps": recent_steps
+                }
+            }),
+        )
+    };
+    let front_terrain_reply = || {
+        reply(
+            "GET /terrain",
+            json!({
+                "summary": {"state": "observed", "age_ms": 15, "finding": "consistent", "supported": 24, "low": 0, "raised": 0},
+                "depth": {"raw_mm": raw_front}
+            }),
+        )
+    };
+    let rear_ok_reply = reply(
+        "GET /terrain/rear",
+        json!({
+            "available": true,
+            "age_ms": 25,
+            "stamp": {"seq": 40, "valid": true},
+            "depth": {"raw_mm": raw_rear},
+            "cell_kinds": kinds_rear,
+            "live_hazard": {"available": true, "tilt_applied": true, "low_points": 3, "drop_points": 1, "nearest_low_m": 0.31, "nearest_drop_m": 0.26}
+        }),
+    );
+    let rear_invalid_reply = reply(
+        "GET /terrain/rear",
+        json!({
+            "available": true,
+            "age_ms": 18,
+            "stamp": {"seq": 41, "valid": false},
+            "depth": {"raw_mm": raw_zero},
+            "cell_kinds": kinds_rear,
+            "live_hazard": {"available": false, "low_points": 0, "drop_points": 0}
+        }),
+    );
+    let rear_503_reply = Reply {
+        route: "GET /terrain/rear",
+        status: 503,
+        seq: None,
+        bytes: br#"{"error":"rear depth busy"}"#.to_vec(),
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-rear-vitals-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let scratch_root = dir.join("scratchpad");
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        scratch_root.clone(),
+        None,
+    ))
+    .unwrap();
+
+    let (mut ws, server) = fixture(vec![
+        // 1) Default get_vitals (include_terrain omitted) -> no /terrain or /terrain/rear calls.
+        rich_status(),
+        // 2) Dual-terrain get_vitals with 6 rich recent_steps -> must fit 7,600 B tool-msg budget.
+        rich_status(),
+        front_terrain_reply(),
+        rear_ok_reply,
+        // 3) Invalid rear frame -> rear_terrain.ok == false, raw_mm suppressed.
+        rich_status(),
+        front_terrain_reply(),
+        rear_invalid_reply,
+        // 4) Failed rear refresh (503) -> front survives, rear_terrain.ok == false, scratchpad updated.
+        rich_status(),
+        front_terrain_reply(),
+        rear_503_reply,
+    ])
+    .await;
+    ws = ws.with_scratchpad(Some(scratch));
+
+    let v_default = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(v_default["rear_depth"]["enabled"], true);
+    assert_eq!(
+        v_default["world"]["fusion"]["nearest_rear_tof_drop_m"],
+        0.26
+    );
+    assert!(
+        v_default["world"]["fusion"]
+            .get("rear_low_points_body_m")
+            .is_none()
+    );
+    assert!(
+        v_default["world"]["fusion"]
+            .get("rear_drop_points_body_m")
+            .is_none()
+    );
+    assert!(v_default.get("rear_terrain").is_none());
+
+    let v_dual = call(&mut ws, "get_vitals", json!({"include_terrain": true})).await;
+    let encoded_msg_len = encoded_vitals_tool_message_bytes(&v_dual);
+    assert!(
+        encoded_msg_len <= MAX_VITALS_TOOL_MSG_BYTES,
+        "dual-terrain vitals must fit 2-tool controller budget (<= {MAX_VITALS_TOOL_MSG_BYTES} B), got {encoded_msg_len} B"
+    );
+    assert_eq!(v_dual["front_terrain"]["ok"], true);
+    assert_eq!(v_dual["rear_terrain"]["ok"], true);
+    assert_eq!(
+        v_dual["rear_terrain"]["live_hazard"]["nearest_drop_m"],
+        0.26
+    );
+    assert_eq!(v_dual["world"]["fusion"]["nearest_rear_tof_drop_m"], 0.26);
+
+    let v_invalid = call(&mut ws, "get_vitals", json!({"include_terrain": true})).await;
+    assert_eq!(v_invalid["front_terrain"]["ok"], true);
+    assert_eq!(v_invalid["rear_terrain"]["ok"], false);
+    assert_eq!(v_invalid["rear_terrain"]["valid"], false);
+    assert!(v_invalid["rear_terrain"].get("raw_mm").is_none());
+    assert!(v_invalid["rear_terrain"].get("grid_note").is_none());
+
+    let v_err = call(&mut ws, "get_vitals", json!({"include_terrain": true})).await;
+    assert_eq!(v_err["front_terrain"]["ok"], true);
+    assert_eq!(v_err["rear_terrain"]["ok"], false);
+    let scratch_rear = scratch_root.join("in").join("rear_terrain.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&scratch_rear).unwrap()).unwrap();
+    assert_eq!(
+        saved["ok"], false,
+        "failed rear refresh must overwrite prior scratchpad frame: {saved}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    server.await.unwrap();
+}
