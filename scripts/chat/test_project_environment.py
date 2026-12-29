@@ -179,5 +179,21 @@ class Environments(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ownership labels'):
                 env.image_identity('fixture:local')
 
+    def test_chat_options_accepts_spacewars_stage_director_and_film_flags(self):
+        parsed = env.chat_options([
+            '--preset', 'spacewars',
+            '--spacewars-socket', '/tmp/sw.sock',
+            '--training-remote', 'framework.local:7878',
+            '--spacewars-cli', '/opt/spacewars-cli',
+            '--engine-agent', '/opt/engine-agent',
+            '--engine-client', '/opt/engine-client',
+            '--spacewars-film-dir', '/home/data2/spacewars-films',
+            '--allow-app-control',
+            '--allow-training-mutations',
+        ])
+        self.assertEqual(parsed['--engine-client'], '/opt/engine-client')
+        self.assertEqual(parsed['--spacewars-film-dir'], '/home/data2/spacewars-films')
+        self.assertEqual(parsed['--training-remote'], 'framework.local:7878')
+
 
 if __name__=='__main__': unittest.main()

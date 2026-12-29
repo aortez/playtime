@@ -429,6 +429,14 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                         "spacewars_film_play script exceeds maximum 64 KiB JSON payload".into(),
                     );
                 }
+                if arguments.get("validate_only").and_then(Value::as_bool) == Some(true)
+                    && (arguments.contains_key("fps") || arguments.contains_key("no_narration"))
+                {
+                    return Some(
+                        "spacewars_film_play validate_only=true cannot be combined with export overrides fps or no_narration"
+                            .into(),
+                    );
+                }
             }
         }
         "spacewars_scene_clear" => {
@@ -1400,6 +1408,29 @@ mod tests {
                 &json!({"get_schema": true, "fps": 30})
             )
             .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_film_play",
+                &json!({
+                    "script": {"title": "Show", "beats": [{"type": "hold", "seconds": 1.0}]},
+                    "validate_only": true,
+                    "fps": 20
+                })
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_film_play",
+                &json!({
+                    "script": {"title": "Show", "beats": [{"type": "hold", "seconds": 1.0}]},
+                    "validate_only": true
+                })
+            )
+            .is_none()
         );
     }
 }

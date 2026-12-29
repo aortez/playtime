@@ -440,7 +440,7 @@
           },
           "validate_only": {
             "type": "boolean",
-            "description": "When true, validate `script` via `engine-client --film-validate` without rendering video."
+            "description": "When true, validate `script` as written via `engine-client --film-validate` without rendering video (cannot be combined with export overrides `fps` or `no_narration`)."
           },
           "no_narration": {
             "type": "boolean",
@@ -543,7 +543,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_trigger",
-      "description": "Trigger a named Clock event preview from idle (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Trigger a named Clock event preview (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Most timed events start from idle, while `duck` and `crow` support co-staging beside each other (wait for actor presence via `spacewars_scene_wait` rather than `lifecycle='idle'` when co-staging). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
       "parameters": {
         "type": "object",
         "properties": {
