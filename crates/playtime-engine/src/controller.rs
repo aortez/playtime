@@ -1834,14 +1834,14 @@ Call wait_events now to sleep at zero inference tokens until your helper(s) fini
             &self.context,
             &tool.request.name,
             received,
+            &images,
         );
         if self.config.compaction.is_some() {
-            self.tool_result_bytes =
-                self.tool_result_bytes
-                    .saturating_add(encoded_size(&crate::context::tool_message(
-                        &tool.request.name,
-                        &result,
-                    )));
+            let final_msg =
+                crate::context::tool_message_with_images(&tool.request.name, &result, &images);
+            self.tool_result_bytes = self
+                .tool_result_bytes
+                .saturating_add(crate::context::context_size(&final_msg).0);
             if self.tool_result_bytes > self.config.parameters.limits.output_bytes.get() {
                 self.diagnostic("fitted tool results exceed the frozen aggregate allowance");
                 self.stop(StopReason::ContextLimit);

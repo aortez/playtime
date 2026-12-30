@@ -319,6 +319,25 @@ pub(crate) fn tool_message_with_images(
     json!({"role": "tool", "tool_name": name, "content": parts})
 }
 
+/// Retained text byte count for a serialized model message (excluding base64
+/// image payloads, which are accounted for separately as image tokens).
+pub fn message_context_text_bytes(message: &Value) -> u64 {
+    context_size(message).0
+}
+
+/// Additional retained text bytes introduced by wrapping a tool message as a
+/// multimodal content array with `images` (excluding base64 payloads, which
+/// `context_size` accounts for separately via image tokens).
+pub(crate) fn tool_message_image_overhead(name: &str, images: &[ImageAttachment]) -> u64 {
+    if images.is_empty() {
+        return 0;
+    }
+    let empty = json!({});
+    let plain = context_size(&tool_message(name, &empty)).0;
+    let with_images = context_size(&tool_message_with_images(name, &empty, images)).0;
+    with_images.saturating_sub(plain)
+}
+
 /// The least that runs of base64 must total in a `read_file` slice before
 /// they are withheld.
 const BASE64_GUARD_BYTES: usize = 1024;
@@ -565,6 +584,20 @@ fn compact_stage_schema_data(
             }
         }
     }
+    if !slim_constraints {
+        for key in ["directives", "emotes", "director_targets"] {
+            if let Some(arr) = data.get(key).and_then(Value::as_array) {
+                let items: Vec<Value> = arr
+                    .iter()
+                    .take(16)
+                    .filter_map(|v| v.as_str().map(|s| json!(truncate_chars_owned(s, 96))))
+                    .collect();
+                if !items.is_empty() {
+                    compact.insert(key.into(), Value::Array(items));
+                }
+            }
+        }
+    }
     if let Some(pc) = data.get("playtime_constraints").and_then(Value::as_object) {
         let mut pc_out = serde_json::Map::new();
         for arr_key in ["disallowed_fields", "empty_ops_disallow_extra_fields"] {
@@ -586,6 +619,101 @@ fn compact_stage_schema_data(
     Value::Object(compact)
 }
 
+fn round_stage_f64_1(val: &Value) -> Option<Value> {
+    let n = val.as_f64().filter(|v| v.is_finite())?;
+    let rounded = (n * 10.0).round() / 10.0;
+    rounded.is_finite().then(|| json!(rounded))
+}
+
+fn round_stage_f64_exact_len_1(val: &Value, expected_len: usize) -> Option<Value> {
+    let arr = val.as_array()?;
+    if arr.len() != expected_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for item in arr {
+        out.push(round_stage_f64_1(item)?);
+    }
+    Some(Value::Array(out))
+}
+
+fn compact_stage_scene_director_summary(scene: &serde_json::Map<String, Value>) -> Value {
+    let mut slim = serde_json::Map::new();
+    for key in ["scenario", "phase", "lifecycle", "event"] {
+        if let Some(s) = scene.get(key).and_then(Value::as_str) {
+            slim.insert(key.into(), json!(truncate_chars_owned(s, 48)));
+        }
+    }
+    if let Some(tick) = scene.get("tick").and_then(Value::as_u64) {
+        slim.insert("tick".into(), json!(tick));
+    }
+    if let Some(clock) = scene.get("clock").and_then(Value::as_object) {
+        let mut c = serde_json::Map::new();
+        for key in ["time_label", "lifecycle"] {
+            if let Some(s) = clock.get(key).and_then(Value::as_str) {
+                c.insert(key.into(), json!(truncate_chars_owned(s, 32)));
+            }
+        }
+        if let Some(floor_y) = clock.get("floor_y").and_then(round_stage_f64_1) {
+            c.insert("floor_y".into(), floor_y);
+        }
+        if let Some(bounds) = clock
+            .get("arena_bounds")
+            .and_then(|v| round_stage_f64_exact_len_1(v, 4))
+        {
+            c.insert("arena_bounds".into(), bounds);
+        }
+        if !c.is_empty() {
+            slim.insert("clock".into(), Value::Object(c));
+        }
+    }
+    if let Some(actors) = scene.get("actors").and_then(Value::as_array) {
+        let prior_omitted = scene
+            .get("actors_omitted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let keep = actors.len().min(12);
+        let mut compact_actors = Vec::with_capacity(keep);
+        for actor in actors.iter().take(keep) {
+            if let Some(aobj) = actor.as_object() {
+                let mut item = serde_json::Map::new();
+                for key in ["id", "posture", "facing"] {
+                    if let Some(s) = aobj.get(key).and_then(Value::as_str) {
+                        item.insert(key.into(), json!(truncate_chars_owned(s, 40)));
+                    }
+                }
+                if let Some(pos) = aobj
+                    .get("pos")
+                    .and_then(|v| round_stage_f64_exact_len_1(v, 2))
+                {
+                    item.insert("pos".into(), pos);
+                }
+                if let Some(lease) = aobj.get("lease").and_then(Value::as_object)
+                    && let Some(dir) = lease.get("directive").and_then(Value::as_str)
+                {
+                    let mut l = serde_json::Map::new();
+                    l.insert("directive".into(), json!(truncate_chars_owned(dir, 24)));
+                    if let Some(st) = lease.get("status").and_then(Value::as_str) {
+                        l.insert("status".into(), json!(truncate_chars_owned(st, 24)));
+                    }
+                    item.insert("lease".into(), Value::Object(l));
+                }
+                compact_actors.push(Value::Object(item));
+            }
+        }
+        let total = (actors.len() as u64).saturating_add(prior_omitted);
+        let omitted = total.saturating_sub(compact_actors.len() as u64);
+        slim.insert("actors".into(), Value::Array(compact_actors));
+        if omitted > 0 {
+            slim.insert("actors_omitted".into(), json!(omitted));
+        }
+    } else if let Some(n) = scene.get("actor_count").and_then(Value::as_u64) {
+        slim.insert("actor_count".into(), json!(n));
+    }
+    slim.insert("compacted".into(), json!(true));
+    Value::Object(slim)
+}
+
 fn compact_stage_scene_summary(scene: &serde_json::Map<String, Value>) -> Value {
     let mut slim = serde_json::Map::new();
     for key in ["scenario", "phase", "lifecycle", "event"] {
@@ -597,7 +725,12 @@ fn compact_stage_scene_summary(scene: &serde_json::Map<String, Value>) -> Value 
         slim.insert("tick".into(), json!(tick));
     }
     if let Some(actors) = scene.get("actors").and_then(Value::as_array) {
-        slim.insert("actor_count".into(), json!(actors.len()));
+        let prior_omitted = scene
+            .get("actors_omitted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = (actors.len() as u64).saturating_add(prior_omitted);
+        slim.insert("actor_count".into(), json!(total));
     } else if let Some(n) = scene.get("actor_count").and_then(Value::as_u64) {
         slim.insert("actor_count".into(), json!(n));
     }
@@ -759,16 +892,22 @@ fn fit_stage_session_result(name: &str, result: Value, maximum: u64, notice: &st
             compact_stage_snapshot_image(img),
         );
     }
-    if let Some(scene) = orig.get("scene").and_then(Value::as_object) {
-        let _ = try_insert(&mut val, "scene", compact_stage_scene_summary(scene));
-    }
-    // B5: Always prefer an existing validated `bookmarks_total` (already computed
-    // before bookmark-array compaction) rather than overwriting it with the
-    // shortened `bookmarks` array length.
+    // B5 / N1: Reserve validated `bookmarks_total` BEFORE optional scene
+    // details so a director actor list can never displace the authoritative
+    // bookmark count under tight multi-call quotas.
     if let Some(total) = orig.get("bookmarks_total").and_then(Value::as_u64) {
         let _ = try_insert(&mut val, "bookmarks_total", json!(total));
     } else if let Some(bms) = orig.get("bookmarks").and_then(Value::as_array) {
         let _ = try_insert(&mut val, "bookmarks_total", json!(bms.len()));
+    }
+    if let Some(scene) = orig.get("scene").and_then(Value::as_object)
+        && !try_insert(
+            &mut val,
+            "scene",
+            compact_stage_scene_director_summary(scene),
+        )
+    {
+        let _ = try_insert(&mut val, "scene", compact_stage_scene_summary(scene));
     }
     if let Some(err) = orig.get("error").and_then(Value::as_str) {
         fit_string_field_to_budget(name, &mut val, "error", err, maximum);
@@ -1304,12 +1443,156 @@ mod tests {
         assert_eq!(fitted["bookmarks_total"], 64);
         assert_eq!(fitted["context_truncated"], true);
 
+        // 1b. With a 2048 B quota, actor IDs/positions & Clock bounds survive quota compaction.
+        let stage_state = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "source": "live",
+            "sim_tick": 180,
+            "sim_seconds": 3.0,
+            "history": (0..80).map(|i| json!({"tick": i * 6, "label": format!("step({i})")})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 180,
+                "clock": {"time_label": "00:00", "floor_y": -32.2159, "arena_bounds": [-68.18, -32.21, 68.18, 32.21]},
+                "actors": [
+                    {"id": "clock.duck", "pos": [12.34, -30.85], "posture": "grounded", "facing": "left"},
+                    {"id": "clock.crow:0", "pos": [-18.0, 17.6], "posture": "perched", "facing": "right"}
+                ]
+            }
+        });
+        assert!(tool_message_encoded_size("spacewars_stage_session", &stage_state) > 2048);
+        let fitted_2k = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            stage_state,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_2k) <= 2048);
+        assert_eq!(fitted_2k["scene"]["actors"][0]["id"], "clock.duck");
+        assert_eq!(fitted_2k["scene"]["actors"][0]["pos"], json!([12.3, -30.9]));
+        assert_eq!(fitted_2k["scene"]["clock"]["floor_y"], json!(-32.2));
+
+        // 1c. B2: Repeated compaction preserves prior `actors_omitted` and `actor_count`.
+        let pre_trimmed = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "sim_tick": 240,
+            "history": (0..80).map(|i| json!({"tick": i, "label": "step"})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 240,
+                "actors": (0..16).map(|i| json!({"id": format!("clock.actor:{i}"), "pos": [i as f64, 0.0], "posture": "grounded"})).collect::<Vec<_>>(),
+                "actors_omitted": 4,
+            }
+        });
+        let fitted_4call = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            pre_trimmed.clone(),
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_4call) <= 2048);
+        assert_eq!(
+            fitted_4call["scene"]["actors"].as_array().unwrap().len(),
+            12
+        );
+        assert_eq!(fitted_4call["scene"]["actors_omitted"], 8);
+
+        let fitted_8call = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            pre_trimmed,
+            1024,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_8call) <= 1024);
+        assert_eq!(fitted_8call["scene"]["actor_count"], 20);
+
+        let stub_scene = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "sim_tick": 240,
+            "history": (0..80).map(|i| json!({"tick": i, "label": "step"})).collect::<Vec<_>>(),
+            "scene": {"scenario": "clock", "tick": 240, "actor_count": 20, "compacted": true}
+        });
+        let fitted_stub = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            stub_scene,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert_eq!(fitted_stub["scene"]["actor_count"], 20);
+
+        // 1d. N1: `bookmarks_total` is never displaced by director scene details under 1024 B.
+        let crowded_bookmarks = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "sim_tick": 300,
+            "bookmarks_total": 64,
+            "history": (0..80).map(|i| json!({"tick": i, "label": "step"})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 300,
+                "clock": {"time_label": "00:00", "floor_y": -32.2, "arena_bounds": [-68.2, -32.2, 68.2, 32.2]},
+                "actors": (0..5).map(|i| json!({
+                    "id": format!("clock.crow:{i}"),
+                    "pos": [i as f64 * 10.0, 17.6],
+                    "posture": "perched",
+                    "facing": "right",
+                    "lease": {"directive": "perch", "status": "active"}
+                })).collect::<Vec<_>>()
+            }
+        });
+        let fitted_bm = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            crowded_bookmarks,
+            1024,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_bm) <= 1024);
+        assert_eq!(fitted_bm["bookmarks_total"], 64);
+
+        // 1e. N2: Malformed coordinates (overflowing 1e308, wrong-length pos/bounds) are dropped.
+        let malformed_scene = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "sim_tick": 12,
+            "history": (0..80).map(|i| json!({"tick": i, "label": "step"})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 12,
+                "clock": {"floor_y": 1e308, "arena_bounds": [-1.0, -2.0, 3.0]},
+                "actors": [
+                    {"id": {"bad": 1}, "pos": [1e308, 0.0], "posture": 123},
+                    {"id": "clock.duck", "pos": [1.0], "posture": "grounded"}
+                ]
+            }
+        });
+        let fitted_mal = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            malformed_scene,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(fitted_mal["scene"]["clock"].is_null());
+        assert!(fitted_mal["scene"]["actors"][0].get("id").is_none());
+        assert!(fitted_mal["scene"]["actors"][0].get("pos").is_none());
+        assert!(fitted_mal["scene"]["actors"][1].get("pos").is_none());
+
         // 2. Oversized schema payload under 1-call (8192 B) and 2-call (4096 B) quotas.
         let schema_resp = json!({
             "ok": true,
             "exit_code": 0,
             "data": {
                 "schema_version": 1,
+                "directives": ["go_to", "hold", "perch"],
+                "emotes": ["hop", "flap"],
+                "director_targets": ["{ kind: \"floor\", x }", "{ kind: \"self\" }"],
                 "operations": {
                     "start": {"description": "x".repeat(3000)},
                     "step": {"description": "y".repeat(3000)},
@@ -1337,6 +1620,15 @@ mod tests {
             assert_eq!(fitted["ok"], true);
             assert_eq!(fitted["data"]["schema_version"], 1);
             assert!(fitted["data"]["playtime_constraints"].is_object());
+            assert_eq!(
+                fitted["data"]["directives"],
+                json!(["go_to", "hold", "perch"])
+            );
+            assert_eq!(fitted["data"]["emotes"], json!(["hop", "flap"]));
+            assert_eq!(
+                fitted["data"]["director_targets"].as_array().unwrap().len(),
+                2
+            );
         }
 
         // 3. Malformed payload with a 3,000-character string `sim_tick` and Unicode error.

@@ -803,7 +803,13 @@ impl Compaction {
         }
     }
 
-    pub fn fit_result(&self, view: View<'_>, name: &str, original: &Value) -> Value {
+    pub fn fit_result(
+        &self,
+        view: View<'_>,
+        name: &str,
+        original: &Value,
+        images: &[crate::ImageAttachment],
+    ) -> Value {
         let used: u64 = self
             .current
             .as_ref()
@@ -821,10 +827,12 @@ impl Compaction {
             .get()
             .saturating_sub(used);
         let quota = available / (self.calls.len() as u64 + 1);
+        let image_overhead = crate::context::tool_message_image_overhead(name, images);
+        let plain_quota = quota.saturating_sub(image_overhead);
         fit_tool_result_with_notice(
             name,
             original.clone(),
-            quota,
+            plain_quota,
             "Tool output shortened to fit the exchange allowance.",
         )
     }

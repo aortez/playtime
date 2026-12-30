@@ -1365,7 +1365,7 @@ fn persisted_calibration_survives_multimodal_resume_and_avoids_premature_compact
     // raw bytes would exceed the work reserve (~11.5K), but persisted calibration
     // estimates ~4.5K + 1024 image tokens and proceeds directly to Work without
     // premature compaction.
-    let followup = "check next corridor ".repeat(320);
+    let followup = "check next corridor ".repeat(350);
     let turn2 = Chat::new(cfg.clone(), Some(saved.clone()), &followup, 10_000);
     assert_eq!(turn2.request().purpose, RequestPurpose::Work);
     assert_eq!(turn2.request().context_basis, "calibrated_bytes");

@@ -381,16 +381,25 @@ impl Policy {
         context: &ContextWindow,
         name: &str,
         original: &Value,
+        images: &[crate::ImageAttachment],
     ) -> Value {
         match self {
             Self::Memento(policy) => policy.fit_result(view.memento(), context, name, original),
-            Self::Compaction(policy) => policy.fit_result(view, name, original),
+            Self::Compaction(policy) => policy.fit_result(view, name, original, images),
             #[cfg(feature = "test-harness")]
-            Self::Probe(_) => crate::context::fit_tool_result(
-                name,
-                original.clone(),
-                view.config.parameters.limits.output_bytes.get(),
-            ),
+            Self::Probe(_) => {
+                let overhead = crate::context::tool_message_image_overhead(name, images);
+                crate::context::fit_tool_result(
+                    name,
+                    original.clone(),
+                    view.config
+                        .parameters
+                        .limits
+                        .output_bytes
+                        .get()
+                        .saturating_sub(overhead),
+                )
+            }
         }
     }
     pub fn tool_result(
