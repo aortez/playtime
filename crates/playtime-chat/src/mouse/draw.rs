@@ -277,6 +277,11 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         let pad = track.radius_m + 0.08;
         extent = extent.max(f.abs() + pad).max(r.abs() + pad);
     }
+    for obs in &map.tactile_obstacles {
+        let (f, r) = map.pose.local(obs.position);
+        let pad = obs.radius_m + 0.08;
+        extent = extent.max(f.abs() + pad).max(r.abs() + pad);
+    }
     let ppm = (326. / (extent + map.cell_m)) as f32;
     let xy = |p| project(map, p, ppm);
     let mut map_mask = Mask::new(WIDTH, HEIGHT).expect("fixed mask size");
@@ -397,11 +402,34 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
     // labels with leader lines are placed on top after landmarks and the rover body.
     const TOF_RING: [u8; 4] = [217, 119, 6, 255];
     const TOF_FILL: [u8; 4] = [254, 215, 145, 220];
+    const TACTILE_RING: [u8; 4] = [204, 38, 126, 255];
+    const TACTILE_FILL: [u8; 4] = [252, 198, 226, 220];
     for track in &map.tracked_low_obstacles {
         let p = xy(track.position);
         let r = (track.radius_m as f32 * ppm).max(12.);
         c.disk_clipped(p, r, TOF_FILL, &map_mask);
         c.circle_stroke_clipped(p, r + 1.0, 2.5, TOF_RING, &map_mask);
+    }
+    for obs in &map.tactile_obstacles {
+        let p = xy(obs.position);
+        let r = (obs.radius_m as f32 * ppm).max(12.);
+        c.disk_clipped(p, r, TACTILE_FILL, &map_mask);
+        c.circle_stroke_clipped(p, r + 1.0, 2.5, TACTILE_RING, &map_mask);
+        let cross = (r * 0.45).clamp(4., 8.);
+        c.line_clipped(
+            (p.0 - cross, p.1 - cross),
+            (p.0 + cross, p.1 + cross),
+            2.0,
+            TACTILE_RING,
+            &map_mask,
+        );
+        c.line_clipped(
+            (p.0 - cross, p.1 + cross),
+            (p.0 + cross, p.1 - cross),
+            2.0,
+            TACTILE_RING,
+            &map_mask,
+        );
     }
     let mut occupied_boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
     // Reserve rover body, viewpoint targets, and landmark discs so track badges stay legible.
@@ -503,8 +531,62 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         c.text(chosen.0 - tw * 0.5, chosen.1 + 4.5, 13., &badge, FLOOR);
         occupied_boxes.push((bx - 2., by - 2., bx + bw + 2., by + bh + 2.));
     }
+    for obs in &map.tactile_obstacles {
+        let p = xy(obs.position);
+        let badge = format!("B{}", obs.id);
+        let bw = (c.text_width(13., &badge) + 10.).max(24.);
+        let bh = 18.0_f32;
+        let half_w = bw * 0.5;
+        let half_h = bh * 0.5;
+        let clamp_center = |(cx, cy): XY| -> XY {
+            (
+                cx.clamp(26. + half_w, 738. - half_w),
+                cy.clamp(64. + half_h, 776. - half_h),
+            )
+        };
+        let r = (obs.radius_m as f32 * ppm).max(12.);
+        let dist = r + half_w + 8.;
+        let mut candidates = vec![clamp_center(p)];
+        for ring in [dist, dist + 24., dist + 48.] {
+            for deg in [-45.0_f32, 45., -135., 135., 0., 90., -90., 180.] {
+                candidates.push(clamp_center(offset(p, deg, ring)));
+            }
+        }
+        let overlaps = |cx: f32, cy: f32, boxes: &[(f32, f32, f32, f32)]| -> bool {
+            let (l, t, rr, b) = (
+                cx - half_w - 2.,
+                cy - half_h - 2.,
+                cx + half_w + 2.,
+                cy + half_h + 2.,
+            );
+            boxes
+                .iter()
+                .any(|&(ol, ot, orr, ob)| l < orr && rr > ol && t < ob && b > ot)
+        };
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|&(cx, cy)| !overlaps(cx, cy, &occupied_boxes))
+            .unwrap_or_else(|| clamp_center(offset(p, -45., dist)));
+        if (chosen.0 - p.0).hypot(chosen.1 - p.1) > 4.0 {
+            c.line_clipped(p, chosen, 2.0, TACTILE_RING, &map_mask);
+            c.disk_clipped(p, 3.5, TACTILE_RING, &map_mask);
+        }
+        let bx = chosen.0 - half_w;
+        let by = chosen.1 - half_h;
+        c.rect_clipped(bx - 1.5, by - 1.5, bw + 3., bh + 3., FLOOR, &map_mask);
+        c.rect_clipped(bx, by, bw, bh, TACTILE_RING, &map_mask);
+        let tw = c.text_width(13., &badge);
+        c.text(chosen.0 - tw * 0.5, chosen.1 + 4.5, 13., &badge, FLOOR);
+        occupied_boxes.push((bx - 2., by - 2., bx + bw + 2., by + bh + 2.));
+    }
     c.text(22., 39., 27., "MOUSE   /   LOCAL MAP", INK);
-    c.text(517., 37., 17., "FORWARD IS UP", DIM);
+    if map.pose_uncertain {
+        c.rect(476., 16., 266., 28., RED);
+        c.text(486., 36., 16., "POSE UNCERTAIN (LIFTED)", FLOOR);
+    } else {
+        c.text(517., 37., 17., "FORWARD IS UP", DIM);
+    }
     c.text(758., 38., 18., &format!("REV  {}", map.revision), DIM);
     c.text(766., 83., 20., "FIELD OF VIEW", INK);
     c.text(
@@ -582,13 +664,20 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         c.text(766., 342., 17., "No current candidates", DIM);
     }
     c.line((766., 491.), (1000., 491.), 1., HAZE);
-    let side_title = if map.tracked_low_obstacles.is_empty() {
-        "LANDMARKS"
-    } else {
-        "LANDMARKS / TOF"
+    let side_title = match (
+        !map.tracked_low_obstacles.is_empty(),
+        !map.tactile_obstacles.is_empty(),
+    ) {
+        (true, true) => "PINS / TOF / BUMP",
+        (true, false) => "LANDMARKS / TOF",
+        (false, true) => "LANDMARKS / BUMP",
+        (false, false) => "LANDMARKS",
     };
     c.text(766., 525., 20., side_title, INK);
-    if map.landmarks.is_empty() && map.tracked_low_obstacles.is_empty() {
+    if map.landmarks.is_empty()
+        && map.tracked_low_obstacles.is_empty()
+        && map.tactile_obstacles.is_empty()
+    {
         c.text(766., 557., 17., "No pins yet", DIM);
     }
     let mut row_idx = 0usize;
@@ -627,15 +716,35 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         row_idx += 1;
         tracks_shown += 1;
     }
+    let mut tactile_shown = 0usize;
+    for obs in &map.tactile_obstacles {
+        if row_idx >= 6 {
+            break;
+        }
+        let y = 557. + row_idx as f32 * 29.;
+        let badge = format!("B{}", obs.id);
+        let bw = c.text_width(13., &badge);
+        let pill_w = (bw + 10.).max(24.);
+        c.rect(766., y - 16., pill_w, 20., TACTILE_RING);
+        c.text(766. + (pill_w - bw) * 0.5, y - 1., 13., &badge, FLOOR);
+        let label = format!("Bump {} {}mg", obs.dir, obs.peak_mg);
+        c.text(766. + pill_w + 8., y, 17., &label, TACTILE_RING);
+        row_idx += 1;
+        tactile_shown += 1;
+    }
     let more_pins = map.landmarks.len().saturating_sub(6);
     let more_tracks = map.tracked_low_obstacles.len().saturating_sub(tracks_shown);
-    if more_pins > 0 || more_tracks > 0 {
+    let more_tactile = map.tactile_obstacles.len().saturating_sub(tactile_shown);
+    if more_pins > 0 || more_tracks > 0 || more_tactile > 0 {
         let mut parts = Vec::new();
         if more_pins > 0 {
             parts.push(format!("+ {more_pins} pins"));
         }
         if more_tracks > 0 {
             parts.push(format!("+ {more_tracks} ToF"));
+        }
+        if more_tactile > 0 {
+            parts.push(format!("+ {more_tactile} bump"));
         }
         c.text(766., 727., 16., &parts.join(" · "), DIM);
     }
@@ -675,6 +784,9 @@ mod projection_tests {
             landmarks: vec![],
             tracked_low_obstacles: vec![],
             invalid_tracked_low_obstacles: 0,
+            tactile_obstacles: vec![],
+            pose_uncertain: false,
+            pose_uncertain_reason: None,
             viewpoints: vec![],
         };
         assert_eq!(
@@ -709,6 +821,9 @@ mod projection_tests {
             landmarks,
             tracked_low_obstacles: tracks,
             invalid_tracked_low_obstacles: 0,
+            tactile_obstacles: vec![],
+            pose_uncertain: false,
+            pose_uncertain_reason: None,
             viewpoints: vec![],
         };
         let count_tof_ring_in_viewport = |png: &[u8]| -> usize {
@@ -784,12 +899,95 @@ mod projection_tests {
                 hits: 4,
             }],
             invalid_tracked_low_obstacles: 0,
+            tactile_obstacles: vec![],
+            pose_uncertain: false,
+            pose_uncertain_reason: None,
             viewpoints: vec![],
         };
         let wide_png = render_png(&wide_near).unwrap();
         assert!(
             count_tof_ring_in_viewport(&wide_png) > 100,
             "near-rover track badge on 8 m map must not disappear under rover marker"
+        );
+    }
+
+    #[test]
+    fn render_png_draws_tactile_obstacles_and_pose_uncertain_banner() {
+        use super::super::landmarks::TactileObstacle;
+        let map = SpatialMap {
+            revision: 9,
+            pose: MapPose::default(),
+            min_x_m: -1.,
+            min_y_m: -1.,
+            cell_m: 0.1,
+            cols: 20,
+            rows: 20,
+            cells: vec![FREE; 400],
+            pan_deg: None,
+            camera_fov_deg: None,
+            camera_fov_calibrated: false,
+            trail: vec![],
+            trail_headings_deg: vec![],
+            trail_saved_to_disk: false,
+            sightings: vec![],
+            landmarks: vec![],
+            tracked_low_obstacles: vec![],
+            invalid_tracked_low_obstacles: 0,
+            tactile_obstacles: vec![TactileObstacle {
+                id: 2,
+                position: Point::new(0.0, 0.35),
+                radius_m: 0.08,
+                dir: "front".into(),
+                peak_mg: 540,
+                hits: 1,
+            }],
+            pose_uncertain: true,
+            pose_uncertain_reason: Some("console_lift".into()),
+            viewpoints: vec![],
+        };
+        let png = render_png(&map).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let mut magenta = 0usize;
+        for y in 60..780 {
+            for x in 22..742 {
+                let p = img.get_pixel(x, y);
+                if p[0] == 204 && p[1] == 38 && p[2] == 126 {
+                    magenta += 1;
+                }
+            }
+        }
+        assert!(
+            magenta > 80,
+            "expected tactile bump ring & badge pixels in viewport, got {magenta}"
+        );
+
+        // Q3: Verify the red POSE UNCERTAIN header banner is rendered in rows 16..44 when
+        // pose_uncertain is true, and absent when false.
+        let mut certain_map = map.clone();
+        certain_map.pose_uncertain = false;
+        certain_map.pose_uncertain_reason = None;
+        let certain_png = render_png(&certain_map).unwrap();
+        let certain_img = image::load_from_memory(&certain_png).unwrap().to_rgba8();
+        let count_red_header = |im: &image::RgbaImage| -> usize {
+            let mut n = 0usize;
+            for y in 16..44 {
+                for x in 476..742 {
+                    let p = im.get_pixel(x, y);
+                    if p[0] == RED[0] && p[1] == RED[1] && p[2] == RED[2] {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            count_red_header(&certain_img),
+            0,
+            "header must not draw red uncertainty banner when pose_uncertain=false"
+        );
+        assert!(
+            count_red_header(&img) > 1_000,
+            "header must draw red POSE UNCERTAIN banner when pose_uncertain=true"
         );
     }
 }

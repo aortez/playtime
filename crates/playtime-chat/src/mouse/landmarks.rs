@@ -67,6 +67,35 @@ pub struct Landmark {
     pub visual_only: bool,
 }
 
+/// Short-lived world-frame obstacle stamped from a physical console IMU bump.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TactileObstacle {
+    pub id: u64,
+    #[serde(flatten)]
+    pub position: Point,
+    pub radius_m: f64,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub peak_mg: u16,
+    #[serde(default)]
+    pub hits: u32,
+}
+impl TactileObstacle {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.position.finite()
+            || self.position.x_m.abs() > 100.0
+            || self.position.y_m.abs() > 100.0
+            || !(0.0..=2.0).contains(&self.radius_m)
+            || self.dir.len() > 24
+            || self.dir.chars().any(char::is_control)
+        {
+            return Err("invalid tactile obstacle");
+        }
+        Ok(())
+    }
+}
+
 /// Persistent world-frame low obstacle tracked by `moused` front ToF fusion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackedLowObstacle {
@@ -177,6 +206,12 @@ pub struct SpatialMap {
     pub tracked_low_obstacles: Vec<TrackedLowObstacle>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub invalid_tracked_low_obstacles: usize,
+    #[serde(default)]
+    pub tactile_obstacles: Vec<TactileObstacle>,
+    #[serde(default)]
+    pub pose_uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose_uncertain_reason: Option<String>,
 }
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
@@ -201,6 +236,7 @@ impl SpatialMap {
         }
         if self.landmarks.len() > 128
             || self.tracked_low_obstacles.len() > 128
+            || self.tactile_obstacles.len() > 64
             || self.viewpoints.len() > 32
             || self.trail.len() > 4096
             || self.trail.iter().any(|p| !p.finite())
@@ -223,6 +259,9 @@ impl SpatialMap {
         }
         for track in &self.tracked_low_obstacles {
             track.validate()?;
+        }
+        for obs in &self.tactile_obstacles {
+            obs.validate()?;
         }
         for (i, v) in self.viewpoints.iter().enumerate() {
             if v.id.is_empty()

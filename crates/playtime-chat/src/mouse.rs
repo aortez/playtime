@@ -123,6 +123,12 @@ struct SimState {
     frame_id: u64,
     frames: Vec<sim::Exposure>,
     inspection: inspection::Inspection,
+    pose_uncertain: bool,
+    console_page: String,
+    console_bl: u8,
+    console_vol: u8,
+    console_override: Option<Value>,
+    console_override_expires_at: Option<Instant>,
 }
 
 pub struct MouseWorkspace {
@@ -135,7 +141,9 @@ pub struct MouseWorkspace {
     scratchpad: Option<crate::scratchpad::Scratchpad>,
     scratchpad_enabled: bool,
     oled_supported: bool,
+    console_supported: bool,
     motion_dispatched: bool,
+    last_live_map_epoch: Option<u64>,
     mission: String,
     recent: std::collections::VecDeque<Value>,
     views: views::ViewStore,
@@ -200,6 +208,12 @@ impl MouseWorkspace {
                     frame_id: 0,
                     frames: vec![],
                     inspection: Default::default(),
+                    pose_uncertain: false,
+                    console_page: "face".into(),
+                    console_bl: 85,
+                    console_vol: 70,
+                    console_override: None,
+                    console_override_expires_at: None,
                 };
                 state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
@@ -217,7 +231,9 @@ impl MouseWorkspace {
             scratchpad: None,
             scratchpad_enabled: false,
             oled_supported: false,
+            console_supported: false,
             motion_dispatched: false,
+            last_live_map_epoch: None,
             mission: String::new(),
             recent,
             views,
@@ -330,6 +346,9 @@ impl MouseWorkspace {
                     .await?;
                 if status.get("oled").is_some_and(Value::is_object) {
                     self.oled_supported = true;
+                }
+                if status["console"]["enabled"] == true {
+                    self.console_supported = true;
                 }
                 if is_standby_status(&status) {
                     // Best-effort wake when moused entered idle USB standby, then wait
@@ -572,6 +591,16 @@ impl MouseWorkspace {
                     .as_str()
                     .unwrap_or("unknown");
                 let on_charger = matches!(charging_estimate, "charging" | "full");
+                let lift_latched = status["motion"]["lift_latched"]
+                    .as_bool()
+                    .or_else(|| status["console"]["lift_latched"].as_bool())
+                    .unwrap_or(false);
+                let lift_hold_active = status["console"]["lift_hold_active"]
+                    .as_bool()
+                    .unwrap_or(false);
+                let lift_event_id = status["motion"]["lift_event_id"]
+                    .as_u64()
+                    .or_else(|| status["console"]["lift_event_id"].as_u64());
                 let motion_mode = status["motion"]["mode"].as_str().unwrap_or("idle");
                 let roam_active = status["motion"]["roam"]["active"]
                     .as_bool()
@@ -614,9 +643,18 @@ impl MouseWorkspace {
                     "motion_mode": status["motion"]["mode"],
                     "moving_now": moving_now,
                     "roam_active": roam_active,
-                    "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger,
+                    "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger && !lift_latched && !lift_hold_active,
                     "allow_motion_flag": self.allow_motion,
                 });
+                if lift_latched {
+                    out["lift_latched"] = json!(true);
+                    if let Some(id) = lift_event_id {
+                        out["lift_event_id"] = json!(id);
+                    }
+                }
+                if lift_hold_active {
+                    out["lift_hold_active"] = json!(true);
+                }
                 if status["hardware"]["camera"]["projection_calibrated"] == true
                     && let Some(fov) = status["hardware"]["camera"]["horizontal_fov_deg"]
                         .as_f64()
@@ -635,6 +673,9 @@ impl MouseWorkspace {
                 }
                 if let Some(acoustic) = compact_acoustic_telemetry(&status) {
                     out["acoustic"] = acoustic;
+                }
+                if let Some(console) = compact_console_telemetry(&status) {
+                    out["console"] = console;
                 }
                 if let Some(front_depth) = compact_front_depth_capability(&status) {
                     out["front_depth"] = front_depth;
@@ -767,7 +808,36 @@ impl MouseWorkspace {
                 } else {
                     "discharging"
                 };
-                let out = json!({
+                let now = Instant::now();
+                let active_override = sim.console_override.as_ref().and_then(|ov| {
+                    if sim
+                        .console_override_expires_at
+                        .is_some_and(|exp| now >= exp)
+                    {
+                        None
+                    } else {
+                        let mut ov = ov.clone();
+                        if let Some(exp) = sim.console_override_expires_at
+                            && let Some(obj) = ov.as_object_mut()
+                        {
+                            let rem = exp.saturating_duration_since(now).as_secs_f64();
+                            obj.insert("expires_in_s".into(), json!(round1(rem)));
+                        }
+                        Some(ov)
+                    }
+                });
+                let mut sim_console = json!({
+                    "connected": true,
+                    "session_ready": true,
+                    "page": sim.console_page,
+                    "backlight_pct": sim.console_bl,
+                    "lift_latched": false,
+                    "lift_hold_active": false,
+                });
+                if let Some(ov) = active_override {
+                    sim_console["override"] = ov;
+                }
+                let mut out = json!({
                     "ok": true,
                     "source": "simulated",
                     "battery_v": sim.battery_v,
@@ -793,7 +863,14 @@ impl MouseWorkspace {
                     "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
+                    "console": sim_console,
                 });
+                if sim.pose_uncertain {
+                    out["world"] = json!({
+                        "pose_uncertain": true,
+                        "pose_uncertain_reason": "console_lift",
+                    });
+                }
                 self.publish_scratch_json("vitals.json", &out);
                 Ok(out)
             }
@@ -1265,6 +1342,9 @@ impl MouseWorkspace {
         if let Some(note) = &view.note {
             result["note"] = json!(note);
         }
+        if view.map_epoch != self.views.current_map_epoch() {
+            result["historical_map_frame"] = json!(true);
+        }
         Outcome::ToolWithImages {
             result,
             images: vec![img],
@@ -1420,6 +1500,14 @@ impl MouseWorkspace {
             ))),
             "set_display" => self
                 .tool_set_display(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "set_console" => self
+                .tool_set_console(&request.arguments, deadline, cancel)
+                .await
+                .map(Outcome::Tool),
+            "reset_map" => self
+                .tool_reset_map(&request.arguments, deadline, cancel)
                 .await
                 .map(Outcome::Tool),
             "scratch_run" | "scratch_files" => match self.scratchpad.as_mut() {
@@ -2065,6 +2153,373 @@ impl MouseWorkspace {
         }
     }
 
+    async fn tool_set_console(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        let mut has_override = false;
+        let mut has_action = false;
+
+        if let Some(clear) = args.get("clear").and_then(Value::as_bool)
+            && clear
+        {
+            body.insert("clear".into(), json!(true));
+            has_action = true;
+        }
+        if let Some(mood) = args.get("mood").and_then(Value::as_str) {
+            let lower = mood.trim().to_ascii_lowercase();
+            if !CONSOLE_VALID_MOODS.contains(&lower.as_str()) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("mood must be one of: {}", CONSOLE_VALID_MOODS.join(", ")),
+                }));
+            }
+            body.insert("mood".into(), json!(lower));
+            has_override = true;
+            has_action = true;
+        }
+        if let Some(page) = args.get("page").and_then(Value::as_str) {
+            let lower = page.trim().to_ascii_lowercase();
+            if !CONSOLE_VALID_PAGES.contains(&lower.as_str()) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("page must be one of: {}", CONSOLE_VALID_PAGES.join(", ")),
+                }));
+            }
+            body.insert("page".into(), json!(lower));
+            has_action = true;
+        }
+        for (field, max_len, is_ov) in [
+            ("pill", 19usize, true),
+            ("thought", 127usize, true),
+            ("speak", 95usize, false),
+        ] {
+            if let Some(val) = args.get(field) {
+                let Some(s) = val.as_str() else {
+                    return Ok(json!({"ok": false, "error": format!("{field} must be a string")}));
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > max_len
+                    || !trimmed
+                        .chars()
+                        .all(|c| c.is_ascii() && !c.is_ascii_control())
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("{field} must be 1..={max_len} printable ASCII characters"),
+                    }));
+                }
+                let normalized = if field == "pill" {
+                    trimmed.to_ascii_uppercase()
+                } else {
+                    trimmed.to_owned()
+                };
+                body.insert(field.into(), json!(normalized));
+                if is_ov {
+                    has_override = true;
+                }
+                has_action = true;
+            }
+        }
+        if let Some(gaze) = args.get("gaze") {
+            let Some(arr) = gaze.as_array().filter(|a| a.len() == 2) else {
+                return Ok(json!({"ok": false, "error": "gaze must be [gx, gy] in -100..=100"}));
+            };
+            let (Some(gx), Some(gy)) = (arr[0].as_i64(), arr[1].as_i64()) else {
+                return Ok(json!({"ok": false, "error": "gaze entries must be integers"}));
+            };
+            if !(-100..=100).contains(&gx) || !(-100..=100).contains(&gy) {
+                return Ok(json!({"ok": false, "error": "gaze entries must be in -100..=100"}));
+            }
+            body.insert("gaze".into(), json!([gx, gy]));
+            has_override = true;
+            has_action = true;
+        }
+        if let Some(voice) = args.get("voice").and_then(Value::as_str) {
+            let lower = voice.trim().to_ascii_lowercase();
+            if !CONSOLE_VALID_VOICES.contains(&lower.as_str()) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("voice must be one of: {}", CONSOLE_VALID_VOICES.join(", ")),
+                }));
+            }
+            body.insert("voice".into(), json!(lower));
+            has_action = true;
+        }
+        if let Some(song) = args.get("song").and_then(Value::as_str) {
+            let lower = song.trim().to_ascii_lowercase();
+            if !CONSOLE_VALID_SONGS.contains(&lower.as_str()) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("song must be one of: {}", CONSOLE_VALID_SONGS.join(", ")),
+                }));
+            }
+            body.insert("song".into(), json!(lower));
+            has_action = true;
+        }
+        let audio_count = ["voice", "speak", "song"]
+            .iter()
+            .filter(|k| body.contains_key(**k))
+            .count();
+        if audio_count > 1 {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_console accepts at most one of voice, speak, or song",
+            }));
+        }
+        if let Some(bl) = args.get("bl").and_then(Value::as_u64) {
+            if !(10..=100).contains(&bl) {
+                return Ok(json!({"ok": false, "error": "bl must be in 10..=100"}));
+            }
+            body.insert("bl".into(), json!(bl));
+            has_action = true;
+        }
+        if let Some(vol) = args.get("vol").and_then(Value::as_u64) {
+            if vol > 100 {
+                return Ok(json!({"ok": false, "error": "vol must be in 0..=100"}));
+            }
+            body.insert("vol".into(), json!(vol));
+            has_action = true;
+        }
+        if let Some(ttl_s) = args.get("ttl_s").and_then(Value::as_f64) {
+            if !ttl_s.is_finite() || !(0.0..=3600.0).contains(&ttl_s) {
+                return Ok(json!({"ok": false, "error": "ttl_s must be in 0..=3600"}));
+            }
+            body.insert("ttl_s".into(), json!(ttl_s));
+        }
+
+        if !has_action {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, or clear=true",
+            }));
+        }
+        if has_override {
+            body.insert("source".into(), json!("llm"));
+        }
+
+        match (&self.target, &mut self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                match self
+                    .live_post_json("/console", Some(&Value::Object(body)), deadline, cancel)
+                    .await
+                {
+                    Ok(resp) => {
+                        self.console_supported = true;
+                        let mut out = json!({
+                            "ok": true,
+                            "source": "live",
+                            "connected": resp["connected"],
+                            "session_ready": resp["session_ready"],
+                            "page": resp["page"],
+                            "backlight_pct": resp["backlight_pct"],
+                        });
+                        if let Some(ov) = resp.get("override").filter(|v| !v.is_null()) {
+                            out["override"] = ov.clone();
+                        }
+                        if resp["cleared"] == true {
+                            out["cleared"] = json!(true);
+                        }
+                        Ok(out)
+                    }
+                    Err(err) => Ok(json!({
+                        "ok": false,
+                        "error": format!("console update failed: {err}"),
+                    })),
+                }
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => {
+                let now = Instant::now();
+                if sim
+                    .console_override_expires_at
+                    .is_some_and(|exp| now >= exp)
+                {
+                    sim.console_override = None;
+                    sim.console_override_expires_at = None;
+                }
+                if body.get("clear") == Some(&json!(true)) {
+                    sim.console_override = None;
+                    sim.console_override_expires_at = None;
+                }
+                if let Some(p) = body.get("page").and_then(Value::as_str) {
+                    sim.console_page = p.to_owned();
+                }
+                if let Some(bl) = body.get("bl").and_then(Value::as_u64) {
+                    sim.console_bl = bl as u8;
+                }
+                if let Some(vol) = body.get("vol").and_then(Value::as_u64) {
+                    sim.console_vol = vol as u8;
+                }
+                if has_override {
+                    let ttl_s = body.get("ttl_s").and_then(Value::as_f64).unwrap_or(30.0);
+                    sim.console_override_expires_at =
+                        (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
+                    let mut ov = sim
+                        .console_override
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (dst, src) in [
+                        ("mood", "mood"),
+                        ("pill", "pill"),
+                        ("txt", "thought"),
+                        ("gaze", "gaze"),
+                    ] {
+                        if let Some(v) = body.get(src) {
+                            ov.insert(dst.into(), v.clone());
+                        }
+                    }
+                    ov.insert("source".into(), json!("llm"));
+                    sim.console_override = Some(Value::Object(ov));
+                }
+                let mut out = json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "connected": true,
+                    "session_ready": true,
+                    "page": sim.console_page,
+                    "backlight_pct": sim.console_bl,
+                });
+                if let Some(ov) = &sim.console_override {
+                    let mut ov_json = ov.clone();
+                    if let Some(exp) = sim.console_override_expires_at
+                        && let Some(obj) = ov_json.as_object_mut()
+                    {
+                        let rem = exp.saturating_duration_since(now).as_secs_f64();
+                        obj.insert("expires_in_s".into(), json!(round1(rem)));
+                    }
+                    out["override"] = ov_json;
+                }
+                if body.get("clear") == Some(&json!(true)) {
+                    out["cleared"] = json!(true);
+                }
+                Ok(out)
+            }
+            _ => Err("inconsistent mouse workspace state".into()),
+        }
+    }
+
+    async fn tool_reset_map(
+        &mut self,
+        args: &Value,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        // B1: Always preserve landmarks from the LLM tool (dropping keep-outs stays operator-only)
+        // and refuse to mutate map state while disarmed or while any controller is moving Mouse.
+        if args
+            .get("keep_landmarks")
+            .and_then(Value::as_bool)
+            .is_some_and(|keep| !keep)
+        {
+            return Ok(json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "landmarks_protected",
+                "error": "reset_map always preserves landmarks so keep-outs cannot be erased",
+            }));
+        }
+        if self.motion_dispatched {
+            return Ok(spatial::veto("previous_motion_unconfirmed"));
+        }
+        if !self.allow_motion {
+            return Ok(spatial::veto("motion_disabled"));
+        }
+        match (&self.target, &mut self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                // B1: Verify live supervisor is idle (not moving or roaming under another
+                // controller) BEFORE issuing POST /map/reset?keep_landmarks=1.
+                let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+                if pre_vitals["motion_mode"] != "idle"
+                    || pre_vitals["roam_active"] == true
+                    || pre_vitals["moving_now"] == true
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "vetoed": true,
+                        "reason": "motion_busy",
+                        "note": "Cannot reset map while Mouse is moving or roaming.",
+                    }));
+                }
+                let prior_epoch = pre_vitals
+                    .pointer("/world/map_epoch")
+                    .and_then(Value::as_u64);
+                let resp = self
+                    .live_post_json(
+                        "/map/reset?keep_landmarks=1",
+                        Some(&json!({})),
+                        deadline,
+                        cancel,
+                    )
+                    .await?;
+                // N1: Require explicit ok=true from moused rather than manufacturing success.
+                if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let err = resp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("daemon did not confirm map reset");
+                    return Ok(json!({
+                        "ok": false,
+                        "source": "live",
+                        "error": err,
+                    }));
+                }
+                self.offered = None;
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
+                if let Some(ep) = prior_epoch {
+                    self.last_live_map_epoch = Some(ep.saturating_add(1));
+                }
+                let mut out = json!({
+                    "ok": true,
+                    "source": "live",
+                    "keep_landmarks": true,
+                });
+                if let Some(rev) = resp.get("revision").filter(|v| !v.is_null()) {
+                    out["revision"] = rev.clone();
+                }
+                if let Some(ep) = resp.get("map_epoch").filter(|v| !v.is_null()) {
+                    out["map_epoch"] = ep.clone();
+                }
+                if let Some(unc) = resp.get("pose_uncertain").and_then(Value::as_bool) {
+                    out["pose_uncertain"] = json!(unc);
+                } else {
+                    out["pose_uncertain"] = Value::Null;
+                }
+                Ok(out)
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => {
+                // B3: Keep the simulated rover at its true physical pose relative to room walls
+                // and retained keep-out pins, clear occupancy cells completely before rescanning,
+                // reset the trail to the current physical position, and advance the visual epoch.
+                self.offered = None;
+                sim.cells.fill(landmarks::UNKNOWN);
+                sim.trail = vec![sim.pose.position];
+                sim.frames.clear();
+                sim.inspection = Default::default();
+                sim.pose_uncertain = false;
+                sim.revision = sim.revision.saturating_add(1);
+                sim.scan();
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
+                Ok(json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "keep_landmarks": true,
+                    "revision": sim.revision,
+                    "pose": sim.pose,
+                    "pose_uncertain": false,
+                }))
+            }
+            _ => Err("inconsistent mouse workspace state".into()),
+        }
+    }
+
     async fn tool_stop(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<Value> {
         match &self.target {
             MouseTarget::Live { .. } => {
@@ -2595,6 +3050,12 @@ fn compact_hardware_identity(status: &Value, mount: CameraMount) -> Option<Value
             obj.insert("rear_depth".into(), json!("DFRobot VL53L7CX 8x8 ToF"));
         }
     }
+    if status["console"]["enabled"] == true {
+        obj.insert(
+            "console".into(),
+            json!("Waveshare RP2040 1.69\" Touch LCD + IMU"),
+        );
+    }
     if let Some(fw) = status["esp32"]["fw"].as_u64() {
         obj.insert("esp32_base_fw".into(), json!(fw));
     }
@@ -2745,6 +3206,138 @@ fn compact_host_telemetry(status: &Value) -> Option<Value> {
         }
         if !w.is_empty() {
             obj.insert("wifi".into(), Value::Object(w));
+        }
+    }
+    (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+const CONSOLE_VALID_MOODS: &[&str] = &[
+    "ready",
+    "happy",
+    "thinking",
+    "exploring",
+    "alert",
+    "drop",
+    "charging",
+    "low_batt",
+    "sleepy",
+    "petted",
+    "surprised",
+];
+const CONSOLE_VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu"];
+const CONSOLE_VALID_VOICES: &[&str] = &[
+    "squeak", "happy", "curious", "thinking", "whoa", "alert", "uh_oh", "sleepy", "charging",
+    "boot", "error", "tick",
+];
+const CONSOLE_VALID_SONGS: &[&str] = &["arp", "poly", "mod", "stop"];
+const MAX_COMPACT_CONSOLE_EVENTS: usize = 6;
+const MAX_COMPACT_TACTILE_OBSTACLES: usize = 12;
+
+fn compact_console_surface(v: Option<&Value>) -> Option<Value> {
+    let s = v?.as_object()?;
+    let surface = s.get("surface")?.as_str()?.trim();
+    if surface.is_empty() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("surface".into(), json!(surface));
+    if let Some(rms) = s.get("vib_rms_mg").and_then(Value::as_u64) {
+        out.insert("vib_rms_mg".into(), json!(rms));
+    }
+    if let Some(ema) = s
+        .get("vib_ema_mg")
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+    {
+        out.insert("vib_ema_mg".into(), json!(round1(ema)));
+    }
+    if let Some(active) = s.get("rough_active").and_then(Value::as_bool) {
+        out.insert("rough_active".into(), json!(active));
+    }
+    if let Some(trans) = s.get("rough_transitions").and_then(Value::as_u64) {
+        out.insert("rough_transitions".into(), json!(trans));
+    }
+    if let Some(age) = s.get("age_ms").and_then(Value::as_u64) {
+        out.insert("age_ms".into(), json!(age));
+    }
+    Some(Value::Object(out))
+}
+
+fn compact_console_event(ev: &Value) -> Option<Value> {
+    let obj = ev.as_object()?;
+    let kind = obj.get("kind")?.as_str()?;
+    let mut out = serde_json::Map::new();
+    if let Some(seq) = obj.get("seq").and_then(Value::as_u64) {
+        out.insert("seq".into(), json!(seq));
+    }
+    out.insert("kind".into(), json!(kind));
+    if let Some(detail) = obj.get("detail").and_then(Value::as_object) {
+        for key in [
+            "act",
+            "accepted",
+            "dir",
+            "mg",
+            "reflex_triggered",
+            "obstacle_marked",
+            "lift_event_id",
+            "was_moving",
+            "lift_latched",
+            "page",
+        ] {
+            if let Some(v) = detail.get(key).filter(|v| !v.is_null()) {
+                out.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn compact_console_telemetry(status: &Value) -> Option<Value> {
+    let c = status.get("console").and_then(Value::as_object)?;
+    let mut obj = serde_json::Map::new();
+    for key in [
+        "connected",
+        "session_ready",
+        "page",
+        "backlight_pct",
+        "imu_ok",
+        "lift_latched",
+        "lift_hold_active",
+        "lift_event_id",
+        "lift_count",
+        "bump_count",
+        "bump_reflex_count",
+    ] {
+        if let Some(v) = c.get(key).filter(|v| !v.is_null()) {
+            obj.insert(key.into(), v.clone());
+        }
+    }
+    let surface_src = c
+        .get("surface")
+        .filter(|v| v.is_object())
+        .or_else(|| status.pointer("/motion/surface").filter(|v| v.is_object()));
+    if let Some(surf) = compact_console_surface(surface_src) {
+        obj.insert("surface".into(), surf);
+    }
+    if let Some(ov) = c.get("override").and_then(Value::as_object) {
+        let mut cov = serde_json::Map::new();
+        for key in ["mood", "pill", "txt", "gaze", "source", "expires_in_s"] {
+            if let Some(v) = ov.get(key).filter(|v| !v.is_null()) {
+                cov.insert(key.into(), v.clone());
+            }
+        }
+        if !cov.is_empty() {
+            obj.insert("override".into(), Value::Object(cov));
+        }
+    }
+    if let Some(events) = c.get("recent_events").and_then(Value::as_array) {
+        let compact: Vec<Value> = events
+            .iter()
+            .take(MAX_COMPACT_CONSOLE_EVENTS)
+            .filter_map(compact_console_event)
+            .collect();
+        if !compact.is_empty() {
+            obj.insert("recent_events".into(), Value::Array(compact));
         }
     }
     (!obj.is_empty()).then_some(Value::Object(obj))
@@ -3051,9 +3644,7 @@ fn compact_rear_terrain_telemetry(rear: &Value) -> Value {
 }
 
 fn encoded_vitals_tool_message_bytes(out: &Value) -> usize {
-    let content = serde_json::to_string(out).unwrap_or_default();
-    let msg = json!({"role": "tool", "tool_name": "get_vitals", "content": content});
-    serde_json::to_string(&msg).map_or(usize::MAX, |s| s.len())
+    playtime_engine::tool_message_encoded_size("get_vitals", out) as usize
 }
 
 fn fit_vitals_to_budget(out: &mut Value) {
@@ -3078,7 +3669,7 @@ fn fit_vitals_to_budget(out: &mut Value) {
     {
         return;
     }
-    // 2. Trim older recent_steps history before touching live sensor grids.
+    // 2. N3: Trim older recent_steps history FIRST so recent pet/bump/lift console events survive.
     for keep in [3usize, 1, 0] {
         if let Some(arr) = root.get_mut("recent_steps").and_then(Value::as_array_mut)
             && arr.len() > keep
@@ -3094,6 +3685,27 @@ fn fit_vitals_to_budget(out: &mut Value) {
         {
             return;
         }
+    }
+    // 2b. Trim console override / older event tail only after older steps are gone, keeping
+    //     up to 2 newest console events as long as possible.
+    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut) {
+        console.remove("override");
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
+    }
+    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut)
+        && let Some(arr) = console
+            .get_mut("recent_events")
+            .and_then(Value::as_array_mut)
+        && arr.len() > 2
+    {
+        arr.truncate(2);
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
     }
     // 3. Drop static mount geometry dicts (calibration label remains).
     for section in ["front_depth", "rear_depth"] {
@@ -3237,6 +3849,67 @@ fn compact_world_summary(world: &Value) -> Value {
         fusion.remove("drop_points_body_m");
         fusion.remove("rear_low_points_body_m");
         fusion.remove("rear_drop_points_body_m");
+    }
+    if let Some(arr) = compact_world
+        .get("tactile_obstacles")
+        .and_then(Value::as_array)
+    {
+        // N3: Rank tactile obstacles newest/freshest first before applying the 12-item cap so
+        // the most recent impacts survive when more than 12 obstacles exist.
+        let mut parsed: Vec<((u64, u64, u64), Value)> = arr
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let id = obj.get("id")?.as_u64()?;
+                let x_m = obj.get("x_m")?.as_f64().filter(|v| v.is_finite())?;
+                let y_m = obj.get("y_m")?.as_f64().filter(|v| v.is_finite())?;
+                let radius_m = obj
+                    .get("radius_m")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.08);
+                let exp = obj
+                    .get("expires_mono_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let created = obj
+                    .get("created_mono_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Some((
+                    (exp, created, id),
+                    json!({
+                        "id": id,
+                        "x_m": round2(x_m),
+                        "y_m": round2(y_m),
+                        "radius_m": round2(radius_m),
+                        "dir": obj.get("dir").and_then(Value::as_str).unwrap_or("bump"),
+                        "peak_mg": obj.get("peak_mg").and_then(Value::as_u64).unwrap_or(0),
+                        "hits": obj.get("hits").and_then(Value::as_u64).unwrap_or(1),
+                    }),
+                ))
+            })
+            .collect();
+        parsed.sort_by(|a, b| b.0.cmp(&a.0));
+        let total = parsed.len();
+        let trimmed: Vec<Value> = parsed
+            .into_iter()
+            .take(MAX_COMPACT_TACTILE_OBSTACLES)
+            .map(|(_, v)| v)
+            .collect();
+        if let Some(w_obj) = compact_world.as_object_mut() {
+            if trimmed.is_empty() {
+                w_obj.remove("tactile_obstacles");
+            } else {
+                w_obj.insert("tactile_obstacles".into(), Value::Array(trimmed));
+                if total > MAX_COMPACT_TACTILE_OBSTACLES {
+                    w_obj.insert(
+                        "more_tactile_obstacles".into(),
+                        json!(total - MAX_COMPACT_TACTILE_OBSTACLES),
+                    );
+                }
+            }
+        }
     }
     compact_world
 }
@@ -4167,5 +4840,335 @@ mod tests {
         assert_eq!(rear_unavail["ok"], false);
         assert_eq!(rear_unavail["reason"], "no rear ToF frames received yet");
         assert!(rear_unavail.get("raw_mm").is_none());
+    }
+
+    #[tokio::test]
+    async fn sim_reset_preserves_physical_pose_camera_and_keepouts_and_console_ttl_expires() {
+        // B3 + N2 + N5: Simulated reset_map keeps physical pose, camera image invariance,
+        // and rear keep-out vetoes, clears pre-reset visual sightlines, and simulated console
+        // overrides expire on TTL and surface through get_vitals.
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-sim-reset-console-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("mouse-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+
+        // 1. Pivot 90 deg, capture camera before reset, pin keep-out 40 cm behind rover.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "pivot", "angle_deg": 90.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::ToolWithImages {
+            result: look_before,
+            images: imgs_before,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected look image");
+        };
+        let v1_id = look_before["view_id"].as_str().unwrap().to_owned();
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "record_landmark".into(),
+                    arguments: json!({
+                        "name": "rear_box",
+                        "dx_m": -0.40,
+                        "dy_m": 0.0,
+                        "radius_m": 0.12,
+                        "low_obstacle": true
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(rev_before) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "reverse", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool");
+        };
+        assert_eq!(rev_before["reason"], "obstacle_veto");
+
+        // 2. Mark pose_uncertain, call reset_map -> physical pose, camera, and rear keep-out veto
+        //    must stay invariant while pre-reset views drop from space.recent_views!
+        ws.sim.as_mut().unwrap().pose_uncertain = true;
+        let Outcome::Tool(reset_res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "reset_map".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected reset_map tool");
+        };
+        assert_eq!(reset_res["ok"], true);
+        assert_eq!(reset_res["pose_uncertain"], false);
+
+        let Outcome::Tool(rev_after) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "reverse", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected reverse after reset");
+        };
+        assert_eq!(
+            rev_after["reason"], "obstacle_veto",
+            "B3: reverse into retained keep-out must still veto after simulated reset_map"
+        );
+
+        let Outcome::ToolWithImages {
+            images: imgs_after, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected post-reset look");
+        };
+        assert_eq!(
+            imgs_before[0].sha256, imgs_after[0].sha256,
+            "B3: simulated camera image must be invariant across reset_map"
+        );
+
+        // N2: Recalling pre-reset view marks historical_map_frame=true; space.recent_views only
+        //     shows post-reset epoch views (not v1).
+        let Outcome::ToolWithImages {
+            result: recalled, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "recall_view".into(),
+                    arguments: json!({"view_id": v1_id}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected recalled view");
+        };
+        assert_eq!(recalled["historical_map_frame"], true);
+        let Outcome::ToolWithImages {
+            result: map_after, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_map_image".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected map image");
+        };
+        let recent_ids: Vec<&str> = map_after["space"]["recent_views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["view_id"].as_str())
+            .collect();
+        assert!(
+            !recent_ids.contains(&v1_id.as_str()),
+            "N2: pre-reset view {v1_id} must not appear in current space.recent_views: {recent_ids:?}"
+        );
+
+        // N5: Simulated console override TTL expiry, persistent ttl_s=0, partial update, & vitals.
+        let Outcome::Tool(c1) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"mood": "happy", "pill": "hi", "ttl_s": 0.02}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c1["override"]["pill"], "HI");
+        let Outcome::Tool(v_active) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(v_active["console"]["override"]["mood"], "happy");
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let Outcome::Tool(c_after_exp) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"bl": 60}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert!(
+            c_after_exp.get("override").is_none(),
+            "N5: expired simulated override must disappear on subsequent set_console: {c_after_exp}"
+        );
+        let Outcome::Tool(v_exp) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert!(
+            v_exp["console"].get("override").is_none(),
+            "N5: expired simulated override must disappear in get_vitals"
+        );
+
+        // Persistent ttl_s=0 override survives partial updates until clear=true.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"mood": "thinking", "ttl_s": 0.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(c_part) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"thought": "Still thinking", "ttl_s": 0.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c_part["override"]["mood"], "thinking");
+        assert_eq!(c_part["override"]["txt"], "Still thinking");
+
+        let Outcome::Tool(c_clear) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"clear": true}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c_clear["cleared"], true);
+        assert!(c_clear.get("override").is_none());
+
+        // N3: fit_vitals_to_budget trims older recent_steps before dropping console recent_events!
+        let raw_f = [[300u16; 8]; 8];
+        let raw_r = [[250u16; 8]; 8];
+        let mut big = json!({
+            "ok": true,
+            "recent_steps": (1..=6).map(|i| json!({
+                "step_id": i,
+                "move_spec": format!("waypoint:+0.{i}0,+0.25"),
+                "stop_reason": "target_reached",
+                "travel_cm": 25.0,
+                "start_pose": {"x_m": 0.1, "y_m": 0.2, "heading_deg": 0.0},
+                "end_pose": {"x_m": 0.3, "y_m": 0.4, "heading_deg": 10.0},
+                "veto_detail": "x".repeat(950)
+            })).collect::<Vec<_>>(),
+            "console": {
+                "connected": true,
+                "lift_latched": false,
+                "recent_events": [
+                    {"seq": 2, "kind": "action", "act": "pet", "accepted": true},
+                    {"seq": 1, "kind": "bump", "dir": "front", "mg": 520}
+                ]
+            },
+            "front_terrain": {"ok": true, "raw_mm": raw_f},
+            "rear_terrain": {"ok": true, "raw_mm": raw_r}
+        });
+        assert!(encoded_vitals_tool_message_bytes(&big) > MAX_VITALS_TOOL_MSG_BYTES);
+        fit_vitals_to_budget(&mut big);
+        assert!(encoded_vitals_tool_message_bytes(&big) <= MAX_VITALS_TOOL_MSG_BYTES);
+        assert_eq!(
+            big["console"]["recent_events"][0]["act"], "pet",
+            "N3: recent pet/bump events must survive when trimming older recent_steps frees budget"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

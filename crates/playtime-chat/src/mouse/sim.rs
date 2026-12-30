@@ -362,6 +362,9 @@ impl SimState {
             landmarks: self.pins.clone(),
             tracked_low_obstacles: Vec::new(),
             invalid_tracked_low_obstacles: 0,
+            tactile_obstacles: Vec::new(),
+            pose_uncertain: self.pose_uncertain,
+            pose_uncertain_reason: self.pose_uncertain.then(|| "console_lift".to_owned()),
         }
     }
     pub(super) fn pivot(&mut self, deg: f64) -> Value {

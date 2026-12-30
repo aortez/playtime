@@ -1,6 +1,6 @@
 //! Spatial tools for the Mouse profile. Candidates belong to the snapshot presented to the model.
 use super::*;
-use landmarks::{FREE, OCCUPIED, TrackedLowObstacle, UNKNOWN, Viewpoint};
+use landmarks::{FREE, OCCUPIED, TactileObstacle, TrackedLowObstacle, UNKNOWN, Viewpoint};
 use serde::{Deserialize, Serialize};
 
 pub(super) const CLEARANCE: f64 = 0.145 + 0.022;
@@ -66,6 +66,12 @@ struct PiMap {
     landmarks: Vec<PiPin>,
     #[serde(default)]
     tracked_low_obstacles: Vec<Value>,
+    #[serde(default)]
+    tactile_obstacles: Vec<Value>,
+    #[serde(default)]
+    pose_uncertain: bool,
+    #[serde(default)]
+    pose_uncertain_reason: Option<String>,
 }
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     let mut out = String::new();
@@ -114,6 +120,43 @@ fn parse_pi_tracked_low(v: &Value) -> Option<TrackedLowObstacle> {
         z_m,
         radius_m: radius_m.clamp(0.03, 2.0),
         state: truncate_utf8_bytes(state_raw, 32),
+        hits,
+    })
+}
+fn parse_pi_tactile_obstacle(v: &Value) -> Option<TactileObstacle> {
+    let obj = v.as_object()?;
+    let id = obj.get("id")?.as_u64()?;
+    let x_m = obj.get("x_m")?.as_f64()?;
+    let y_m = obj.get("y_m")?.as_f64()?;
+    let radius_m = match obj.get("radius_m") {
+        None => 0.08,
+        Some(v) => v.as_f64()?,
+    };
+    let dir_raw = match obj.get("dir") {
+        None => "bump",
+        Some(v) => v.as_str()?,
+    };
+    let peak_mg = obj
+        .get("peak_mg")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u64::from(u16::MAX)) as u16;
+    let hits = obj
+        .get("hits")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .min(u64::from(u32::MAX)) as u32;
+    let pos = Point::new(x_m, y_m);
+    if !pos.finite() || x_m.abs() > 100.0 || y_m.abs() > 100.0 || !radius_m.is_finite() {
+        return None;
+    }
+    let dir = truncate_utf8_bytes(dir_raw.trim(), 24);
+    Some(TactileObstacle {
+        id,
+        position: pos,
+        radius_m: radius_m.clamp(0.03, 1.0),
+        dir: if dir.is_empty() { "bump".into() } else { dir },
+        peak_mg,
         hits,
     })
 }
@@ -178,6 +221,17 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
             invalid_tracked_low_obstacles += 1;
         }
     }
+    let mut tactile_obstacles = Vec::new();
+    for raw in m.tactile_obstacles.iter().take(64) {
+        if let Some(obs) = parse_pi_tactile_obstacle(raw) {
+            tactile_obstacles.push(obs);
+        }
+    }
+    let pose_uncertain_reason = m
+        .pose_uncertain_reason
+        .as_deref()
+        .map(|s| truncate_utf8_bytes(s.trim(), 48))
+        .filter(|s| !s.is_empty());
     let map = SpatialMap {
         revision: m.revision,
         pose: m.pose,
@@ -207,6 +261,9 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
             .collect(),
         tracked_low_obstacles,
         invalid_tracked_low_obstacles,
+        tactile_obstacles,
+        pose_uncertain: m.pose_uncertain,
+        pose_uncertain_reason,
         viewpoints: v
             .viewpoints
             .into_iter()
@@ -683,37 +740,47 @@ fn compact_space(m: &SpatialMap) -> Value {
     if m.invalid_tracked_low_obstacles > 0 {
         out["invalid_tracked_low_obstacles"] = json!(m.invalid_tracked_low_obstacles);
     }
+    if !m.tactile_obstacles.is_empty() {
+        let shown_tactile = m.tactile_obstacles.len().min(16);
+        out["tactile_obstacles"] = json!(&m.tactile_obstacles[..shown_tactile]);
+        if m.tactile_obstacles.len() > shown_tactile {
+            out["more_tactile_obstacles"] = json!(m.tactile_obstacles.len() - shown_tactile);
+        }
+    }
+    if m.pose_uncertain {
+        out["pose_uncertain"] = json!(true);
+        if let Some(reason) = &m.pose_uncertain_reason {
+            out["pose_uncertain_reason"] = json!(reason);
+        }
+    }
     out
 }
 
-/// Progressively shorten optional list tails so `get_map_image`'s structured JSON stays
-/// safely under the engine's per-call tool-result quota (including 2-tool batches at 8 KiB)
-/// without losing essential navigation fields (`revision`, `pose`, `viewpoints`, `fusion`).
-fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
-    let encoded_len = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
-    if encoded_len(result) <= max_bytes {
+/// Progressively shorten optional fields so `get_map_image`'s exact engine-charged
+/// multimodal message size (canonical escaped text + image metadata overhead) fits safely
+/// under the 2-tool 8 KiB quota without ever triggering `context_truncated`.
+fn fit_map_result_budget(result: &mut Value, images: &[ImageAttachment], max_bytes: u64) {
+    let charged = |v: &Value| {
+        playtime_engine::tool_message_with_images_text_bytes("get_map_image", v, images)
+    };
+    if charged(result) <= max_bytes {
         return;
     }
+    // 1. Trim older motion history and episodic logs first.
     for (parent_ptr, list_key, more_key) in [
-        (
-            "/space",
-            "tracked_low_obstacles",
-            "more_tracked_low_obstacles",
-        ),
-        ("", "experience", "experience_omitted"),
         ("/body", "recent_steps", "recent_steps_omitted"),
-        ("/space", "landmarks", "more_landmarks"),
+        ("", "experience", "experience_omitted"),
+        ("/space", "recent_views", "more_recent_views"),
     ] {
         loop {
-            if encoded_len(result) <= max_bytes {
+            if charged(result) <= max_bytes {
                 return;
             }
-            let parent = if parent_ptr.is_empty() {
+            let Some(parent) = (if parent_ptr.is_empty() {
                 Some(&mut *result)
             } else {
                 result.pointer_mut(parent_ptr)
-            };
-            let Some(parent) = parent else {
+            }) else {
                 break;
             };
             let Some(arr) = parent.get_mut(list_key).and_then(Value::as_array_mut) else {
@@ -727,11 +794,98 @@ fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
             parent[more_key] = json!(prev + 1);
         }
     }
-    if encoded_len(result) > max_bytes
-        && let Some(space) = result.get_mut("space").and_then(Value::as_object_mut)
-    {
-        space.remove("sectors_deg_min_m_masked");
+    // 2. Trim verbose non-safety body prose/panels before touching spatial obstacles.
+    for (ptr, key) in [
+        ("/body", "charging_estimate_note"),
+        ("/body", "bus_load_note"),
+        ("/body/front_depth", "read_hint"),
+        ("/body/rear_depth", "read_hint"),
+        ("/body/console", "override"),
+        ("/body", "host"),
+        ("/body", "acoustic"),
+        ("/body", "camera_profile"),
+        ("/body", "identity"),
+        ("/body", "last_step"),
+        ("/body", "last_roam"),
+        ("/body", "motion_since_last_check"),
+        ("/space", "sectors_deg_min_m_masked"),
+        ("/space", "trail_summary"),
+    ] {
+        if charged(result) <= max_bytes {
+            return;
+        }
+        if let Some(obj) = result.pointer_mut(ptr).and_then(Value::as_object_mut) {
+            obj.remove(key);
+        }
     }
+    // 3. Trim console event tails and obstacle/landmark lists while keeping newest/nearest items.
+    for (parent_ptr, list_key, more_key) in [
+        ("/body/console", "recent_events", "recent_events_omitted"),
+        (
+            "/space",
+            "tracked_low_obstacles",
+            "more_tracked_low_obstacles",
+        ),
+        ("/space", "tactile_obstacles", "more_tactile_obstacles"),
+        ("/space", "landmarks", "more_landmarks"),
+    ] {
+        loop {
+            if charged(result) <= max_bytes {
+                return;
+            }
+            let Some(parent) = result.pointer_mut(parent_ptr) else {
+                break;
+            };
+            let Some(arr) = parent.get_mut(list_key).and_then(Value::as_array_mut) else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            arr.pop();
+            let prev = parent.get(more_key).and_then(Value::as_u64).unwrap_or(0);
+            parent[more_key] = json!(prev + 1);
+        }
+    }
+    if charged(result) <= max_bytes {
+        return;
+    }
+    // 4. Final bounded fallback preserving essential navigation, fusion, lift, and uncertainty state.
+    let mut minimal_space = json!({
+        "revision": result["space"]["revision"],
+        "pose": result["space"]["pose"],
+        "viewpoints": result["space"]["viewpoints"],
+    });
+    if result["space"]["pose_uncertain"] == true {
+        minimal_space["pose_uncertain"] = json!(true);
+        if let Some(r) = result["space"]
+            .get("pose_uncertain_reason")
+            .filter(|v| !v.is_null())
+        {
+            minimal_space["pose_uncertain_reason"] = r.clone();
+        }
+    }
+    let mut minimal_body = json!({
+        "tether_state": result["body"]["tether_state"],
+        "motion_armed": result["body"]["motion_armed"],
+        "motion_mode": result["body"]["motion_mode"],
+        "forward_clearance_m": result["body"]["forward_clearance_m"],
+        "world": {
+            "fusion": result["body"]["world"]["fusion"],
+        }
+    });
+    for key in ["lift_latched", "lift_event_id", "lift_hold_active"] {
+        if let Some(v) = result["body"].get(key).filter(|v| !v.is_null()) {
+            minimal_body[key] = v.clone();
+        }
+    }
+    *result = json!({
+        "ok": true,
+        "image_sha256": result["image_sha256"],
+        "budget_compacted": true,
+        "body": minimal_body,
+        "space": minimal_space,
+    });
 }
 
 impl MouseWorkspace {
@@ -759,7 +913,21 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Outcome> {
-        let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        let mut body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        // N2: Detect external server map resets via increasing `world.map_epoch` so
+        // pre-reset visual sightlines and poses are excluded from the new map frame.
+        if let Some(ep) = body.pointer("/world/map_epoch").and_then(Value::as_u64) {
+            if self.last_live_map_epoch.is_some_and(|prev| ep > prev) {
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
+            }
+            self.last_live_map_epoch = Some(ep);
+        }
+        // B2: Avoid duplicating tactile obstacles in both `body.world` and `space`.
+        if let Some(world) = body.get_mut("world").and_then(Value::as_object_mut) {
+            world.remove("tactile_obstacles");
+            world.remove("more_tactile_obstacles");
+        }
         let mut map = self.get_scene(deadline, cancel.clone()).await?;
         map.sightings = self.views.map_sightlines(32);
         if self.sim.is_none() {
@@ -789,7 +957,7 @@ impl MouseWorkspace {
             }
         }
         let mut space = compact_space(&map);
-        let recent_views = self.views.list_recent(8);
+        let recent_views = self.views.list_recent_current_epoch(8);
         if !recent_views.is_empty() {
             space["recent_views"] = Value::Array(recent_views);
         }
@@ -847,13 +1015,16 @@ impl MouseWorkspace {
         })
         .await?;
         let png = png?;
-        let caption = if map.tracked_low_obstacles.is_empty() {
-            format!("Mouse map rev {rev}, forward up, red pins are keep-outs")
-        } else {
-            format!(
-                "Mouse map rev {rev}, forward up, red pins are keep-outs, amber T-badges are ToF low obstacles"
-            )
-        };
+        let mut caption = format!("Mouse map rev {rev}, forward up, red pins are keep-outs");
+        if !map.tracked_low_obstacles.is_empty() {
+            caption.push_str(", amber T-badges are ToF low obstacles");
+        }
+        if !map.tactile_obstacles.is_empty() {
+            caption.push_str(", magenta B-badges are tactile bumps");
+        }
+        if map.pose_uncertain {
+            caption.push_str(" [POSE UNCERTAIN]");
+        }
         let img = ImageAttachment::from_bytes(
             "image/png",
             &png,
@@ -872,13 +1043,11 @@ impl MouseWorkspace {
             "experience": self.recent,
             "purpose": {"mission": self.mission}
         });
-        fit_map_result_budget(&mut result, 7_600);
+        let images = vec![img];
+        fit_map_result_budget(&mut result, &images, 7_800);
         self.publish_scratch_bytes("latest_map.png", &png);
         self.publish_scratch_json("map_state.json", &result);
-        Ok(Outcome::ToolWithImages {
-            result,
-            images: vec![img],
-        })
+        Ok(Outcome::ToolWithImages { result, images })
     }
     pub(super) fn remember(&mut self, req: &ToolRequest, outcome: &Outcome) {
         if !matches!(
@@ -981,6 +1150,30 @@ impl MouseWorkspace {
                 json!({"ok":false,"vetoed":true,"reason":"tether_not_disconnected",
                 "tether_state":v["tether_state"],"charging_estimate":v["charging_estimate"]}),
             );
+        }
+        if v["lift_latched"] == true || v["console"]["lift_latched"] == true {
+            let mut resp = json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "lift_latched",
+                "note": "Motors locked after mid-motion lift. Set Mouse flat on the floor and have the operator tap STOP on the touchscreen or click Acknowledge Lift in Desktop.",
+            });
+            let lift_id = v
+                .get("lift_event_id")
+                .filter(|x| !x.is_null())
+                .or_else(|| v.pointer("/console/lift_event_id").filter(|x| !x.is_null()));
+            if let Some(id) = lift_id {
+                resp["lift_event_id"] = id.clone();
+            }
+            return Some(resp);
+        }
+        if v["lift_hold_active"] == true || v["console"]["lift_hold_active"] == true {
+            return Some(json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "lift_hold_active",
+                "note": "Mouse was lifted while idle. Wait ~2 s flat and stationary on the floor for the lift hold to clear.",
+            }));
         }
         if v["motion_armed"] != true {
             return Some(veto("motion_disabled"));

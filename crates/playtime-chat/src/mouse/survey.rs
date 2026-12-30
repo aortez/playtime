@@ -968,7 +968,7 @@ fn render_survey_depth_ring(
 }
 
 impl MouseWorkspace {
-    async fn execute_survey_pivot_delta(
+    pub(super) async fn execute_survey_pivot_delta(
         &mut self,
         delta_deg: f64,
         deadline: Instant,
@@ -978,16 +978,17 @@ impl MouseWorkspace {
         if legs.is_empty() {
             return Ok(None);
         }
-        // Re-verify safety gates before every pivot sequence.
-        let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
-        if let Some(v) = self.motion_veto(&pre_vitals) {
-            return Ok(Some(
-                v["reason"].as_str().unwrap_or("motion_vetoed").to_owned(),
-            ));
-        }
         for leg_deg in legs {
             if cancel.is_cancelled() || deadline <= Instant::now() {
                 return Ok(Some("cancelled_or_deadline".into()));
+            }
+            // Q2: Re-verify safety gates (including lift_latched/lift_hold_active) before EVERY
+            // individual pivot leg so a mid-turn lift vetoes the next leg with its exact reason.
+            let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+            if let Some(v) = self.motion_veto(&pre_vitals) {
+                return Ok(Some(
+                    v["reason"].as_str().unwrap_or("motion_vetoed").to_owned(),
+                ));
             }
             let step_res = if let Some(sim) = self.sim.as_mut() {
                 sim.pivot(leg_deg)

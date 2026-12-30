@@ -206,6 +206,58 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 return Some("set_display lines entries must be <= 20 characters".into());
             }
         }
+        "set_console" => {
+            let has_clear = arguments.get("clear").and_then(Value::as_bool) == Some(true);
+            let has_action = has_clear
+                || [
+                    "mood", "pill", "thought", "gaze", "page", "voice", "speak", "song", "bl",
+                    "vol",
+                ]
+                .iter()
+                .any(|k| arguments.contains_key(*k));
+            if !has_action {
+                return Some(
+                    "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, or clear=true"
+                        .into(),
+                );
+            }
+            let audio_triggers = ["voice", "speak", "song"]
+                .iter()
+                .filter(|k| arguments.contains_key(**k))
+                .count();
+            if audio_triggers > 1 {
+                return Some("set_console accepts at most one of voice, speak, or song".into());
+            }
+            for (field, max_len) in [("pill", 19usize), ("thought", 127), ("speak", 95)] {
+                if let Some(val) = arguments.get(field) {
+                    let Some(s) = val.as_str() else {
+                        return Some(format!("set_console {field} must be a string"));
+                    };
+                    let trimmed = s.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > max_len
+                        || !trimmed
+                            .chars()
+                            .all(|c| c.is_ascii() && !c.is_ascii_control())
+                    {
+                        return Some(format!(
+                            "set_console {field} must be 1..={max_len} printable ASCII characters"
+                        ));
+                    }
+                }
+            }
+            if let Some(gaze) = arguments.get("gaze") {
+                let Some(arr) = gaze.as_array().filter(|a| a.len() == 2) else {
+                    return Some("set_console gaze must be [gx, gy] in -100..=100".into());
+                };
+                if arr
+                    .iter()
+                    .any(|v| v.as_i64().is_none_or(|n| !(-100..=100).contains(&n)))
+                {
+                    return Some("set_console gaze entries must be integers in -100..=100".into());
+                }
+            }
+        }
         "spacewars_ui_wait" => {
             if !arguments.contains_key("screen")
                 && !arguments.contains_key("scenario")
@@ -1112,6 +1164,34 @@ mod tests {
             .is_none()
         );
         assert!(validate_call(&tools, "power_off", &json!({"reason":"bad\nline"})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"ttl_s":30})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"clear":false})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"clear":true})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"mood":"petted","pill":"THANKS!","thought":"That felt nice!","gaze":[20,-10],"voice":"happy","ttl_s":30})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"voice":"happy","speak":"hi"})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "set_console", &json!({"mood":"angry"})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"bl":5})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"pill":"   "})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"thought":"爱你"})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"speak":"hi 你好"})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"gaze":[120,0]})).is_some());
+        assert!(validate_call(&tools, "reset_map", &json!({})).is_none());
+        assert!(validate_call(&tools, "reset_map", &json!({"keep_landmarks":false})).is_some());
 
         let scratch_tools = playtime_protocol::scratchpad::scratchpad_tool_schemas();
         assert!(
