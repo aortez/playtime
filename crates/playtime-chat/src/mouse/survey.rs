@@ -564,15 +564,28 @@ fn pivot_legs(delta_deg: f64) -> Vec<f64> {
     vec![leg; count]
 }
 
-pub(super) fn parse_status_pose(status: &Value) -> MapPose {
-    let p = &status["world"]["pose"];
-    let x = p.get("x_m").and_then(Value::as_f64).unwrap_or(0.0);
-    let y = p.get("y_m").and_then(Value::as_f64).unwrap_or(0.0);
-    let heading = p.get("heading_deg").and_then(Value::as_f64).unwrap_or(0.0);
-    MapPose {
+pub(super) fn parse_status_pose_opt(status: &Value) -> Option<MapPose> {
+    let p = status.pointer("/world/pose")?.as_object()?;
+    let x = p
+        .get("x_m")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    let y = p
+        .get("y_m")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    let heading = p
+        .get("heading_deg")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())?;
+    Some(MapPose {
         position: Point::new(x, y),
         heading_deg: heading,
-    }
+    })
+}
+
+pub(super) fn parse_status_pose(status: &Value) -> MapPose {
+    parse_status_pose_opt(status).unwrap_or_default()
 }
 
 fn shortest_angle_delta_deg(from: f64, to: f64) -> f64 {
@@ -999,6 +1012,8 @@ impl MouseWorkspace {
                         "/step",
                         json!({"move": move_spec}),
                         false,
+                        None,
+                        false,
                         deadline,
                         cancel.clone(),
                     )
@@ -1160,6 +1175,13 @@ impl MouseWorkspace {
                 .collect()
         };
         let mut recorded_world_headings: Vec<f64> = Vec::with_capacity(stops_requested);
+        // Never block survey supervision on an optional map fetch or console HTTP POST:
+        // reuse the latest cached scene for the current map epoch and dispatch latest-frame-only.
+        let mut survey_scene = if self.console_canvas_ready() {
+            self.cached_scene()
+        } else {
+            None
+        };
         if self.oled_supported {
             let fb = super::oled_viz::render_survey_compass_oled(
                 &planned_world_headings,
@@ -1171,6 +1193,19 @@ impl MouseWorkspace {
                 None,
             );
             self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+        }
+        if self.console_canvas_ready() {
+            let frame = super::console_viz::render_survey_console(
+                survey_scene.as_ref(),
+                &planned_world_headings,
+                &recorded_world_headings,
+                start_pose.heading_deg,
+                is_sector,
+                "STARTING",
+                None,
+                None,
+            );
+            self.queue_console_canvas_activity(&frame, true, 30.0);
         }
 
         for idx in 0..stops_requested {
@@ -1262,14 +1297,13 @@ impl MouseWorkspace {
             let excursion_m = start_pose.position.distance(stop.pose.position);
             max_excursion_m = max_excursion_m.max(excursion_m);
             recorded_world_headings.push(stop.pose.heading_deg);
+            let rel_now = shortest_angle_delta_deg(start_pose.heading_deg, stop.pose.heading_deg);
+            let low_cm = stop
+                .depth
+                .as_ref()
+                .and_then(|d| d.nearest_low_mm)
+                .map(|mm| (mm + 5) / 10);
             if self.oled_supported {
-                let rel_now =
-                    shortest_angle_delta_deg(start_pose.heading_deg, stop.pose.heading_deg);
-                let low_cm = stop
-                    .depth
-                    .as_ref()
-                    .and_then(|d| d.nearest_low_mm)
-                    .map(|mm| (mm + 5) / 10);
                 let hdg_str = format!("HDG {:+.0}°", rel_now);
                 let fb = super::oled_viz::render_survey_compass_oled(
                     &planned_world_headings,
@@ -1281,6 +1315,23 @@ impl MouseWorkspace {
                     low_cm,
                 );
                 self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            }
+            if self.console_canvas_ready() {
+                if let Some(ref mut s) = survey_scene {
+                    s.pose = stop.pose;
+                }
+                let hdg_ascii = format!("HDG {:+.0}", rel_now);
+                let frame = super::console_viz::render_survey_console(
+                    survey_scene.as_ref(),
+                    &planned_world_headings,
+                    &recorded_world_headings,
+                    stop.pose.heading_deg,
+                    is_sector,
+                    &hdg_ascii,
+                    stop.forward_clearance_m,
+                    low_cm,
+                );
+                self.queue_console_canvas_activity(&frame, true, 30.0);
             }
             captured.push(stop);
 
@@ -1323,30 +1374,75 @@ impl MouseWorkspace {
             }
         }
 
-        let end_pose = match (&self.target, &self.sim) {
-            (MouseTarget::Live { .. }, _) => self
-                .live_get_json("/status", deadline, cancel.clone())
-                .await
-                .map(|s| parse_status_pose(&s))
-                .unwrap_or_else(|_| captured.last().map_or(start_pose, |s| s.pose)),
-            (MouseTarget::Simulated(_), Some(sim)) => sim.pose,
-            _ => start_pose,
+        // Obtain final heading and forward clearance from the SAME status observation so
+        // post-return heading is never paired with a previous stop's stale clearance.
+        let (end_pose, end_clearance_m) = match (&self.target, &self.sim) {
+            (MouseTarget::Live { .. }, _) => {
+                match self
+                    .live_get_json("/status", deadline, cancel.clone())
+                    .await
+                {
+                    Ok(s) => (
+                        parse_status_pose(&s),
+                        s["motion"]["lidar"]["forward_clearance_m"]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v > 0.0),
+                    ),
+                    Err(_) => (
+                        captured.last().map_or(start_pose, |s| s.pose),
+                        if !returned_to_start {
+                            captured.last().and_then(|s| s.forward_clearance_m)
+                        } else {
+                            None
+                        },
+                    ),
+                }
+            }
+            (MouseTarget::Simulated(_), Some(sim)) => (sim.pose, Some(sim.forward_clearance_m)),
+            _ => (start_pose, None),
         };
-        if self.oled_supported && !captured.is_empty() {
-            let fb = super::oled_viz::render_survey_compass_oled(
-                &planned_world_headings,
-                &recorded_world_headings,
-                end_pose.heading_deg,
-                is_sector,
-                if aborted_reason.is_some() {
-                    "STOPPED"
-                } else {
-                    "COMPLETE"
-                },
-                captured.last().and_then(|s| s.forward_clearance_m),
-                None,
-            );
-            self.push_oled_bitmap(&fb, deadline, cancel).await;
+        if !captured.is_empty() {
+            let final_status = if aborted_reason.is_some() {
+                "STOPPED"
+            } else {
+                "COMPLETE"
+            };
+            let final_low_cm = if !returned_to_start {
+                captured
+                    .last()
+                    .and_then(|s| s.depth.as_ref().and_then(|d| d.nearest_low_mm))
+                    .map(|mm| (mm + 5) / 10)
+            } else {
+                None
+            };
+            if self.oled_supported {
+                let fb = super::oled_viz::render_survey_compass_oled(
+                    &planned_world_headings,
+                    &recorded_world_headings,
+                    end_pose.heading_deg,
+                    is_sector,
+                    final_status,
+                    end_clearance_m,
+                    final_low_cm,
+                );
+                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+            }
+            if self.console_canvas_ready() {
+                if let Some(ref mut s) = survey_scene {
+                    s.pose = end_pose;
+                }
+                let frame = super::console_viz::render_survey_console(
+                    survey_scene.as_ref(),
+                    &planned_world_headings,
+                    &recorded_world_headings,
+                    end_pose.heading_deg,
+                    is_sector,
+                    final_status,
+                    end_clearance_m,
+                    final_low_cm,
+                );
+                self.queue_console_canvas_activity(&frame, true, 30.0);
+            }
         }
         let net_drift_m = start_pose.position.distance(end_pose.position);
         max_excursion_m = max_excursion_m.max(net_drift_m);

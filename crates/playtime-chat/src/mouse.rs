@@ -5,6 +5,7 @@
 
 // draw and landmarks are the portable Mouse renderer, versioned here so a
 // standalone Playtime checkout can run the offline missions. See docs/mouse.md.
+mod console_viz;
 mod contact;
 #[cfg(test)]
 mod contract_tests;
@@ -129,7 +130,127 @@ struct SimState {
     console_vol: u8,
     console_override: Option<Value>,
     console_override_expires_at: Option<Instant>,
+    console_canvas: Option<Value>,
+    console_canvas_expires_at: Option<Instant>,
+    console_next_canvas_id: u32,
 }
+
+impl SimState {
+    fn expire_console(&mut self, now: Instant) {
+        if self
+            .console_override_expires_at
+            .is_some_and(|exp| now >= exp)
+        {
+            self.console_override = None;
+            self.console_override_expires_at = None;
+        }
+        if self.console_canvas_expires_at.is_some_and(|exp| now >= exp) {
+            self.console_canvas = None;
+            self.console_canvas_expires_at = None;
+            if self.console_page == "canvas" {
+                self.console_page = "face".into();
+            }
+        }
+    }
+
+    fn effective_console_view(&self, now: Instant) -> (String, Option<Value>, Option<Value>) {
+        let active_override = self.console_override.as_ref().and_then(|ov| {
+            if self
+                .console_override_expires_at
+                .is_some_and(|exp| now >= exp)
+            {
+                None
+            } else {
+                let mut ov = ov.clone();
+                if let Some(exp) = self.console_override_expires_at
+                    && let Some(obj) = ov.as_object_mut()
+                {
+                    let rem = exp.saturating_duration_since(now).as_secs_f64();
+                    obj.insert("expires_in_s".into(), json!(round1(rem)));
+                }
+                Some(ov)
+            }
+        });
+        let canvas_expired = self.console_canvas_expires_at.is_some_and(|exp| now >= exp);
+        let active_canvas = self.console_canvas.as_ref().and_then(|cv| {
+            if canvas_expired {
+                None
+            } else {
+                let mut cv = cv.clone();
+                if let Some(exp) = self.console_canvas_expires_at
+                    && let Some(obj) = cv.as_object_mut()
+                {
+                    let rem = exp.saturating_duration_since(now).as_secs_f64();
+                    obj.insert("expires_in_s".into(), json!(round1(rem)));
+                }
+                Some(cv)
+            }
+        });
+        let eff_page = if canvas_expired && self.console_page == "canvas" {
+            "face".to_owned()
+        } else {
+            self.console_page.clone()
+        };
+        (eff_page, active_override, active_canvas)
+    }
+
+    fn apply_console_page(&mut self, page: &str) {
+        self.console_page = page.to_owned();
+        if page != "canvas"
+            && let Some(obj) = self.console_canvas.as_mut().and_then(Value::as_object_mut)
+        {
+            obj.insert("show".into(), json!(false));
+        }
+    }
+}
+
+enum ConsoleActivityJob {
+    Frame {
+        payload: Value,
+    },
+    RoamRefresh {
+        title: String,
+        subtitle: String,
+        ttl_s: f64,
+    },
+}
+
+struct ConsoleActivitySlot {
+    latest: std::sync::Mutex<Option<ConsoleActivityJob>>,
+    notify: tokio::sync::Notify,
+}
+
+struct ConsoleActivityWorker {
+    slot: Arc<ConsoleActivitySlot>,
+    cancel: CancellationToken,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl ConsoleActivityWorker {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(ConsoleActivitySlot {
+                latest: std::sync::Mutex::new(None),
+                notify: tokio::sync::Notify::new(),
+            }),
+            cancel: CancellationToken::new(),
+            task: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for ConsoleActivityWorker {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Ok(mut g) = self.task.lock()
+            && let Some(handle) = g.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+type CachedSceneCell = Arc<std::sync::Mutex<Option<(Option<u64>, SpatialMap)>>>;
 
 pub struct MouseWorkspace {
     target: MouseTarget,
@@ -142,8 +263,13 @@ pub struct MouseWorkspace {
     scratchpad_enabled: bool,
     oled_supported: bool,
     console_supported: bool,
+    console_canvas_supported: std::sync::atomic::AtomicBool,
     motion_dispatched: bool,
     last_live_map_epoch: Option<u64>,
+    last_map_epoch_seen: Arc<std::sync::Mutex<Option<u64>>>,
+    last_scene: CachedSceneCell,
+    last_live_pose: Arc<std::sync::Mutex<Option<MapPose>>>,
+    console_activity: ConsoleActivityWorker,
     mission: String,
     recent: std::collections::VecDeque<Value>,
     views: views::ViewStore,
@@ -214,6 +340,9 @@ impl MouseWorkspace {
                     console_vol: 70,
                     console_override: None,
                     console_override_expires_at: None,
+                    console_canvas: None,
+                    console_canvas_expires_at: None,
+                    console_next_canvas_id: 1,
                 };
                 state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
@@ -232,8 +361,13 @@ impl MouseWorkspace {
             scratchpad_enabled: false,
             oled_supported: false,
             console_supported: false,
+            console_canvas_supported: std::sync::atomic::AtomicBool::new(false),
             motion_dispatched: false,
             last_live_map_epoch: None,
+            last_map_epoch_seen: Arc::new(std::sync::Mutex::new(None)),
+            last_scene: Arc::new(std::sync::Mutex::new(None)),
+            last_live_pose: Arc::new(std::sync::Mutex::new(None)),
+            console_activity: ConsoleActivityWorker::new(),
             mission: String::new(),
             recent,
             views,
@@ -338,6 +472,38 @@ impl MouseWorkspace {
         }
     }
 
+    fn update_console_capabilities(&self, status: &Value) {
+        if let Some(capable) = status["console"]["canvas_capable"].as_bool() {
+            self.console_canvas_supported
+                .store(capable, std::sync::atomic::Ordering::Relaxed);
+        } else if status
+            .get("console")
+            .is_some_and(|c| c.is_null() || c["enabled"] == false || c["connected"] == false)
+        {
+            self.console_canvas_supported
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn record_status_world_frame(&self, status: &Value) {
+        let pose = survey::parse_status_pose_opt(status);
+        if let Ok(mut g) = self.last_live_pose.lock() {
+            *g = pose;
+        }
+        if let Some(ep) = status.pointer("/world/map_epoch").and_then(Value::as_u64) {
+            let changed = if let Ok(mut eg) = self.last_map_epoch_seen.lock() {
+                let c = eg.is_some_and(|prev| prev != ep);
+                *eg = Some(ep);
+                c
+            } else {
+                false
+            };
+            if changed && let Ok(mut sg) = self.last_scene.lock() {
+                *sg = None;
+            }
+        }
+    }
+
     async fn check_ready(&mut self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
         match &self.target {
             MouseTarget::Live { .. } => {
@@ -350,6 +516,8 @@ impl MouseWorkspace {
                 if status["console"]["enabled"] == true {
                     self.console_supported = true;
                 }
+                self.update_console_capabilities(&status);
+                self.record_status_world_frame(&status);
                 if is_standby_status(&status) {
                     // Best-effort wake when moused entered idle USB standby, then wait
                     // briefly for LiDAR/ToF/camera streams to resume before Turn 1 tools run.
@@ -377,6 +545,11 @@ impl MouseWorkspace {
                         else {
                             continue;
                         };
+                        if cur["console"]["enabled"] == true {
+                            self.console_supported = true;
+                        }
+                        self.update_console_capabilities(&cur);
+                        self.record_status_world_frame(&cur);
                         let lidar_ready = cur["motion"]["lidar"]["forward_clearance_m"].is_number();
                         if !is_standby_status(&cur) && lidar_ready {
                             if !has_front_depth {
@@ -674,6 +847,8 @@ impl MouseWorkspace {
                 if let Some(acoustic) = compact_acoustic_telemetry(&status) {
                     out["acoustic"] = acoustic;
                 }
+                self.update_console_capabilities(&status);
+                self.record_status_world_frame(&status);
                 if let Some(console) = compact_console_telemetry(&status) {
                     out["console"] = console;
                 }
@@ -809,33 +984,21 @@ impl MouseWorkspace {
                     "discharging"
                 };
                 let now = Instant::now();
-                let active_override = sim.console_override.as_ref().and_then(|ov| {
-                    if sim
-                        .console_override_expires_at
-                        .is_some_and(|exp| now >= exp)
-                    {
-                        None
-                    } else {
-                        let mut ov = ov.clone();
-                        if let Some(exp) = sim.console_override_expires_at
-                            && let Some(obj) = ov.as_object_mut()
-                        {
-                            let rem = exp.saturating_duration_since(now).as_secs_f64();
-                            obj.insert("expires_in_s".into(), json!(round1(rem)));
-                        }
-                        Some(ov)
-                    }
-                });
+                let (eff_page, active_override, active_canvas) = sim.effective_console_view(now);
                 let mut sim_console = json!({
                     "connected": true,
                     "session_ready": true,
-                    "page": sim.console_page,
+                    "canvas_capable": true,
+                    "page": eff_page,
                     "backlight_pct": sim.console_bl,
                     "lift_latched": false,
                     "lift_hold_active": false,
                 });
                 if let Some(ov) = active_override {
                     sim_console["override"] = ov;
+                }
+                if let Some(cv) = active_canvas {
+                    sim_console["canvas"] = cv;
                 }
                 let mut out = json!({
                     "ok": true,
@@ -1846,8 +2009,16 @@ impl MouseWorkspace {
             }
             return Ok(sim.follow(&[sim.pose.world(args["distance_m"].as_f64().unwrap(), 0.)]));
         }
-        self.dispatch_motion("/step", json!({"move":move_spec}), false, deadline, cancel)
-            .await
+        self.dispatch_motion(
+            "/step",
+            json!({"move":move_spec}),
+            false,
+            self.cached_live_pose(),
+            false,
+            deadline,
+            cancel,
+        )
+        .await
     }
 
     async fn push_oled_activity(
@@ -1871,6 +2042,201 @@ impl MouseWorkspace {
         let _ = self
             .live_post_json("/oled", Some(&payload), short_deadline, cancel)
             .await;
+    }
+
+    fn console_canvas_ready(&self) -> bool {
+        matches!(self.target, MouseTarget::Live { .. })
+            && self
+                .console_canvas_supported
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn ensure_console_activity_worker(&self) {
+        let MouseTarget::Live { base_url } = &self.target else {
+            return;
+        };
+        let Some(client) = self.http.clone() else {
+            return;
+        };
+        let Ok(mut guard) = self.console_activity.task.lock() else {
+            return;
+        };
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let slot = Arc::clone(&self.console_activity.slot);
+        let cancel = self.console_activity.cancel.clone();
+        let base_url = base_url.clone();
+        let last_scene = Arc::clone(&self.last_scene);
+        let last_live_pose = Arc::clone(&self.last_live_pose);
+        let last_epoch = Arc::clone(&self.last_map_epoch_seen);
+
+        let handle = rt.spawn(async move {
+            loop {
+                let job = {
+                    let mut g = match slot.latest.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    g.take()
+                };
+                let Some(job) = job else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = slot.notify.notified() => continue,
+                    }
+                };
+                let payload = match job {
+                    ConsoleActivityJob::Frame { payload } => payload,
+                    ConsoleActivityJob::RoamRefresh {
+                        title,
+                        subtitle,
+                        ttl_s,
+                    } => {
+                        let refreshed = async {
+                            let m_resp = client
+                                .get(format!("{base_url}/map?cells=1"))
+                                .timeout(Duration::from_millis(400))
+                                .send()
+                                .await
+                                .ok()?;
+                            if !m_resp.status().is_success() {
+                                return None;
+                            }
+                            let m_val: Value = m_resp.json().await.ok()?;
+                            let v_resp = client
+                                .get(format!("{base_url}/viewpoints"))
+                                .timeout(Duration::from_millis(400))
+                                .send()
+                                .await
+                                .ok()?;
+                            if !v_resp.status().is_success() {
+                                return None;
+                            }
+                            let v_val: Value = v_resp.json().await.ok()?;
+                            spatial::parse_pi_map_values(m_val, v_val).ok()
+                        };
+                        let fresh_scene = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            s = refreshed => s,
+                        };
+                        let scene = if let Some(s) = fresh_scene {
+                            let ep = last_epoch.lock().ok().and_then(|g| *g);
+                            if let Ok(mut g) = last_scene.lock() {
+                                *g = Some((ep, s.clone()));
+                            }
+                            if let Ok(mut pg) = last_live_pose.lock() {
+                                *pg = Some(s.pose);
+                            }
+                            Some(s)
+                        } else {
+                            last_scene
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+                        };
+                        let pose = scene
+                            .as_ref()
+                            .map(|s| s.pose)
+                            .or_else(|| last_live_pose.lock().ok().and_then(|g| *g));
+                        let frame = console_viz::render_nav_map_console(
+                            scene.as_ref(),
+                            pose,
+                            &[],
+                            0,
+                            0.0,
+                            false,
+                            &title,
+                            &subtitle,
+                        );
+                        frame.to_console_payload(true, ttl_s, "activity")
+                    }
+                };
+                let url = format!("{base_url}/console");
+                let post_fut = client
+                    .post(&url)
+                    .json(&payload)
+                    .timeout(Duration::from_millis(800))
+                    .send();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = post_fut => {}
+                }
+            }
+        });
+        *guard = Some(handle);
+    }
+
+    fn queue_console_canvas_activity(
+        &self,
+        frame: &console_viz::ConsoleCanvasFrame,
+        show: bool,
+        ttl_s: f64,
+    ) {
+        if !self.console_canvas_ready() {
+            return;
+        }
+        self.ensure_console_activity_worker();
+        let payload = frame.to_console_payload(show, ttl_s, "activity");
+        if let Ok(mut g) = self.console_activity.slot.latest.lock() {
+            *g = Some(ConsoleActivityJob::Frame { payload });
+        }
+        self.console_activity.slot.notify.notify_one();
+    }
+
+    fn queue_console_roam_refresh(&self, title: String, subtitle: String, ttl_s: f64) {
+        if !self.console_canvas_ready() {
+            return;
+        }
+        self.ensure_console_activity_worker();
+        if let Ok(mut g) = self.console_activity.slot.latest.lock() {
+            *g = Some(ConsoleActivityJob::RoamRefresh {
+                title,
+                subtitle,
+                ttl_s,
+            });
+        }
+        self.console_activity.slot.notify.notify_one();
+    }
+
+    async fn push_console_canvas_sync(
+        &self,
+        frame: &console_viz::ConsoleCanvasFrame,
+        show: bool,
+        ttl_s: f64,
+        source: &str,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> bool {
+        if !self.console_canvas_ready() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(200) {
+            return false;
+        }
+        let short_deadline = deadline.min(Instant::now() + Duration::from_millis(450));
+        let payload = frame.to_console_payload(show, ttl_s, source);
+        match self
+            .live_post_json("/console", Some(&payload), short_deadline, cancel)
+            .await
+        {
+            Ok(resp) => {
+                if let Some(capable) = resp["canvas_capable"].as_bool() {
+                    self.console_canvas_supported
+                        .store(capable, std::sync::atomic::Ordering::Relaxed);
+                }
+                resp.get("canvas").is_some_and(Value::is_object)
+                    && resp["canvas_capable"] != json!(false)
+            }
+            Err(_) => false,
+        }
     }
 
     pub(super) async fn push_oled_bitmap(
@@ -1910,6 +2276,7 @@ impl MouseWorkspace {
         let mut bitmap_meta: Option<Value> = None;
         let mut animation_meta: Option<Value> = None;
         let mut oled_preview_sha: Option<String> = None;
+        let mut console_mirror_frame: Option<console_viz::ConsoleCanvasFrame> = None;
         let bitmap_file = args.get("bitmap_file").and_then(Value::as_str);
         let bitmap_files = args.get("bitmap_files").and_then(Value::as_array);
         if bitmap_file.is_some() && bitmap_files.is_some() {
@@ -1950,10 +2317,21 @@ impl MouseWorkspace {
                         }));
                     }
                 };
-                match encode_oled_frames_from_raw(&raw, rel, invert) {
+                let decoded = match encode_oled_frames_from_raw(&raw, rel, invert) {
                     Ok(decoded) => decoded,
                     Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                };
+                if self.console_canvas_ready()
+                    && let Ok((frame, _, _)) = console_viz::encode_sketch_to_console_canvas(
+                        &raw,
+                        rel,
+                        None,
+                        Some("SKETCH"),
+                    )
+                {
+                    console_mirror_frame = Some(frame);
                 }
+                decoded
             } else {
                 let list = bitmap_files.unwrap();
                 if list.len() < 2 || list.len() > OLED_MAX_ANIM_FRAMES {
@@ -2111,7 +2489,12 @@ impl MouseWorkspace {
                 }
                 if has_led {
                     match self
-                        .live_post_json("/led", Some(&Value::Object(led_body)), deadline, cancel)
+                        .live_post_json(
+                            "/led",
+                            Some(&Value::Object(led_body)),
+                            deadline,
+                            cancel.clone(),
+                        )
                         .await
                     {
                         Ok(resp) => out["leds"] = resp,
@@ -2122,6 +2505,19 @@ impl MouseWorkspace {
                             }));
                         }
                     }
+                }
+                // Optional console mirroring runs AFTER explicitly requested OLED/LED updates
+                // and reports actual daemon acceptance honestly.
+                if let Some(frame) = console_mirror_frame {
+                    let ttl_s = args
+                        .get("ttl_s")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && (0.0..=3600.0).contains(v))
+                        .unwrap_or(30.0);
+                    let mirrored = self
+                        .push_console_canvas_sync(&frame, true, ttl_s, "llm", deadline, cancel)
+                        .await;
+                    out["console_mirrored"] = json!(mirrored);
                 }
                 Ok(out)
             }
@@ -2162,11 +2558,19 @@ impl MouseWorkspace {
         let mut body = serde_json::Map::new();
         let mut has_override = false;
         let mut has_action = false;
+        let mut canvas_meta: Option<Value> = None;
+        let mut canvas_preview_sha: Option<String> = None;
+        let mut sim_canvas_summary: Option<(Value, bool)> = None;
 
         if let Some(clear) = args.get("clear").and_then(Value::as_bool)
             && clear
         {
             body.insert("clear".into(), json!(true));
+            has_action = true;
+        }
+        let clear_canvas = args.get("clear_canvas").and_then(Value::as_bool) == Some(true);
+        if clear_canvas {
+            body.insert("clear_canvas".into(), json!(true));
             has_action = true;
         }
         if let Some(mood) = args.get("mood").and_then(Value::as_str) {
@@ -2285,17 +2689,142 @@ impl MouseWorkspace {
             body.insert("vol".into(), json!(vol));
             has_action = true;
         }
-        if let Some(ttl_s) = args.get("ttl_s").and_then(Value::as_f64) {
+        let ttl_s_val = if let Some(ttl_s) = args.get("ttl_s").and_then(Value::as_f64) {
             if !ttl_s.is_finite() || !(0.0..=3600.0).contains(&ttl_s) {
                 return Ok(json!({"ok": false, "error": "ttl_s must be in 0..=3600"}));
             }
             body.insert("ttl_s".into(), json!(ttl_s));
+            Some(ttl_s)
+        } else {
+            None
+        };
+
+        let mut canvas_title: Option<String> = None;
+        let mut canvas_subtitle: Option<String> = None;
+        for (field, max_len, slot) in [
+            (
+                "title",
+                console_viz::CANVAS_TITLE_MAX_CHARS,
+                &mut canvas_title,
+            ),
+            (
+                "subtitle",
+                console_viz::CANVAS_SUBTITLE_MAX_CHARS,
+                &mut canvas_subtitle,
+            ),
+        ] {
+            if let Some(val) = args.get(field) {
+                let Some(s) = val.as_str() else {
+                    return Ok(json!({"ok": false, "error": format!("{field} must be a string")}));
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > max_len
+                    || !trimmed
+                        .chars()
+                        .all(|c| c.is_ascii() && !c.is_ascii_control())
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("{field} must be 1..={max_len} printable ASCII characters"),
+                    }));
+                }
+                *slot = Some(trimmed.to_owned());
+            }
+        }
+        let image_file = args.get("image_file").and_then(Value::as_str);
+        if image_file.is_some() && clear_canvas {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_console cannot combine image_file and clear_canvas=true",
+            }));
+        }
+        if image_file.is_none() && (canvas_title.is_some() || canvas_subtitle.is_some()) {
+            return Ok(json!({
+                "ok": false,
+                "error": "set_console title/subtitle require image_file",
+            }));
+        }
+        if let Some(rel_raw) = image_file {
+            let rel = rel_raw.trim();
+            if rel.is_empty() || rel.chars().count() > 160 {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "image_file must be 1..=160 characters",
+                }));
+            }
+            if let Err(err) = playtime_protocol::scratchpad::validate_relative_path(rel, false) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("Invalid image_file: {err}"),
+                }));
+            }
+            let Some(scratch) = self.scratchpad.as_ref() else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "image_file requires an active session scratchpad",
+                }));
+            };
+            let raw = match scratch
+                .read_work_file_bytes(rel, crate::scratchpad::MAX_PREVIEW_IMAGE_BYTES)
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("failed to read /scratch/{rel}: {err}"),
+                    }));
+                }
+            };
+            let (frame, src_w, src_h) = match console_viz::encode_sketch_to_console_canvas(
+                &raw,
+                rel,
+                canvas_title.as_deref(),
+                canvas_subtitle.as_deref(),
+            ) {
+                Ok(encoded) => encoded,
+                Err(err) => return Ok(json!({"ok": false, "error": err})),
+            };
+            let show = body
+                .get("page")
+                .and_then(Value::as_str)
+                .is_none_or(|p| p == "canvas");
+            let eff_ttl = ttl_s_val.unwrap_or(60.0);
+            if let Ok(preview_png) = frame.render_preview_png() {
+                let sha = sha256_hex(&preview_png);
+                self.save_tool_image(&sha, "png", &preview_png);
+                canvas_preview_sha = Some(sha);
+            }
+            body.insert("canvas".into(), frame.canvas_object(show, eff_ttl, "llm"));
+            canvas_meta = Some(json!({
+                "file": rel,
+                "src_width": src_w,
+                "src_height": src_h,
+                "width": console_viz::CANVAS_W,
+                "height": console_viz::CANVAS_H,
+                "colors": console_viz::CANVAS_PALETTE_COLORS,
+                "title": frame.title,
+                "subtitle": frame.subtitle,
+                "show": show,
+            }));
+            sim_canvas_summary = Some((
+                json!({
+                    "id": 1,
+                    "title": frame.title,
+                    "subtitle": frame.subtitle,
+                    "source": "llm",
+                    "show": show,
+                    "ack_ok": true,
+                }),
+                show,
+            ));
+            has_action = true;
         }
 
         if !has_action {
             return Ok(json!({
                 "ok": false,
-                "error": "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, or clear=true",
+                "error": "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, image_file, clear=true, or clear_canvas=true",
             }));
         }
         if has_override {
@@ -2310,19 +2839,36 @@ impl MouseWorkspace {
                 {
                     Ok(resp) => {
                         self.console_supported = true;
+                        if let Some(capable) = resp["canvas_capable"].as_bool() {
+                            self.console_canvas_supported
+                                .store(capable, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let mut out = json!({
                             "ok": true,
                             "source": "live",
                             "connected": resp["connected"],
                             "session_ready": resp["session_ready"],
+                            "canvas_capable": resp["canvas_capable"],
                             "page": resp["page"],
                             "backlight_pct": resp["backlight_pct"],
                         });
                         if let Some(ov) = resp.get("override").filter(|v| !v.is_null()) {
                             out["override"] = ov.clone();
                         }
+                        if let Some(cv) = resp.get("canvas").filter(|v| !v.is_null()) {
+                            out["canvas"] = cv.clone();
+                        }
+                        if let Some(meta) = canvas_meta {
+                            out["sketch"] = meta;
+                        }
+                        if let Some(sha) = canvas_preview_sha {
+                            out["canvas_preview_sha256"] = json!(sha);
+                        }
                         if resp["cleared"] == true {
                             out["cleared"] = json!(true);
+                        }
+                        if resp["canvas_cleared"] == true {
+                            out["canvas_cleared"] = json!(true);
                         }
                         Ok(out)
                     }
@@ -2334,19 +2880,25 @@ impl MouseWorkspace {
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
                 let now = Instant::now();
-                if sim
-                    .console_override_expires_at
-                    .is_some_and(|exp| now >= exp)
-                {
-                    sim.console_override = None;
-                    sim.console_override_expires_at = None;
-                }
+                sim.expire_console(now);
                 if body.get("clear") == Some(&json!(true)) {
                     sim.console_override = None;
                     sim.console_override_expires_at = None;
+                    sim.console_canvas = None;
+                    sim.console_canvas_expires_at = None;
+                    if sim.console_page == "canvas" {
+                        sim.console_page = "face".into();
+                    }
+                }
+                if clear_canvas {
+                    sim.console_canvas = None;
+                    sim.console_canvas_expires_at = None;
+                    if sim.console_page == "canvas" {
+                        sim.console_page = "face".into();
+                    }
                 }
                 if let Some(p) = body.get("page").and_then(Value::as_str) {
-                    sim.console_page = p.to_owned();
+                    sim.apply_console_page(p);
                 }
                 if let Some(bl) = body.get("bl").and_then(Value::as_u64) {
                     sim.console_bl = bl as u8;
@@ -2355,7 +2907,7 @@ impl MouseWorkspace {
                     sim.console_vol = vol as u8;
                 }
                 if has_override {
-                    let ttl_s = body.get("ttl_s").and_then(Value::as_f64).unwrap_or(30.0);
+                    let ttl_s = ttl_s_val.unwrap_or(30.0);
                     sim.console_override_expires_at =
                         (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
                     let mut ov = sim
@@ -2377,26 +2929,47 @@ impl MouseWorkspace {
                     ov.insert("source".into(), json!("llm"));
                     sim.console_override = Some(Value::Object(ov));
                 }
+                if let Some((mut cv_summary, show)) = sim_canvas_summary {
+                    let id = sim.console_next_canvas_id;
+                    sim.console_next_canvas_id = sim.console_next_canvas_id.wrapping_add(1).max(1);
+                    if let Some(obj) = cv_summary.as_object_mut() {
+                        obj.insert("id".into(), json!(id));
+                    }
+                    let ttl_s = ttl_s_val.unwrap_or(60.0);
+                    sim.console_canvas_expires_at =
+                        (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
+                    sim.console_canvas = Some(cv_summary);
+                    if show {
+                        sim.console_page = "canvas".into();
+                    }
+                }
+                let (eff_page, ov_view, cv_view) = sim.effective_console_view(now);
                 let mut out = json!({
                     "ok": true,
                     "source": "simulated",
                     "connected": true,
                     "session_ready": true,
-                    "page": sim.console_page,
+                    "canvas_capable": true,
+                    "page": eff_page,
                     "backlight_pct": sim.console_bl,
                 });
-                if let Some(ov) = &sim.console_override {
-                    let mut ov_json = ov.clone();
-                    if let Some(exp) = sim.console_override_expires_at
-                        && let Some(obj) = ov_json.as_object_mut()
-                    {
-                        let rem = exp.saturating_duration_since(now).as_secs_f64();
-                        obj.insert("expires_in_s".into(), json!(round1(rem)));
-                    }
+                if let Some(ov_json) = ov_view {
                     out["override"] = ov_json;
+                }
+                if let Some(cv_json) = cv_view {
+                    out["canvas"] = cv_json;
+                }
+                if let Some(meta) = canvas_meta {
+                    out["sketch"] = meta;
+                }
+                if let Some(sha) = canvas_preview_sha {
+                    out["canvas_preview_sha256"] = json!(sha);
                 }
                 if body.get("clear") == Some(&json!(true)) {
                     out["cleared"] = json!(true);
+                }
+                if clear_canvas {
+                    out["canvas_cleared"] = json!(true);
                 }
                 Ok(out)
             }
@@ -2470,6 +3043,12 @@ impl MouseWorkspace {
                     }));
                 }
                 self.offered = None;
+                if let Ok(mut guard) = self.last_scene.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = self.last_live_pose.lock() {
+                    *guard = None;
+                }
                 self.views.advance_map_epoch();
                 self.views.save_for_notes(&self.notes_path);
                 if let Some(ep) = prior_epoch {
@@ -2498,6 +3077,9 @@ impl MouseWorkspace {
                 // and retained keep-out pins, clear occupancy cells completely before rescanning,
                 // reset the trail to the current physical position, and advance the visual epoch.
                 self.offered = None;
+                if let Ok(mut guard) = self.last_scene.lock() {
+                    *guard = None;
+                }
                 sim.cells.fill(landmarks::UNKNOWN);
                 sim.trail = vec![sim.pose.position];
                 sim.frames.clear();
@@ -3224,7 +3806,7 @@ const CONSOLE_VALID_MOODS: &[&str] = &[
     "petted",
     "surprised",
 ];
-const CONSOLE_VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu"];
+const CONSOLE_VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu", "canvas"];
 const CONSOLE_VALID_VOICES: &[&str] = &[
     "squeak", "happy", "curious", "thinking", "whoa", "alert", "uh_oh", "sleepy", "charging",
     "boot", "error", "tick",
@@ -3298,6 +3880,7 @@ fn compact_console_telemetry(status: &Value) -> Option<Value> {
     for key in [
         "connected",
         "session_ready",
+        "canvas_capable",
         "page",
         "backlight_pct",
         "imu_ok",
@@ -3328,6 +3911,25 @@ fn compact_console_telemetry(status: &Value) -> Option<Value> {
         }
         if !cov.is_empty() {
             obj.insert("override".into(), Value::Object(cov));
+        }
+    }
+    if let Some(cv) = c.get("canvas").and_then(Value::as_object) {
+        let mut ccv = serde_json::Map::new();
+        for key in [
+            "id",
+            "title",
+            "subtitle",
+            "source",
+            "show",
+            "expires_in_s",
+            "ack_ok",
+        ] {
+            if let Some(v) = cv.get(key).filter(|v| !v.is_null()) {
+                ccv.insert(key.into(), v.clone());
+            }
+        }
+        if !ccv.is_empty() {
+            obj.insert("canvas".into(), Value::Object(ccv));
         }
     }
     if let Some(events) = c.get("recent_events").and_then(Value::as_array) {
@@ -5169,6 +5771,350 @@ mod tests {
             "N3: recent pet/bump events must survive when trimming older recent_steps frees budget"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn console_canvas_sketch_upload_expiry_clear_and_compact_telemetry() {
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-console-canvas-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scratch = crate::scratchpad::Scratchpad::open(
+            crate::scratchpad::ScratchpadConfig::new(dir.join("scratch"), None),
+        )
+        .unwrap();
+
+        // Write a tiny 32x16 multi-color PNG sketch into /scratch.
+        let mut rgb = vec![0u8; 32 * 16 * 3];
+        for y in 0..16 {
+            for x in 0..32 {
+                let c = if x < 16 {
+                    [240u8, 60, 40]
+                } else {
+                    [40u8, 210, 120]
+                };
+                let o = (y * 32 + x) * 3;
+                rgb[o..o + 3].copy_from_slice(&c);
+            }
+        }
+        let mut png = Vec::new();
+        {
+            use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
+            PngEncoder::new(std::io::Cursor::new(&mut png))
+                .write_image(&rgb, 32, 16, ColorType::Rgb8.into())
+                .unwrap();
+        }
+        fs::write(scratch.work_dir().join("arena_sketch.png"), &png).unwrap();
+
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig::default()),
+            true,
+            dir.join("notes.md"),
+        )
+        .unwrap()
+        .with_scratchpad(Some(scratch));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        // Upload sketch to console canvas with custom title/subtitle and short TTL.
+        let Outcome::Tool(res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({
+                        "image_file": "arena_sketch.png",
+                        "title": "ARENA SKETCH",
+                        "subtitle": "FRONT CORNER",
+                        "ttl_s": 0.03
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected Tool outcome");
+        };
+        assert_eq!(res["ok"], true, "res={res}");
+        assert_eq!(res["page"], "canvas");
+        assert_eq!(res["canvas_capable"], true);
+        assert_eq!(res["canvas"]["title"], "ARENA SKETCH");
+        assert_eq!(res["canvas"]["subtitle"], "FRONT CORNER");
+        assert_eq!(res["sketch"]["width"], 104);
+        assert_eq!(res["sketch"]["height"], 104);
+        let preview_sha = res["canvas_preview_sha256"].as_str().unwrap();
+        assert!(
+            dir.join("tool-images")
+                .join(format!("{preview_sha}.png"))
+                .exists()
+        );
+
+        // Vitals exposes canvas_capable + active canvas summary while alive.
+        let Outcome::Tool(v1) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(v1["console"]["canvas_capable"], true);
+        assert_eq!(v1["console"]["canvas"]["title"], "ARENA SKETCH");
+
+        // After TTL expires, canvas disappears from vitals AND page resets to face (N5).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Outcome::Tool(v_exp) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert!(v_exp["console"].get("canvas").is_none());
+        assert_eq!(v_exp["console"]["page"], "face");
+
+        // Persistent upload gets incremented ID=2; navigating to radar sets canvas.show=false (N5).
+        let Outcome::Tool(res2) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"image_file": "arena_sketch.png", "ttl_s": 0.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(res2["ok"], true);
+        assert_eq!(res2["page"], "canvas");
+        assert_eq!(res2["canvas"]["id"], 2);
+        assert_eq!(res2["canvas"]["show"], true);
+
+        let Outcome::Tool(res_radar) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"page": "radar"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(res_radar["page"], "radar");
+        assert_eq!(res_radar["canvas"]["show"], false);
+
+        // Return to canvas page, then verify clear_canvas resets page to face.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"page": "canvas"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+
+        let Outcome::Tool(res_clr) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"clear_canvas": true}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(res_clr["ok"], true);
+        assert_eq!(res_clr["canvas_cleared"], true);
+        assert_eq!(res_clr["page"], "face");
+        assert!(res_clr.get("canvas").is_none());
+
+        // Reject orphan title without image_file and combining image_file + clear_canvas.
+        let Outcome::Tool(bad_orphan) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"title": "NO IMAGE"}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(bad_orphan["ok"], false);
+
+        let Outcome::Tool(bad_combo) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"image_file": "arena_sketch.png", "clear_canvas": true}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(bad_combo["ok"], false);
+
+        // Live compact_console_telemetry preserves canvas_capable and compact canvas fields.
+        let status = json!({
+            "console": {
+                "connected": true,
+                "session_ready": true,
+                "canvas_capable": true,
+                "page": "canvas",
+                "canvas": {
+                    "id": 7,
+                    "title": "GOTO SEG 1/2",
+                    "subtitle": "0.45M REMAINING",
+                    "source": "activity",
+                    "show": true,
+                    "expires_in_s": 28.4,
+                    "ack_ok": true,
+                    "extra_ignored": "drop_me"
+                }
+            }
+        });
+        let compact = compact_console_telemetry(&status).unwrap();
+        assert_eq!(compact["canvas_capable"], true);
+        assert_eq!(compact["canvas"]["id"], 7);
+        assert_eq!(compact["canvas"]["ack_ok"], true);
+        assert!(compact["canvas"].get("extra_ignored").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_console_image_file_rejects_whole_batch_before_wheel_step() {
+        // B2: Real chat harness batch containing invalid set_console(image_file="/scratch/room.png")
+        // alongside a valid 30 deg pivot MUST reject the entire batch at admission with 0 steps!
+        use playtime_core::{CommonLimits, RunMode, Sha256Digest, StopReason};
+        use playtime_engine::{
+            ModelResponse, ToolPolicy,
+            chat::ConversationConfig,
+            compaction::CompactionSettings,
+            execution::{ExecutionConfig, ToolProfile},
+        };
+        use playtime_harness::Session;
+        use std::collections::VecDeque;
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-b2-batch-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        let ws = Arc::new(Mutex::new(
+            MouseWorkspace::open(
+                MouseTarget::Simulated(SimMouseConfig {
+                    charging: false,
+                    tether_state: "disconnected".into(),
+                    ..Default::default()
+                }),
+                true,
+                dir.join("notes.md"),
+            )
+            .unwrap(),
+        ));
+        let config = ConversationConfig {
+            schema_version: 2,
+            model: Sha256Digest::new("1".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+            instructions: crate::prompt::AgentPrompt::Playtime.mouse_instructions(),
+            inventory: ws.lock().await.inventory(),
+            mode: RunMode::Simulation,
+            execution: ExecutionConfig {
+                tool_profile: ToolProfile::MouseV1,
+                tool_policy: ToolPolicy::Simulation,
+                sampling_seed: 7,
+                limits: CommonLimits {
+                    wall_seconds: 60.try_into().unwrap(),
+                    generated_tokens: 4096.try_into().unwrap(),
+                    tokens_per_call: 1024.try_into().unwrap(),
+                    context_tokens: 65536.try_into().unwrap(),
+                    model_seconds: 30.try_into().unwrap(),
+                    command_seconds: 30.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
+                },
+                workshop: None,
+                scratchpad: false,
+            },
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 1024.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        let session = Session::create(&dir.join("session"), config).unwrap();
+        let effects = Arc::new(Mutex::new(MouseEffects {
+            inner: ScriptedModel {
+                replies: VecDeque::from([
+                    ModelResponse {
+                        message: json!({
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "step", "arguments": {"kind": "pivot", "angle_deg": 30.0}}},
+                                {"function": {"name": "set_console", "arguments": {"image_file": "/scratch/room.png"}}}
+                            ]
+                        }),
+                        done: true,
+                        generated_tokens: Some(30),
+                        prompt_tokens: Some(2000),
+                    },
+                    ModelResponse {
+                        message: json!({"role": "assistant", "content": "Stopped cleanly."}),
+                        done: true,
+                        generated_tokens: Some(12),
+                        prompt_tokens: Some(2200),
+                    },
+                ]),
+                seen_requests: Vec::new(),
+            },
+            workspace: ws.clone(),
+        }));
+        let (tx, _rx) = crate::runtime::events();
+        let done = crate::runtime::run_turn(
+            session,
+            "Show sketch and turn.".into(),
+            effects,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.result.reason, StopReason::AgentFinished);
+        assert_eq!(
+            ws.lock().await.sim.as_ref().unwrap().steps_executed,
+            0,
+            "B2: invalid image_file in mixed batch must reject whole batch before executing pivot"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

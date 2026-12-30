@@ -4360,3 +4360,484 @@ async fn dense_get_map_image_plus_get_vitals_batch_survives_engine_fitting_witho
     let _ = fs::remove_dir_all(&dir);
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn console_canvas_concurrent_nonblocking_orientation_honest_terminal_survey_and_mirror() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-console-canvas-http-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let scratch = crate::scratchpad::Scratchpad::open(crate::scratchpad::ScratchpadConfig::new(
+        dir.join("scratch"),
+        None,
+    ))
+    .unwrap();
+
+    // Synthesize a 48x32 multi-color PNG sketch in /scratch.
+    let mut rgb = vec![0u8; 48 * 32 * 3];
+    for y in 0..32 {
+        for x in 0..48 {
+            let c = if (x / 16 + y / 16) % 2 == 0 {
+                [230u8, 80, 50]
+            } else {
+                [50u8, 190, 240]
+            };
+            let o = (y * 48 + x) * 3;
+            rgb[o..o + 3].copy_from_slice(&c);
+        }
+    }
+    let mut png = Vec::new();
+    {
+        use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
+        PngEncoder::new(std::io::Cursor::new(&mut png))
+            .write_image(&rgb, 48, 32, ColorType::Rgb8.into())
+            .unwrap();
+    }
+    fs::write(scratch.work_dir().join("room_art.png"), &png).unwrap();
+
+    // Real asymmetric 12x12 occupancy grid ('#' walls on north & east, '.' floor inside).
+    let mut grid_cells = String::with_capacity(144);
+    for r in 0..12 {
+        for c in 0..12 {
+            if r == 11 || c == 11 {
+                grid_cells.push('#');
+            } else if r == 0 || c == 0 {
+                grid_cells.push('?');
+            } else {
+                grid_cells.push('.');
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockState {
+        heading_deg: Arc<std::sync::Mutex<f64>>,
+        clearance_m: Arc<std::sync::Mutex<f64>>,
+        canvas_capable: Arc<AtomicBool>,
+        console_delay_ms: Arc<AtomicU64>,
+        map_delay_ms: Arc<AtomicU64>,
+        console_503: Arc<AtomicBool>,
+        goto_truncated: Arc<AtomicBool>,
+        step_seq: Arc<AtomicU64>,
+        last_step_id: Arc<AtomicU64>,
+        last_move_spec: Arc<std::sync::Mutex<String>>,
+        stop_count: Arc<AtomicU64>,
+        req_order: Arc<std::sync::Mutex<Vec<String>>>,
+        console_posts: Arc<std::sync::Mutex<Vec<Value>>>,
+        grid_cells: Arc<String>,
+        snap_seq: Arc<AtomicU64>,
+    }
+
+    let state = MockState {
+        heading_deg: Arc::new(std::sync::Mutex::new(0.0)),
+        clearance_m: Arc::new(std::sync::Mutex::new(1.80)),
+        canvas_capable: Arc::new(AtomicBool::new(true)),
+        console_delay_ms: Arc::new(AtomicU64::new(0)),
+        map_delay_ms: Arc::new(AtomicU64::new(0)),
+        console_503: Arc::new(AtomicBool::new(false)),
+        goto_truncated: Arc::new(AtomicBool::new(false)),
+        step_seq: Arc::new(AtomicU64::new(20)),
+        last_step_id: Arc::new(AtomicU64::new(0)),
+        last_move_spec: Arc::new(std::sync::Mutex::new(String::new())),
+        stop_count: Arc::new(AtomicU64::new(0)),
+        req_order: Arc::new(std::sync::Mutex::new(Vec::new())),
+        console_posts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        grid_cells: Arc::new(grid_cells),
+        snap_seq: Arc::new(AtomicU64::new(1)),
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv_state = state.clone();
+    let srv_cancel = CancellationToken::new();
+    let srv_cancel_bg = srv_cancel.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                _ = srv_cancel_bg.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((stream, _)) = accept_res else {
+                break;
+            };
+            let st = srv_state.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 && reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                st.req_order
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path}"));
+                let hdg = *st.heading_deg.lock().unwrap();
+                let clr = *st.clearance_m.lock().unwrap();
+
+                let (status_code, extra_hdr, resp_bytes): (u16, String, Vec<u8>) = match (
+                    method.as_str(),
+                    path.as_str(),
+                ) {
+                    ("GET", "/status") => {
+                        let cap = st.canvas_capable.load(Ordering::Relaxed);
+                        let v = json!({
+                            "power": {"v_volts": 12.0, "level": "ok", "state": "discharging", "tether_state": "disconnected", "tether_source": "operator"},
+                            "hardware": {"camera": {"mount": "fixed"}},
+                            "motion": {"mode": "idle", "motion_enabled": true, "lidar": {"forward_clearance_m": clr, "forward_coverage_ok": true, "reflex_veto": false}},
+                            "console": {"enabled": true, "connected": true, "session_ready": true, "canvas_capable": cap, "page": "face", "backlight_pct": 85},
+                            "world": {"map_epoch": 1, "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": hdg}}
+                        });
+                        (200, String::new(), v.to_string().into_bytes())
+                    }
+                    ("GET", "/map?cells=1") => {
+                        let d = st.map_delay_ms.load(Ordering::Relaxed);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        let v = json!({
+                            "revision": 5,
+                            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": hdg},
+                            "grid": {"min_x_m": -0.6, "min_y_m": -0.6, "cell_m": 0.1, "cols": 12, "rows": 12, "cells": *st.grid_cells},
+                            "trail": [{"x_m": 0.0, "y_m": 0.0, "heading_deg": hdg}],
+                            "landmarks": []
+                        });
+                        (200, String::new(), v.to_string().into_bytes())
+                    }
+                    ("GET", "/viewpoints") => {
+                        let v = json!({
+                            "revision": 5,
+                            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": hdg},
+                            "viewpoints": []
+                        });
+                        (200, String::new(), v.to_string().into_bytes())
+                    }
+                    ("POST", "/goto") => {
+                        let sid = st.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        st.last_step_id.store(sid, Ordering::Relaxed);
+                        let mv = "path:0.800,0.000";
+                        *st.last_move_spec.lock().unwrap() = mv.to_owned();
+                        let trunc = st.goto_truncated.load(Ordering::Relaxed);
+                        let v = json!({
+                            "ok": true,
+                            "step_id": sid,
+                            "move": mv,
+                            "plan": {
+                                "truncated": trunc,
+                                "move_spec": mv,
+                                "world_waypoints": [[0.0, 0.0], [0.8, 0.0]]
+                            }
+                        });
+                        (202, String::new(), v.to_string().into_bytes())
+                    }
+                    ("POST", "/step") => {
+                        let req_v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let mv = req_v["move"].as_str().unwrap_or("pivot:0.0").to_owned();
+                        if let Some(rest) = mv.strip_prefix("pivot:")
+                            && let Ok(delta) = rest.parse::<f64>()
+                        {
+                            let mut hg = st.heading_deg.lock().unwrap();
+                            *hg = (*hg + delta).rem_euclid(360.0);
+                        }
+                        let sid = st.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        st.last_step_id.store(sid, Ordering::Relaxed);
+                        *st.last_move_spec.lock().unwrap() = mv.clone();
+                        let v = json!({"ok": true, "step_id": sid, "move": mv});
+                        (202, String::new(), v.to_string().into_bytes())
+                    }
+                    ("POST", "/roam") => {
+                        let v = json!({"ok": true, "roam_id": 77, "roam": {"id": 77, "active": true, "mode": "cruise"}});
+                        (202, String::new(), v.to_string().into_bytes())
+                    }
+                    ("GET", "/motion") => {
+                        let sid = st.last_step_id.load(Ordering::Relaxed);
+                        let mv = st.last_move_spec.lock().unwrap().clone();
+                        let v = json!({
+                            "mode": "idle",
+                            "lidar": {"forward_clearance_m": clr, "reflex_veto": false},
+                            "roam": {"id": 77, "active": false, "mode": "cruise", "elapsed_s": 0.4, "distance_m": 0.05, "last_stop_reason": "tether_blocked"},
+                            "last_step": {
+                                "step_id": sid,
+                                "move_spec": mv,
+                                "stop_reason": "target_reached",
+                                "settled_at_rest": true,
+                                "travel_cm": 80.0,
+                                "gyro_deg": 0.0
+                            }
+                        });
+                        (200, String::new(), v.to_string().into_bytes())
+                    }
+                    ("GET", "/snapshot.jpg") => {
+                        let seq = st.snap_seq.fetch_add(1, Ordering::Relaxed);
+                        let bytes = vec![
+                            255, 216, 255, 192, 0, 11, 8, 0, 48, 0, 64, 1, 1, 17, 0, 255, 217,
+                        ];
+                        (200, format!("X-Frame-Seq: {seq}\r\n"), bytes)
+                    }
+                    ("POST", "/oled") | ("POST", "/led") => (
+                        200,
+                        String::new(),
+                        json!({"ok": true}).to_string().into_bytes(),
+                    ),
+                    ("POST", "/stop") => {
+                        st.stop_count.fetch_add(1, Ordering::Relaxed);
+                        (
+                            200,
+                            String::new(),
+                            json!({"ok": true}).to_string().into_bytes(),
+                        )
+                    }
+                    ("POST", "/console") => {
+                        let d = st.console_delay_ms.load(Ordering::Relaxed);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                            st.console_posts.lock().unwrap().push(v);
+                        }
+                        if st.console_503.load(Ordering::Relaxed) {
+                            (
+                                503,
+                                String::new(),
+                                json!({"error": "console busy"}).to_string().into_bytes(),
+                            )
+                        } else {
+                            let v = json!({
+                                "ok": true,
+                                "connected": true,
+                                "session_ready": true,
+                                "canvas_capable": true,
+                                "page": "canvas",
+                                "backlight_pct": 85,
+                                "canvas": {"id": 1, "title": "OK", "subtitle": "OK", "source": "llm", "show": true, "ack_ok": true}
+                            });
+                            (200, String::new(), v.to_string().into_bytes())
+                        }
+                    }
+                    _ => (404, String::new(), b"{}".to_vec()),
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status_code} Response\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n",
+                    resp_bytes.len()
+                );
+                let _ = reader.write_all(headers.as_bytes()).await;
+                let _ = reader.write_all(&resp_bytes).await;
+            });
+        }
+    });
+
+    let mut ws = MouseWorkspace::open(
+        MouseTarget::Live { base_url },
+        true,
+        dir.join("mouse-notes.md"),
+    )
+    .unwrap()
+    .with_scratchpad(Some(scratch));
+
+    let dl = Instant::now() + Duration::from_secs(10);
+    ws.check_ready(dl, CancellationToken::new()).await.unwrap();
+    assert!(ws.console_canvas_ready());
+
+    // Fetch real asymmetric map so last_scene caches valid '#' walls (N4).
+    let _ = ws.get_scene(dl, CancellationToken::new()).await.unwrap();
+
+    // Helper: decode PackBits RLE canvas to 104x104 nibble indices.
+    let decode_rle = |cv: &Value| -> Vec<u8> {
+        let rle = base64::engine::general_purpose::STANDARD
+            .decode(cv["pixels_rle_b64"].as_str().unwrap())
+            .unwrap();
+        let mut packed = Vec::with_capacity(5408);
+        let mut i = 0usize;
+        while i < rle.len() {
+            let hdr = rle[i];
+            i += 1;
+            if hdr == 0x80 {
+                continue;
+            } else if hdr < 0x80 {
+                let n = hdr as usize + 1;
+                packed.extend_from_slice(&rle[i..i + n]);
+                i += n;
+            } else {
+                let n = 257 - hdr as usize;
+                let v = rle[i];
+                i += 1;
+                packed.resize(packed.len() + n, v);
+            }
+        }
+        assert_eq!(packed.len(), 5408);
+        let mut px = Vec::with_capacity(104 * 104);
+        for b in packed {
+            px.push(b >> 4);
+            px.push(b & 0x0F);
+        }
+        px
+    };
+
+    // B1: Delayed /console (650 ms) and /map (650 ms) MUST NOT interrupt a tight 350 ms goto!
+    state.console_delay_ms.store(650, Ordering::Relaxed);
+    state.map_delay_ms.store(650, Ordering::Relaxed);
+    let tight_dl = Instant::now() + Duration::from_millis(350);
+    let fast_g = ws
+        .execute_tool(
+            &ToolRequest {
+                name: "goto".into(),
+                arguments: json!({"x_m": 0.8, "y_m": 0.0}),
+            },
+            tight_dl,
+            CancellationToken::new(),
+        )
+        .await;
+    let Outcome::Tool(fast_g_val) = fast_g else {
+        panic!("expected Tool outcome");
+    };
+    assert_eq!(
+        fast_g_val["ok"], true,
+        "B1: slow console must not break tight goto: {fast_g_val}"
+    );
+    assert_eq!(
+        state.stop_count.load(Ordering::Relaxed),
+        0,
+        "B1: must not issue /stop"
+    );
+
+    // Reset delays for deterministic pixel & semantic assertions.
+    state.console_delay_ms.store(0, Ordering::Relaxed);
+    state.map_delay_ms.store(0, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    state.console_posts.lock().unwrap().clear();
+
+    // B3 + N4: Eastbound goto at heading 0 deg vs 90 deg -> real walls present & goal rotates!
+    *state.heading_deg.lock().unwrap() = 0.0;
+    let g0 = call(&mut ws, "goto", json!({"x_m": 0.8, "y_m": 0.0})).await;
+    assert_eq!(g0["ok"], true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cv_north = state.console_posts.lock().unwrap().last().unwrap()["canvas"].clone();
+    let px_north = decode_rle(&cv_north);
+    assert!(
+        px_north.contains(&3),
+        "N4: real '#' occupancy walls (COL_WALL=3) must render"
+    );
+    assert_eq!(cv_north["title"], "GOTO ARRIVED");
+
+    state.console_posts.lock().unwrap().clear();
+    *state.heading_deg.lock().unwrap() = 90.0;
+    let g90 = call(&mut ws, "goto", json!({"x_m": 0.8, "y_m": 0.0})).await;
+    assert_eq!(g90["ok"], true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cv_east = state.console_posts.lock().unwrap().last().unwrap()["canvas"].clone();
+    let px_east = decode_rle(&cv_east);
+    assert_ne!(
+        px_north, px_east,
+        "B3: same eastbound route must render differently at 0 deg vs 90 deg heading"
+    );
+
+    // B4: Truncated goto MUST emit LEG DONE / PARTIAL ROUTE (never ARRIVED / 0.00M REMAINING)!
+    state.console_posts.lock().unwrap().clear();
+    state.goto_truncated.store(true, Ordering::Relaxed);
+    let gt = call(&mut ws, "goto", json!({"x_m": 0.8, "y_m": 0.0})).await;
+    assert_eq!(gt["partial_segment"], true);
+    assert_eq!(gt["destination_reached"], false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cv_trunc = state.console_posts.lock().unwrap().last().unwrap()["canvas"].clone();
+    assert_eq!(cv_trunc["title"], "GOTO LEG DONE");
+    assert_eq!(cv_trunc["subtitle"], "PARTIAL ROUTE");
+    state.goto_truncated.store(false, Ordering::Relaxed);
+
+    // B4: Unsuccessful drive_around (tether_blocked) MUST emit STOPPED / TETHER BLOCKED (never DONE)!
+    state.console_posts.lock().unwrap().clear();
+    let dr = call(
+        &mut ws,
+        "drive_around",
+        json!({"mode": "cruise", "duration_s": 5}),
+    )
+    .await;
+    assert_eq!(dr["ok"], false);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cv_roam = state.console_posts.lock().unwrap().last().unwrap()["canvas"].clone();
+    assert_eq!(cv_roam["title"], "CRUISE STOPPED");
+    assert_eq!(cv_roam["subtitle"], "TETHER BLOCKED");
+
+    // B5: Survey final frame uses post-return /status clearance (0.20 m), NOT stale stop clearance (1.80 m)!
+    state.console_posts.lock().unwrap().clear();
+    *state.heading_deg.lock().unwrap() = 0.0;
+    *state.clearance_m.lock().unwrap() = 0.20;
+    let sv = call(
+        &mut ws,
+        "survey_from_here",
+        json!({"angles_deg": [0, 90], "include_depth": false, "return_to_start": true}),
+    )
+    .await;
+    assert_eq!(sv["ok"], true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cv_sv = state.console_posts.lock().unwrap().last().unwrap()["canvas"].clone();
+    assert!(
+        cv_sv["subtitle"].as_str().unwrap().contains("CLR 0.20M"),
+        "B5: final survey frame must reflect live post-return clearance: {cv_sv}"
+    );
+    let px_sv = decode_rle(&cv_sv);
+    assert!(
+        px_sv.contains(&3) && px_sv.contains(&5),
+        "N4: survey must draw walls & green recorded spokes"
+    );
+
+    // N1: set_display(bitmap_file + led_head) prioritizes OLED+LED BEFORE optional mirror
+    // and reports console_mirrored=false on HTTP 503!
+    state.req_order.lock().unwrap().clear();
+    state.console_503.store(true, Ordering::Relaxed);
+    let sd = call(
+        &mut ws,
+        "set_display",
+        json!({"bitmap_file": "room_art.png", "led_head": 128}),
+    )
+    .await;
+    assert_eq!(sd["ok"], true);
+    assert_eq!(
+        sd["console_mirrored"], false,
+        "N1: 503 mirror must report false: {sd}"
+    );
+    let order = state.req_order.lock().unwrap().clone();
+    let led_idx = order.iter().position(|r| r == "POST /led").unwrap();
+    let con_idx = order.iter().position(|r| r == "POST /console").unwrap();
+    assert!(
+        led_idx < con_idx,
+        "N1: requested LED must execute before optional console mirror: {order:?}"
+    );
+    state.console_503.store(false, Ordering::Relaxed);
+
+    // N2: check_ready honors canvas_capable true -> false transition!
+    state.canvas_capable.store(false, Ordering::Relaxed);
+    ws.check_ready(
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !ws.console_canvas_ready(),
+        "N2: true -> false transition must clear capability"
+    );
+
+    srv_cancel.cancel();
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&dir);
+}

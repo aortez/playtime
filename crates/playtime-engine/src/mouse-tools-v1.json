@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "get_vitals",
-      "description": "Vitals, power, clearance, console, optional ToF.",
+      "description": "Vitals, power, clearance, console, ToF.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -19,7 +19,7 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "View ahead (no args); pan(-90..90,+R)/tilt(-20..45,+up) need pan_tilt.",
+      "description": "View ahead; pan(-90..90,+R)/tilt(-20..45,+up) need pan_tilt.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -38,7 +38,7 @@
     "type": "function",
     "function": {
       "name": "panorama",
-      "description": "pan_tilt: 1-3 pan views (def [-60,0,60], tilt 0; sim -20), recenter.",
+      "description": "pan_tilt: 1-3 views (def [-60,0,60], tilt 0/sim -20).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -62,7 +62,7 @@
     "type": "function",
     "function": {
       "name": "locate_object",
-      "description": "Sim floor contact (x R,y down); bottom-edge ends give suggested_pin.",
+      "description": "Sim floor contact (x R,y down); ends->suggested_pin.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -187,7 +187,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark (x_m/y_m, dx_m/dy_m, bearing_deg/world_heading_deg+range_m); low_obstacle=keep-out.",
+      "description": "Pin landmark (x/y, dx/dy, bearing/world_heading+range); low_obstacle=keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -295,7 +295,7 @@
     "type": "function",
     "function": {
       "name": "navigate_to_viewpoint",
-      "description": "Drive to viewpoint id+revision.",
+      "description": "Drive to viewpoint id+rev.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -322,7 +322,7 @@
     "type": "function",
     "function": {
       "name": "goto",
-      "description": "Route to x_m/y_m, dx_m/dy_m, landmark, or target=\"start\".",
+      "description": "Route to x/y, dx/dy, landmark, or target=\"start\".",
       "parameters": {
         "type": "object",
         "properties": {
@@ -454,7 +454,7 @@
     "type": "function",
     "function": {
       "name": "survey_from_here",
-      "description": "In-place pano+ToF survey (stops 2..8 or angles_deg).",
+      "description": "In-place pano+ToF (stops 2..8 or angles_deg).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -515,7 +515,7 @@
     "type": "function",
     "function": {
       "name": "memory",
-      "description": "List/propose durable memory (confirm-gated).",
+      "description": "Durable memory (confirm-gated).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -560,7 +560,7 @@
     "type": "function",
     "function": {
       "name": "set_display",
-      "description": "OLED text/mood, /scratch 128x32 bitmap_file/bitmap_files(2..32), or LEDs.",
+      "description": "OLED text/mood, /scratch 128x32 art/anim, or LEDs.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -639,7 +639,7 @@
     "type": "function",
     "function": {
       "name": "set_console",
-      "description": "1.69\" console UI/audio (ASCII).",
+      "description": "1.69\" console UI/audio/color image (ASCII).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -684,7 +684,8 @@
               "radar",
               "controls",
               "thought",
-              "imu"
+              "imu",
+              "canvas"
             ]
           },
           "voice": {
@@ -727,6 +728,21 @@
             "minimum": 0,
             "maximum": 100
           },
+          "image_file": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 23
+          },
+          "subtitle": {
+            "type": "string",
+            "maxLength": 27
+          },
+          "clear_canvas": {
+            "type": "boolean"
+          },
           "ttl_s": {
             "type": "number",
             "minimum": 0,
@@ -744,7 +760,7 @@
     "type": "function",
     "function": {
       "name": "reset_map",
-      "description": "Reset map (keeps pins) & pose_uncertain when idle.",
+      "description": "Reset map (keeps pins) when idle.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -768,7 +784,7 @@
     "type": "function",
     "function": {
       "name": "power_off",
-      "description": "Propose Pi poweroff (confirm-gated).",
+      "description": "Pi poweroff (confirm-gated).",
       "parameters": {
         "type": "object",
         "properties": {
