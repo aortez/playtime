@@ -2409,3 +2409,16 @@ and tool schema participate in saved-session fingerprints, start a fresh Space
 Wars session rather than reopening older saved Space Wars sessions. Coding and
 Mouse profiles, conversation schema versions, model locks, and goldens are
 unchanged.
+
+## SpacewarsV1 stage-session compaction and multimodal budget accounting (2026-12-29)
+
+`spacewars_stage_session` raises its normal-response compaction threshold from
+2,400 to 7,200 encoded bytes (keeping 960 bytes for failed/uncertain responses)
+so typical Clock `SceneState` payloads pass through uncompacted, and inserts a
+validated director-summary `scene` tier (actor IDs, rounded coordinates,
+postures, active leases, and Clock stage bounds) ahead of the minimal
+`actor_count`-only fallback in both `playtime-chat` and `playtime-engine`.
+Multimodal tool-result fitting (`Policy::fit_result`) and controller aggregate
+output-byte accounting now reserve and charge the exact retained text overhead
+of `tool_message_with_images` attachments. Saved session schema versions, tool
+schemas, prompts, model locks, and goldens are unchanged.
