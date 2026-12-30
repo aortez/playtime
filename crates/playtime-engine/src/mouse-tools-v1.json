@@ -639,7 +639,7 @@
     "type": "function",
     "function": {
       "name": "set_console",
-      "description": "1.69\" touch console UI/audio.",
+      "description": "1.69\" console UI/audio (ASCII).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -744,14 +744,10 @@
     "type": "function",
     "function": {
       "name": "reset_map",
-      "description": "Reset map and clear pose_uncertain.",
+      "description": "Reset map (keeps pins) & pose_uncertain when idle.",
       "parameters": {
         "type": "object",
-        "properties": {
-          "keep_landmarks": {
-            "type": "boolean"
-          }
-        },
+        "properties": {},
         "additionalProperties": false
       }
     }

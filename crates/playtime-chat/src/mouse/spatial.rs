@@ -756,36 +756,31 @@ fn compact_space(m: &SpatialMap) -> Value {
     out
 }
 
-/// Progressively shorten optional list tails so `get_map_image`'s structured JSON stays
-/// safely under the engine's per-call tool-result quota (including 2-tool batches at 8 KiB)
-/// without losing essential navigation fields (`revision`, `pose`, `viewpoints`, `fusion`).
-fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
-    let encoded_len = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
-    if encoded_len(result) <= max_bytes {
+/// Progressively shorten optional fields so `get_map_image`'s exact engine-charged
+/// multimodal message size (canonical escaped text + image metadata overhead) fits safely
+/// under the 2-tool 8 KiB quota without ever triggering `context_truncated`.
+fn fit_map_result_budget(result: &mut Value, images: &[ImageAttachment], max_bytes: u64) {
+    let charged = |v: &Value| {
+        playtime_engine::tool_message_with_images_text_bytes("get_map_image", v, images)
+    };
+    if charged(result) <= max_bytes {
         return;
     }
+    // 1. Trim older motion history and episodic logs first.
     for (parent_ptr, list_key, more_key) in [
-        (
-            "/space",
-            "tracked_low_obstacles",
-            "more_tracked_low_obstacles",
-        ),
-        ("/space", "tactile_obstacles", "more_tactile_obstacles"),
-        ("/body/console", "recent_events", "recent_events_omitted"),
-        ("", "experience", "experience_omitted"),
         ("/body", "recent_steps", "recent_steps_omitted"),
-        ("/space", "landmarks", "more_landmarks"),
+        ("", "experience", "experience_omitted"),
+        ("/space", "recent_views", "more_recent_views"),
     ] {
         loop {
-            if encoded_len(result) <= max_bytes {
+            if charged(result) <= max_bytes {
                 return;
             }
-            let parent = if parent_ptr.is_empty() {
+            let Some(parent) = (if parent_ptr.is_empty() {
                 Some(&mut *result)
             } else {
                 result.pointer_mut(parent_ptr)
-            };
-            let Some(parent) = parent else {
+            }) else {
                 break;
             };
             let Some(arr) = parent.get_mut(list_key).and_then(Value::as_array_mut) else {
@@ -799,11 +794,98 @@ fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
             parent[more_key] = json!(prev + 1);
         }
     }
-    if encoded_len(result) > max_bytes
-        && let Some(space) = result.get_mut("space").and_then(Value::as_object_mut)
-    {
-        space.remove("sectors_deg_min_m_masked");
+    // 2. Trim verbose non-safety body prose/panels before touching spatial obstacles.
+    for (ptr, key) in [
+        ("/body", "charging_estimate_note"),
+        ("/body", "bus_load_note"),
+        ("/body/front_depth", "read_hint"),
+        ("/body/rear_depth", "read_hint"),
+        ("/body/console", "override"),
+        ("/body", "host"),
+        ("/body", "acoustic"),
+        ("/body", "camera_profile"),
+        ("/body", "identity"),
+        ("/body", "last_step"),
+        ("/body", "last_roam"),
+        ("/body", "motion_since_last_check"),
+        ("/space", "sectors_deg_min_m_masked"),
+        ("/space", "trail_summary"),
+    ] {
+        if charged(result) <= max_bytes {
+            return;
+        }
+        if let Some(obj) = result.pointer_mut(ptr).and_then(Value::as_object_mut) {
+            obj.remove(key);
+        }
     }
+    // 3. Trim console event tails and obstacle/landmark lists while keeping newest/nearest items.
+    for (parent_ptr, list_key, more_key) in [
+        ("/body/console", "recent_events", "recent_events_omitted"),
+        (
+            "/space",
+            "tracked_low_obstacles",
+            "more_tracked_low_obstacles",
+        ),
+        ("/space", "tactile_obstacles", "more_tactile_obstacles"),
+        ("/space", "landmarks", "more_landmarks"),
+    ] {
+        loop {
+            if charged(result) <= max_bytes {
+                return;
+            }
+            let Some(parent) = result.pointer_mut(parent_ptr) else {
+                break;
+            };
+            let Some(arr) = parent.get_mut(list_key).and_then(Value::as_array_mut) else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            arr.pop();
+            let prev = parent.get(more_key).and_then(Value::as_u64).unwrap_or(0);
+            parent[more_key] = json!(prev + 1);
+        }
+    }
+    if charged(result) <= max_bytes {
+        return;
+    }
+    // 4. Final bounded fallback preserving essential navigation, fusion, lift, and uncertainty state.
+    let mut minimal_space = json!({
+        "revision": result["space"]["revision"],
+        "pose": result["space"]["pose"],
+        "viewpoints": result["space"]["viewpoints"],
+    });
+    if result["space"]["pose_uncertain"] == true {
+        minimal_space["pose_uncertain"] = json!(true);
+        if let Some(r) = result["space"]
+            .get("pose_uncertain_reason")
+            .filter(|v| !v.is_null())
+        {
+            minimal_space["pose_uncertain_reason"] = r.clone();
+        }
+    }
+    let mut minimal_body = json!({
+        "tether_state": result["body"]["tether_state"],
+        "motion_armed": result["body"]["motion_armed"],
+        "motion_mode": result["body"]["motion_mode"],
+        "forward_clearance_m": result["body"]["forward_clearance_m"],
+        "world": {
+            "fusion": result["body"]["world"]["fusion"],
+        }
+    });
+    for key in ["lift_latched", "lift_event_id", "lift_hold_active"] {
+        if let Some(v) = result["body"].get(key).filter(|v| !v.is_null()) {
+            minimal_body[key] = v.clone();
+        }
+    }
+    *result = json!({
+        "ok": true,
+        "image_sha256": result["image_sha256"],
+        "budget_compacted": true,
+        "body": minimal_body,
+        "space": minimal_space,
+    });
 }
 
 impl MouseWorkspace {
@@ -831,7 +913,21 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Outcome> {
-        let body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        let mut body = self.fetch_vitals(deadline, cancel.clone()).await?;
+        // N2: Detect external server map resets via increasing `world.map_epoch` so
+        // pre-reset visual sightlines and poses are excluded from the new map frame.
+        if let Some(ep) = body.pointer("/world/map_epoch").and_then(Value::as_u64) {
+            if self.last_live_map_epoch.is_some_and(|prev| ep > prev) {
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
+            }
+            self.last_live_map_epoch = Some(ep);
+        }
+        // B2: Avoid duplicating tactile obstacles in both `body.world` and `space`.
+        if let Some(world) = body.get_mut("world").and_then(Value::as_object_mut) {
+            world.remove("tactile_obstacles");
+            world.remove("more_tactile_obstacles");
+        }
         let mut map = self.get_scene(deadline, cancel.clone()).await?;
         map.sightings = self.views.map_sightlines(32);
         if self.sim.is_none() {
@@ -861,7 +957,7 @@ impl MouseWorkspace {
             }
         }
         let mut space = compact_space(&map);
-        let recent_views = self.views.list_recent(8);
+        let recent_views = self.views.list_recent_current_epoch(8);
         if !recent_views.is_empty() {
             space["recent_views"] = Value::Array(recent_views);
         }
@@ -947,13 +1043,11 @@ impl MouseWorkspace {
             "experience": self.recent,
             "purpose": {"mission": self.mission}
         });
-        fit_map_result_budget(&mut result, 7_600);
+        let images = vec![img];
+        fit_map_result_budget(&mut result, &images, 7_800);
         self.publish_scratch_bytes("latest_map.png", &png);
         self.publish_scratch_json("map_state.json", &result);
-        Ok(Outcome::ToolWithImages {
-            result,
-            images: vec![img],
-        })
+        Ok(Outcome::ToolWithImages { result, images })
     }
     pub(super) fn remember(&mut self, req: &ToolRequest, outcome: &Outcome) {
         if !matches!(

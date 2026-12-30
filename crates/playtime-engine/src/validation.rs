@@ -233,12 +233,15 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                     let Some(s) = val.as_str() else {
                         return Some(format!("set_console {field} must be a string"));
                     };
-                    if s.trim().is_empty()
-                        || s.chars().count() > max_len
-                        || s.chars().any(char::is_control)
+                    let trimmed = s.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > max_len
+                        || !trimmed
+                            .chars()
+                            .all(|c| c.is_ascii() && !c.is_ascii_control())
                     {
                         return Some(format!(
-                            "set_console {field} must be 1..={max_len} printable characters"
+                            "set_console {field} must be 1..={max_len} printable ASCII characters"
                         ));
                     }
                 }
@@ -1184,9 +1187,11 @@ mod tests {
         assert!(validate_call(&tools, "set_console", &json!({"mood":"angry"})).is_some());
         assert!(validate_call(&tools, "set_console", &json!({"bl":5})).is_some());
         assert!(validate_call(&tools, "set_console", &json!({"pill":"   "})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"thought":"爱你"})).is_some());
+        assert!(validate_call(&tools, "set_console", &json!({"speak":"hi 你好"})).is_some());
         assert!(validate_call(&tools, "set_console", &json!({"gaze":[120,0]})).is_some());
         assert!(validate_call(&tools, "reset_map", &json!({})).is_none());
-        assert!(validate_call(&tools, "reset_map", &json!({"keep_landmarks":false})).is_none());
+        assert!(validate_call(&tools, "reset_map", &json!({"keep_landmarks":false})).is_some());
 
         let scratch_tools = playtime_protocol::scratchpad::scratchpad_tool_schemas();
         assert!(

@@ -3882,12 +3882,31 @@ async fn console_vitals_set_console_reset_map_lift_veto_and_map_tactile_overlays
             json!({"revision": 5, "pose": pose, "viewpoints": []}),
         ),
         reply("GET /lidar/sectors", json!({"sectors": []})),
-        // 6. reset_map posts POST /map/reset?keep_landmarks=1
+        // 6. reset_map checks fresh idle GET /status, then posts POST /map/reset?keep_landmarks=1
+        //    using moused's actual map_json_at response shape.
+        console_status(false, false, true),
         reply(
             "POST /map/reset?keep_landmarks=1",
-            json!({"revision": 6, "map_epoch": 3, "pose_uncertain": false}),
+            json!({"ok": true, "revision": 6, "pose_uncertain": false}),
         ),
-        // 7. set_console when daemon lacks --console (404) returns ok:false cleanly
+        // 7. N1: malformed or ok=false HTTP 200 reset response must NOT claim ok=true.
+        console_status(false, false, true),
+        reply("POST /map/reset?keep_landmarks=1", json!({})),
+        console_status(false, false, true),
+        reply(
+            "POST /map/reset?keep_landmarks=1",
+            json!({"ok": false, "error": "busy"}),
+        ),
+        // 8. B1: externally moving/roaming rover vetoes reset_map without posting /map/reset.
+        reply(
+            "GET /status",
+            json!({
+                "power": {"state": "discharging", "tether_state": "disconnected"},
+                "hardware": {"camera": {"mount": "fixed"}},
+                "motion": {"motion_enabled": true, "mode": "idle", "roam": {"active": true}}
+            }),
+        ),
+        // 9. set_console when daemon lacks --console (404) returns ok:false cleanly.
         Reply {
             route: "POST /console",
             status: 404,
@@ -3943,7 +3962,7 @@ async fn console_vitals_set_console_reset_map_lift_veto_and_map_tactile_overlays
         "set_console",
         json!({
             "mood": "petted",
-            "pill": "THANKS!",
+            "pill": "thanks!",
             "thought": "That felt nice!",
             "gaze": [25, -10],
             "page": "thought",
@@ -3966,12 +3985,33 @@ async fn console_vitals_set_console_reset_map_lift_veto_and_map_tactile_overlays
     assert_eq!(map_img["space"]["pose_uncertain_reason"], "console_lift");
     assert_eq!(map_img["space"]["tactile_obstacles"][0]["id"], 3);
     assert_eq!(map_img["space"]["tactile_obstacles"][0]["dir"], "front");
+    assert!(
+        map_img["body"]["world"].get("tactile_obstacles").is_none(),
+        "B2: tactile_obstacles must not be duplicated in body.world when already in space"
+    );
 
     let reset = call(&mut ws, "reset_map", json!({})).await;
     assert_eq!(reset["ok"], true, "{reset}");
     assert_eq!(reset["keep_landmarks"], true);
-    assert_eq!(reset["map_epoch"], 3);
+    assert_eq!(reset["revision"], 6);
     assert_eq!(reset["pose_uncertain"], false);
+
+    // N1: Empty `{}` and `{"ok":false}` HTTP 200 reset replies must fail closed.
+    let reset_empty = call(&mut ws, "reset_map", json!({})).await;
+    assert_eq!(reset_empty["ok"], false, "{reset_empty}");
+    let reset_busy = call(&mut ws, "reset_map", json!({})).await;
+    assert_eq!(reset_busy["ok"], false, "{reset_busy}");
+    assert_eq!(reset_busy["error"], "busy");
+
+    // B1: Externally roaming rover vetoes reset_map cleanly without issuing POST /map/reset.
+    let reset_roam = call(&mut ws, "reset_map", json!({})).await;
+    assert_eq!(reset_roam["vetoed"], true);
+    assert_eq!(reset_roam["reason"], "motion_busy");
+
+    // B1: Explicitly attempting keep_landmarks=false is refused.
+    let reset_drop = call(&mut ws, "reset_map", json!({"keep_landmarks": false})).await;
+    assert_eq!(reset_drop["vetoed"], true);
+    assert_eq!(reset_drop["reason"], "landmarks_protected");
 
     let missing = call(&mut ws, "set_console", json!({"voice": "squeak"})).await;
     assert_eq!(missing["ok"], false);
@@ -3980,32 +4020,343 @@ async fn console_vitals_set_console_reset_map_lift_veto_and_map_tactile_overlays
         "expected HTTP 404 console error, got {missing}"
     );
 
+    // N4: Non-ASCII text is rejected before dispatch (no extra HTTP call).
+    let non_ascii = call(
+        &mut ws,
+        "set_console",
+        json!({"clear": true, "thought": "爱你", "speak": "你好"}),
+    )
+    .await;
+    assert_eq!(non_ascii["ok"], false);
+    assert!(non_ascii["error"].as_str().unwrap().contains("ASCII"));
+
+    // B1: Disarmed live workspace must veto reset_map without sending any HTTP request.
+    ws.allow_motion = false;
+    let reset_disarmed = call(&mut ws, "reset_map", json!({})).await;
+    assert_eq!(reset_disarmed["vetoed"], true);
+    assert_eq!(reset_disarmed["reason"], "motion_disabled");
+
     let posted = server.await.unwrap();
-    assert_eq!(posted.len(), 3);
+    assert_eq!(posted.len(), 5);
     assert_eq!(posted[0]["source"], "llm");
     assert_eq!(posted[0]["mood"], "petted");
+    assert_eq!(posted[0]["pill"], "THANKS!");
     assert_eq!(posted[0]["thought"], "That felt nice!");
     assert_eq!(posted[0]["voice"], "happy");
     assert_eq!(posted[1], json!({}));
-    assert_eq!(posted[2]["voice"], "squeak");
+    assert_eq!(posted[2], json!({}));
+    assert_eq!(posted[3], json!({}));
+    assert_eq!(posted[4]["voice"], "squeak");
+}
 
-    // Simulated workspace also supports set_console and reset_map cleanly.
-    let mut sim_ws = MouseWorkspace::open(
-        MouseTarget::Simulated(SimMouseConfig::default()),
-        false,
-        "unused".into(),
-    )
-    .unwrap();
-    let sim_c = call(
-        &mut sim_ws,
-        "set_console",
-        json!({"mood": "happy", "pill": "HI", "thought": "Sim ready", "page": "thought"}),
-    )
+#[tokio::test]
+async fn survey_pivot_rechecks_lift_state_between_legs() {
+    // Q2: A 180° survey turn splits into two 90° legs. If lift_latched flips true after
+    // leg 1 completes, leg 2 MUST be vetoed with reason="lift_latched" before POST /step.
+    let status_idle = |latched: bool| {
+        reply(
+            "GET /status",
+            json!({
+                "power": {"state": "discharging", "tether_state": "disconnected"},
+                "hardware": {"camera": {"mount": "fixed"}},
+                "motion": {
+                    "motion_enabled": true,
+                    "mode": "idle",
+                    "lift_latched": latched,
+                    "lift_event_id": if latched { json!(5) } else { Value::Null },
+                    "lidar": {"forward_clearance_m": 0.9}
+                },
+                "console": {
+                    "enabled": true,
+                    "connected": true,
+                    "lift_latched": latched,
+                    "lift_event_id": if latched { json!(5) } else { Value::Null }
+                }
+            }),
+        )
+    };
+    let (mut ws, server) = fixture(vec![
+        // Leg 1 preflight -> ok
+        status_idle(false),
+        // Leg 1 POST /step -> accepted & settled
+        Reply {
+            status: 202,
+            ..reply("POST /step", json!({"ok": true, "step_id": 11}))
+        },
+        reply(
+            "GET /motion",
+            json!({"mode": "idle", "last_step": {"step_id": 11, "stop_reason": "target_reached", "settled_at_rest": true, "gyro_deg": 90.0}}),
+        ),
+        // Leg 2 preflight -> lift_latched became true! Must NOT POST /step for leg 2!
+        status_idle(true),
+    ])
     .await;
-    assert_eq!(sim_c["ok"], true);
-    assert_eq!(sim_c["source"], "simulated");
-    assert_eq!(sim_c["override"]["mood"], "happy");
-    let sim_r = call(&mut sim_ws, "reset_map", json!({"keep_landmarks": false})).await;
-    assert_eq!(sim_r["ok"], true);
-    assert_eq!(sim_r["pose_uncertain"], false);
+
+    let veto = ws
+        .execute_survey_pivot_delta(
+            180.0,
+            Instant::now() + Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(veto.as_deref(), Some("lift_latched"));
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 1, "only leg 1 should POST /step: {posted:?}");
+}
+
+#[tokio::test]
+async fn dense_get_map_image_plus_get_vitals_batch_survives_engine_fitting_without_truncation() {
+    // B2: Real two-tool (get_map_image + get_vitals) harness turn under 16,384 B output_bytes
+    // with 16 tactile bumps, 3 viewpoints, 32 trail points, and rich console/host telemetry.
+    // Verify the model receives complete structured map JSON (NOT context_truncated!).
+    use playtime_core::{CommonLimits, RunMode, Sha256Digest, StopReason};
+    use playtime_engine::{
+        ModelResponse, ToolPolicy,
+        chat::ConversationConfig,
+        compaction::CompactionSettings,
+        execution::{ExecutionConfig, ToolProfile},
+    };
+    use playtime_harness::Session;
+    use std::collections::VecDeque;
+
+    struct Scripted {
+        replies: VecDeque<ModelResponse>,
+        seen: Vec<playtime_engine::ModelRequest>,
+    }
+    #[async_trait::async_trait]
+    impl crate::runtime::Effects for Scripted {
+        async fn execute(
+            &mut self,
+            effect: &Effect,
+            _deadline: Instant,
+            _cancel: CancellationToken,
+            _chunks: mpsc::Sender<Value>,
+        ) -> Outcome {
+            let EffectKind::Model(req) = &effect.kind else {
+                return Outcome::Failed("unexpected effect".into());
+            };
+            self.seen.push(req.clone());
+            let response = self.replies.pop_front().expect("reply");
+            let finish = if response.message["tool_calls"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+            {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            Outcome::ModelCompleted {
+                response,
+                finish_reason: finish.into(),
+            }
+        }
+        async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    let bumps: Vec<Value> = (1..=16)
+        .map(|i| {
+            json!({
+                "id": i,
+                "x_m": 0.05 * i as f64,
+                "y_m": 0.30,
+                "radius_m": 0.08,
+                "dir": "front",
+                "peak_mg": 480 + i * 10,
+                "created_mono_ms": 1000 * i,
+                "expires_mono_ms": 91000 + 1000 * i,
+                "hits": 2
+            })
+        })
+        .collect();
+    let trail: Vec<Value> = (0..32)
+        .map(|i| json!({"x_m": 0.02 * i as f64, "y_m": 0.01 * i as f64, "heading_deg": 5.0 * i as f64}))
+        .collect();
+    let rich_status = || {
+        reply(
+            "GET /status",
+            json!({
+                "uptime_s": 900.0,
+                "sensor_rig": "centered",
+                "hardware": {
+                    "camera": {"mount": "fixed", "source": "rpicam", "horizontal_fov_deg": 102.0, "projection_calibrated": true},
+                    "front_depth": {"enabled": true, "calibration": "mouse_r06_3p5_v1"},
+                    "rear_depth": {"enabled": true, "calibration": "mouse_r02_rear_15_v1"}
+                },
+                "host": {"cpu_usage_ratio": 0.25, "cpu_temp_c": 52.0, "cpu_freq_mhz": 1800.0, "cpu_governor": "ondemand", "cpu_cores": 4, "mem_used_bytes": 500_000_000u64, "mem_total_bytes": 4_000_000_000u64},
+                "power": {"v_volts": 11.9, "state": "discharging", "tether_state": "disconnected", "level": "ok", "soc_pct": 80.0},
+                "motion": {"motion_enabled": true, "mode": "idle", "lidar": {"forward_clearance_m": 0.88}},
+                "world": {
+                    "revision": 12,
+                    "map_epoch": 3,
+                    "pose": {"x_m": 0.62, "y_m": 0.31, "heading_deg": 155.0},
+                    "pose_uncertain": true,
+                    "pose_uncertain_reason": "console_lift",
+                    "tactile_obstacles": bumps,
+                    "fusion": {"live_tof_available": true, "tracked_low_obstacles": 1, "tactile_obstacles_count": 16}
+                },
+                "console": {
+                    "enabled": true, "connected": true, "session_ready": true, "page": "face", "backlight_pct": 85,
+                    "lift_latched": false, "lift_hold_active": false, "bump_count": 16,
+                    "surface": {"surface": "rough", "vib_rms_mg": 140, "vib_ema_mg": 120.5, "rough_active": true, "rough_transitions": 4, "age_ms": 100},
+                    "recent_events": [
+                        {"seq": 20, "kind": "action", "detail": {"act": "pet", "accepted": true}},
+                        {"seq": 19, "kind": "bump", "detail": {"dir": "front", "mg": 640, "reflex_triggered": true, "obstacle_marked": true}}
+                    ]
+                }
+            }),
+        )
+    };
+    let pose = json!({"x_m": 0.62, "y_m": 0.31, "heading_deg": 155.0});
+    let (mut ws, server) = fixture(vec![
+        // check_ready
+        rich_status(),
+        // get_map_image
+        rich_status(),
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": 12, "pose": pose, "trail": trail,
+                "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": "#..............?"},
+                "landmarks": [],
+                "tracked_low_obstacles": [{"id": 1, "x_m": 0.2, "y_m": 0.4, "z_m": 0.06, "radius_m": 0.09, "state": "observed", "hits": 5}],
+                "tactile_obstacles": bumps,
+                "pose_uncertain": true,
+                "pose_uncertain_reason": "console_lift"
+            }),
+        ),
+        reply(
+            "GET /viewpoints",
+            json!({
+                "revision": 12, "pose": pose,
+                "viewpoints": [
+                    {"id": "A", "pose": {"x_m": 0.8, "y_m": 0.4, "heading_deg": 90.0}, "path_world": [[0.62, 0.31], [0.8, 0.4]], "predicted_unknown_m2": 0.5},
+                    {"id": "B", "pose": {"x_m": 0.4, "y_m": 0.5, "heading_deg": 45.0}, "path_world": [[0.62, 0.31], [0.4, 0.5]], "predicted_unknown_m2": 0.4},
+                    {"id": "C", "pose": {"x_m": 0.5, "y_m": 0.1, "heading_deg": 180.0}, "path_world": [[0.62, 0.31], [0.5, 0.1]], "predicted_unknown_m2": 0.3}
+                ]
+            }),
+        ),
+        reply("GET /lidar/sectors", json!({"scan_age_ms": 15, "sectors": []})),
+        // get_vitals (2nd tool in the same batch!)
+        rich_status(),
+    ])
+    .await;
+
+    let dir = std::env::temp_dir().join(format!(
+        "playtime-mouse-b2-batch-{}",
+        playtime_local::Token::generate().unwrap().expose()
+    ));
+    let session_dir = dir.join("session");
+    ws.notes_path = dir.join("mouse-notes.md");
+    let config = ConversationConfig {
+        schema_version: 2,
+        model: Sha256Digest::new("1".repeat(64)).unwrap(),
+        workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+        instructions: crate::prompt::AgentPrompt::Playtime.mouse_instructions(),
+        inventory: ws.inventory(),
+        mode: RunMode::Simulation,
+        execution: ExecutionConfig {
+            tool_profile: ToolProfile::MouseV1,
+            tool_policy: ToolPolicy::Simulation,
+            sampling_seed: 42,
+            limits: CommonLimits {
+                wall_seconds: 120.try_into().unwrap(),
+                generated_tokens: 4096.try_into().unwrap(),
+                tokens_per_call: 1024.try_into().unwrap(),
+                context_tokens: 65536.try_into().unwrap(),
+                model_seconds: 60.try_into().unwrap(),
+                command_seconds: 30.try_into().unwrap(),
+                output_bytes: 16384.try_into().unwrap(),
+                log_bytes: (4 * 1024 * 1024).try_into().unwrap(),
+            },
+            workshop: None,
+            scratchpad: false,
+        },
+        compaction: CompactionSettings {
+            allow_finish_run: false,
+            summary_tokens: 1024.try_into().unwrap(),
+            ..Default::default()
+        },
+    };
+    let session = Session::create(&session_dir, config).unwrap();
+    let ws = Arc::new(Mutex::new(ws));
+    let effects = Arc::new(Mutex::new(MouseEffects {
+        inner: Scripted {
+            replies: VecDeque::from([
+                ModelResponse {
+                    message: json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"function": {"name": "get_map_image", "arguments": {}}},
+                            {"function": {"name": "get_vitals", "arguments": {}}}
+                        ]
+                    }),
+                    done: true,
+                    generated_tokens: Some(25),
+                    prompt_tokens: Some(4000),
+                },
+                ModelResponse {
+                    message: json!({"role": "assistant", "content": "Checked map and vitals."}),
+                    done: true,
+                    generated_tokens: Some(12),
+                    prompt_tokens: Some(7000),
+                },
+            ]),
+            seen: Vec::new(),
+        },
+        workspace: ws,
+    }));
+    let (tx, _rx) = crate::runtime::events();
+    let done = crate::runtime::run_turn(
+        session,
+        "Inspect map and vitals.".into(),
+        effects.clone(),
+        tx,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.result.reason, StopReason::AgentFinished);
+
+    let guard = effects.lock().await;
+    let req2 = &guard.inner.seen[1];
+    let map_msg = req2
+        .messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_name"] == "get_map_image")
+        .expect("get_map_image tool message in model request");
+    let map_text = map_msg["content"][0]["text"]
+        .as_str()
+        .expect("map text part");
+    let map_json: Value = serde_json::from_str(map_text).expect("valid map JSON");
+    assert!(
+        map_json.get("context_truncated").is_none(),
+        "get_map_image MUST NOT be replaced by context_truncated: {map_text}"
+    );
+    assert_eq!(map_json["space"]["revision"], 12);
+    assert_eq!(map_json["space"]["pose_uncertain"], true);
+    assert_eq!(map_json["space"]["viewpoints"].as_array().unwrap().len(), 3);
+    assert_eq!(map_msg["content"][1]["type"], "image");
+
+    let vitals_msg = req2
+        .messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_name"] == "get_vitals")
+        .expect("get_vitals tool message");
+    let vitals_json: Value = serde_json::from_str(vitals_msg["content"].as_str().unwrap()).unwrap();
+    assert!(vitals_json.get("context_truncated").is_none());
+    // N3: Newest 12 tactile obstacles (IDs 16 down to 5) survive, not oldest 1..12!
+    let t_obs = vitals_json["world"]["tactile_obstacles"]
+        .as_array()
+        .unwrap();
+    assert_eq!(t_obs.len(), 12);
+    assert_eq!(t_obs[0]["id"], 16);
+    assert_eq!(t_obs[11]["id"], 5);
+    assert_eq!(vitals_json["world"]["more_tactile_obstacles"], 4);
+
+    let _ = fs::remove_dir_all(&dir);
+    server.await.unwrap();
 }

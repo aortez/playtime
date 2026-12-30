@@ -32,6 +32,8 @@ pub struct VisualView {
     pub landmarks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default)]
+    pub map_epoch: u64,
 }
 
 impl VisualView {
@@ -65,6 +67,8 @@ impl VisualView {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ViewStore {
     next_id: u64,
+    #[serde(default)]
+    current_map_epoch: u64,
     views: Vec<VisualView>,
 }
 
@@ -130,9 +134,20 @@ impl ViewStore {
             label,
             landmarks: Vec::new(),
             note: None,
+            map_epoch: self.current_map_epoch,
         });
         self.trim_to_cap();
         view_id
+    }
+
+    pub fn current_map_epoch(&self) -> u64 {
+        self.current_map_epoch
+    }
+
+    /// Advance the active map epoch after a map reset so pre-reset camera poses
+    /// no longer appear as current map sightlines or `space.recent_views`.
+    pub fn advance_map_epoch(&mut self) {
+        self.current_map_epoch = self.current_map_epoch.saturating_add(1);
     }
 
     fn trim_to_cap(&mut self) {
@@ -199,6 +214,22 @@ impl ViewStore {
             .iter()
             .rev()
             .take(limit)
+            .map(|v| {
+                let mut item = v.compact_json();
+                if v.map_epoch != self.current_map_epoch {
+                    item["historical_map_frame"] = json!(true);
+                }
+                item
+            })
+            .collect()
+    }
+
+    pub fn list_recent_current_epoch(&self, limit: usize) -> Vec<Value> {
+        self.views
+            .iter()
+            .rev()
+            .filter(|v| v.map_epoch == self.current_map_epoch)
+            .take(limit)
             .map(VisualView::compact_json)
             .collect()
     }
@@ -207,12 +238,15 @@ impl ViewStore {
         self.views.len()
     }
 
-    /// Deduplicated camera capture poses (true chassis pose + heading, never
-    /// fabricating an uncalibrated lens cone) for subtle map sightline ticks.
+    /// Deduplicated camera capture poses from the current map epoch (true chassis pose + heading,
+    /// never fabricating an uncalibrated lens cone) for subtle map sightline ticks.
     pub fn map_sightlines(&self, max_items: usize) -> Vec<MapPose> {
         let mut out: Vec<MapPose> = Vec::new();
         for view in self.views.iter().rev() {
-            if !view.pose.position.finite() || !view.pose.heading_deg.is_finite() {
+            if view.map_epoch != self.current_map_epoch
+                || !view.pose.position.finite()
+                || !view.pose.heading_deg.is_finite()
+            {
                 continue;
             }
             let duplicate = out.iter().any(|existing| {

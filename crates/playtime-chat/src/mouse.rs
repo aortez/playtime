@@ -128,6 +128,7 @@ struct SimState {
     console_bl: u8,
     console_vol: u8,
     console_override: Option<Value>,
+    console_override_expires_at: Option<Instant>,
 }
 
 pub struct MouseWorkspace {
@@ -142,6 +143,7 @@ pub struct MouseWorkspace {
     oled_supported: bool,
     console_supported: bool,
     motion_dispatched: bool,
+    last_live_map_epoch: Option<u64>,
     mission: String,
     recent: std::collections::VecDeque<Value>,
     views: views::ViewStore,
@@ -211,6 +213,7 @@ impl MouseWorkspace {
                     console_bl: 85,
                     console_vol: 70,
                     console_override: None,
+                    console_override_expires_at: None,
                 };
                 state.scan();
                 (MouseTarget::Simulated(cfg), None, Some(state))
@@ -230,6 +233,7 @@ impl MouseWorkspace {
             oled_supported: false,
             console_supported: false,
             motion_dispatched: false,
+            last_live_map_epoch: None,
             mission: String::new(),
             recent,
             views,
@@ -804,7 +808,36 @@ impl MouseWorkspace {
                 } else {
                     "discharging"
                 };
-                let out = json!({
+                let now = Instant::now();
+                let active_override = sim.console_override.as_ref().and_then(|ov| {
+                    if sim
+                        .console_override_expires_at
+                        .is_some_and(|exp| now >= exp)
+                    {
+                        None
+                    } else {
+                        let mut ov = ov.clone();
+                        if let Some(exp) = sim.console_override_expires_at
+                            && let Some(obj) = ov.as_object_mut()
+                        {
+                            let rem = exp.saturating_duration_since(now).as_secs_f64();
+                            obj.insert("expires_in_s".into(), json!(round1(rem)));
+                        }
+                        Some(ov)
+                    }
+                });
+                let mut sim_console = json!({
+                    "connected": true,
+                    "session_ready": true,
+                    "page": sim.console_page,
+                    "backlight_pct": sim.console_bl,
+                    "lift_latched": false,
+                    "lift_hold_active": false,
+                });
+                if let Some(ov) = active_override {
+                    sim_console["override"] = ov;
+                }
+                let mut out = json!({
                     "ok": true,
                     "source": "simulated",
                     "battery_v": sim.battery_v,
@@ -830,7 +863,14 @@ impl MouseWorkspace {
                     "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
+                    "console": sim_console,
                 });
+                if sim.pose_uncertain {
+                    out["world"] = json!({
+                        "pose_uncertain": true,
+                        "pose_uncertain_reason": "console_lift",
+                    });
+                }
                 self.publish_scratch_json("vitals.json", &out);
                 Ok(out)
             }
@@ -1301,6 +1341,9 @@ impl MouseWorkspace {
         }
         if let Some(note) = &view.note {
             result["note"] = json!(note);
+        }
+        if view.map_epoch != self.views.current_map_epoch() {
+            result["historical_map_frame"] = json!(true);
         }
         Outcome::ToolWithImages {
             result,
@@ -2161,14 +2204,21 @@ impl MouseWorkspace {
                 let trimmed = s.trim();
                 if trimmed.is_empty()
                     || trimmed.chars().count() > max_len
-                    || trimmed.chars().any(char::is_control)
+                    || !trimmed
+                        .chars()
+                        .all(|c| c.is_ascii() && !c.is_ascii_control())
                 {
                     return Ok(json!({
                         "ok": false,
-                        "error": format!("{field} must be 1..={max_len} printable characters"),
+                        "error": format!("{field} must be 1..={max_len} printable ASCII characters"),
                     }));
                 }
-                body.insert(field.into(), json!(trimmed));
+                let normalized = if field == "pill" {
+                    trimmed.to_ascii_uppercase()
+                } else {
+                    trimmed.to_owned()
+                };
+                body.insert(field.into(), json!(normalized));
                 if is_ov {
                     has_override = true;
                 }
@@ -2283,8 +2333,17 @@ impl MouseWorkspace {
                 }
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
+                let now = Instant::now();
+                if sim
+                    .console_override_expires_at
+                    .is_some_and(|exp| now >= exp)
+                {
+                    sim.console_override = None;
+                    sim.console_override_expires_at = None;
+                }
                 if body.get("clear") == Some(&json!(true)) {
                     sim.console_override = None;
+                    sim.console_override_expires_at = None;
                 }
                 if let Some(p) = body.get("page").and_then(Value::as_str) {
                     sim.console_page = p.to_owned();
@@ -2296,6 +2355,9 @@ impl MouseWorkspace {
                     sim.console_vol = vol as u8;
                 }
                 if has_override {
+                    let ttl_s = body.get("ttl_s").and_then(Value::as_f64).unwrap_or(30.0);
+                    sim.console_override_expires_at =
+                        (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
                     let mut ov = sim
                         .console_override
                         .as_ref()
@@ -2324,7 +2386,14 @@ impl MouseWorkspace {
                     "backlight_pct": sim.console_bl,
                 });
                 if let Some(ov) = &sim.console_override {
-                    out["override"] = ov.clone();
+                    let mut ov_json = ov.clone();
+                    if let Some(exp) = sim.console_override_expires_at
+                        && let Some(obj) = ov_json.as_object_mut()
+                    {
+                        let rem = exp.saturating_duration_since(now).as_secs_f64();
+                        obj.insert("expires_in_s".into(), json!(round1(rem)));
+                    }
+                    out["override"] = ov_json;
                 }
                 if body.get("clear") == Some(&json!(true)) {
                     out["cleared"] = json!(true);
@@ -2341,57 +2410,109 @@ impl MouseWorkspace {
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        // B1: Always preserve landmarks from the LLM tool (dropping keep-outs stays operator-only)
+        // and refuse to mutate map state while disarmed or while any controller is moving Mouse.
+        if args
+            .get("keep_landmarks")
+            .and_then(Value::as_bool)
+            .is_some_and(|keep| !keep)
+        {
+            return Ok(json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "landmarks_protected",
+                "error": "reset_map always preserves landmarks so keep-outs cannot be erased",
+            }));
+        }
         if self.motion_dispatched {
             return Ok(spatial::veto("previous_motion_unconfirmed"));
         }
-        let keep_landmarks = match args.get("keep_landmarks") {
-            None => true,
-            Some(v) => match v.as_bool() {
-                Some(b) => b,
-                None => {
-                    return Ok(json!({
-                        "ok": false,
-                        "error": "keep_landmarks must be a boolean",
-                    }));
-                }
-            },
-        };
-        self.offered = None;
+        if !self.allow_motion {
+            return Ok(spatial::veto("motion_disabled"));
+        }
         match (&self.target, &mut self.sim) {
             (MouseTarget::Live { .. }, _) => {
-                let path = if keep_landmarks {
-                    "/map/reset?keep_landmarks=1"
-                } else {
-                    "/map/reset?keep_landmarks=0"
-                };
+                // B1: Verify live supervisor is idle (not moving or roaming under another
+                // controller) BEFORE issuing POST /map/reset?keep_landmarks=1.
+                let pre_vitals = self.fetch_vitals(deadline, cancel.clone()).await?;
+                if pre_vitals["motion_mode"] != "idle"
+                    || pre_vitals["roam_active"] == true
+                    || pre_vitals["moving_now"] == true
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "vetoed": true,
+                        "reason": "motion_busy",
+                        "note": "Cannot reset map while Mouse is moving or roaming.",
+                    }));
+                }
+                let prior_epoch = pre_vitals
+                    .pointer("/world/map_epoch")
+                    .and_then(Value::as_u64);
                 let resp = self
-                    .live_post_json(path, Some(&json!({})), deadline, cancel)
+                    .live_post_json(
+                        "/map/reset?keep_landmarks=1",
+                        Some(&json!({})),
+                        deadline,
+                        cancel,
+                    )
                     .await?;
-                Ok(json!({
+                // N1: Require explicit ok=true from moused rather than manufacturing success.
+                if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let err = resp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("daemon did not confirm map reset");
+                    return Ok(json!({
+                        "ok": false,
+                        "source": "live",
+                        "error": err,
+                    }));
+                }
+                self.offered = None;
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
+                if let Some(ep) = prior_epoch {
+                    self.last_live_map_epoch = Some(ep.saturating_add(1));
+                }
+                let mut out = json!({
                     "ok": true,
                     "source": "live",
-                    "keep_landmarks": keep_landmarks,
-                    "revision": resp["revision"],
-                    "map_epoch": resp["map_epoch"],
-                    "pose_uncertain": resp["pose_uncertain"].as_bool().unwrap_or(false),
-                }))
+                    "keep_landmarks": true,
+                });
+                if let Some(rev) = resp.get("revision").filter(|v| !v.is_null()) {
+                    out["revision"] = rev.clone();
+                }
+                if let Some(ep) = resp.get("map_epoch").filter(|v| !v.is_null()) {
+                    out["map_epoch"] = ep.clone();
+                }
+                if let Some(unc) = resp.get("pose_uncertain").and_then(Value::as_bool) {
+                    out["pose_uncertain"] = json!(unc);
+                } else {
+                    out["pose_uncertain"] = Value::Null;
+                }
+                Ok(out)
             }
             (MouseTarget::Simulated(_), Some(sim)) => {
-                sim.pose = MapPose::default();
-                sim.trail = vec![Point::default()];
+                // B3: Keep the simulated rover at its true physical pose relative to room walls
+                // and retained keep-out pins, clear occupancy cells completely before rescanning,
+                // reset the trail to the current physical position, and advance the visual epoch.
+                self.offered = None;
+                sim.cells.fill(landmarks::UNKNOWN);
+                sim.trail = vec![sim.pose.position];
                 sim.frames.clear();
                 sim.inspection = Default::default();
                 sim.pose_uncertain = false;
-                if !keep_landmarks {
-                    sim.pins.clear();
-                }
                 sim.revision = sim.revision.saturating_add(1);
                 sim.scan();
+                self.views.advance_map_epoch();
+                self.views.save_for_notes(&self.notes_path);
                 Ok(json!({
                     "ok": true,
                     "source": "simulated",
-                    "keep_landmarks": keep_landmarks,
+                    "keep_landmarks": true,
                     "revision": sim.revision,
+                    "pose": sim.pose,
                     "pose_uncertain": false,
                 }))
             }
@@ -3523,9 +3644,7 @@ fn compact_rear_terrain_telemetry(rear: &Value) -> Value {
 }
 
 fn encoded_vitals_tool_message_bytes(out: &Value) -> usize {
-    let content = serde_json::to_string(out).unwrap_or_default();
-    let msg = json!({"role": "tool", "tool_name": "get_vitals", "content": content});
-    serde_json::to_string(&msg).map_or(usize::MAX, |s| s.len())
+    playtime_engine::tool_message_encoded_size("get_vitals", out) as usize
 }
 
 fn fit_vitals_to_budget(out: &mut Value) {
@@ -3550,27 +3669,7 @@ fn fit_vitals_to_budget(out: &mut Value) {
     {
         return;
     }
-    // 2. Trim older recent_steps and console recent_events history before touching live sensor grids.
-    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut)
-        && let Some(arr) = console
-            .get_mut("recent_events")
-            .and_then(Value::as_array_mut)
-        && arr.len() > 2
-    {
-        arr.truncate(2);
-    }
-    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
-    {
-        return;
-    }
-    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut) {
-        console.remove("recent_events");
-        console.remove("override");
-    }
-    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
-    {
-        return;
-    }
+    // 2. N3: Trim older recent_steps history FIRST so recent pet/bump/lift console events survive.
     for keep in [3usize, 1, 0] {
         if let Some(arr) = root.get_mut("recent_steps").and_then(Value::as_array_mut)
             && arr.len() > keep
@@ -3586,6 +3685,27 @@ fn fit_vitals_to_budget(out: &mut Value) {
         {
             return;
         }
+    }
+    // 2b. Trim console override / older event tail only after older steps are gone, keeping
+    //     up to 2 newest console events as long as possible.
+    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut) {
+        console.remove("override");
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
+    }
+    if let Some(console) = root.get_mut("console").and_then(Value::as_object_mut)
+        && let Some(arr) = console
+            .get_mut("recent_events")
+            .and_then(Value::as_array_mut)
+        && arr.len() > 2
+    {
+        arr.truncate(2);
+    }
+    if encoded_vitals_tool_message_bytes(&Value::Object(root.clone())) <= MAX_VITALS_TOOL_MSG_BYTES
+    {
+        return;
     }
     // 3. Drop static mount geometry dicts (calibration label remains).
     for section in ["front_depth", "rear_depth"] {
@@ -3734,10 +3854,10 @@ fn compact_world_summary(world: &Value) -> Value {
         .get("tactile_obstacles")
         .and_then(Value::as_array)
     {
-        let total = arr.len();
-        let trimmed: Vec<Value> = arr
+        // N3: Rank tactile obstacles newest/freshest first before applying the 12-item cap so
+        // the most recent impacts survive when more than 12 obstacles exist.
+        let mut parsed: Vec<((u64, u64, u64), Value)> = arr
             .iter()
-            .take(MAX_COMPACT_TACTILE_OBSTACLES)
             .filter_map(|item| {
                 let obj = item.as_object()?;
                 let id = obj.get("id")?.as_u64()?;
@@ -3748,16 +3868,34 @@ fn compact_world_summary(world: &Value) -> Value {
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite())
                     .unwrap_or(0.08);
-                Some(json!({
-                    "id": id,
-                    "x_m": round2(x_m),
-                    "y_m": round2(y_m),
-                    "radius_m": round2(radius_m),
-                    "dir": obj.get("dir").and_then(Value::as_str).unwrap_or("bump"),
-                    "peak_mg": obj.get("peak_mg").and_then(Value::as_u64).unwrap_or(0),
-                    "hits": obj.get("hits").and_then(Value::as_u64).unwrap_or(1),
-                }))
+                let exp = obj
+                    .get("expires_mono_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let created = obj
+                    .get("created_mono_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Some((
+                    (exp, created, id),
+                    json!({
+                        "id": id,
+                        "x_m": round2(x_m),
+                        "y_m": round2(y_m),
+                        "radius_m": round2(radius_m),
+                        "dir": obj.get("dir").and_then(Value::as_str).unwrap_or("bump"),
+                        "peak_mg": obj.get("peak_mg").and_then(Value::as_u64).unwrap_or(0),
+                        "hits": obj.get("hits").and_then(Value::as_u64).unwrap_or(1),
+                    }),
+                ))
             })
+            .collect();
+        parsed.sort_by(|a, b| b.0.cmp(&a.0));
+        let total = parsed.len();
+        let trimmed: Vec<Value> = parsed
+            .into_iter()
+            .take(MAX_COMPACT_TACTILE_OBSTACLES)
+            .map(|(_, v)| v)
             .collect();
         if let Some(w_obj) = compact_world.as_object_mut() {
             if trimmed.is_empty() {
@@ -4702,5 +4840,335 @@ mod tests {
         assert_eq!(rear_unavail["ok"], false);
         assert_eq!(rear_unavail["reason"], "no rear ToF frames received yet");
         assert!(rear_unavail.get("raw_mm").is_none());
+    }
+
+    #[tokio::test]
+    async fn sim_reset_preserves_physical_pose_camera_and_keepouts_and_console_ttl_expires() {
+        // B3 + N2 + N5: Simulated reset_map keeps physical pose, camera image invariance,
+        // and rear keep-out vetoes, clears pre-reset visual sightlines, and simulated console
+        // overrides expire on TTL and surface through get_vitals.
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-mouse-sim-reset-console-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("mouse-notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        let mut ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig {
+                charging: false,
+                tether_state: "disconnected".into(),
+                ..Default::default()
+            }),
+            true,
+            notes.clone(),
+        )
+        .unwrap();
+
+        // 1. Pivot 90 deg, capture camera before reset, pin keep-out 40 cm behind rover.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "pivot", "angle_deg": 90.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::ToolWithImages {
+            result: look_before,
+            images: imgs_before,
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected look image");
+        };
+        let v1_id = look_before["view_id"].as_str().unwrap().to_owned();
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "record_landmark".into(),
+                    arguments: json!({
+                        "name": "rear_box",
+                        "dx_m": -0.40,
+                        "dy_m": 0.0,
+                        "radius_m": 0.12,
+                        "low_obstacle": true
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(rev_before) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "reverse", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool");
+        };
+        assert_eq!(rev_before["reason"], "obstacle_veto");
+
+        // 2. Mark pose_uncertain, call reset_map -> physical pose, camera, and rear keep-out veto
+        //    must stay invariant while pre-reset views drop from space.recent_views!
+        ws.sim.as_mut().unwrap().pose_uncertain = true;
+        let Outcome::Tool(reset_res) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "reset_map".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected reset_map tool");
+        };
+        assert_eq!(reset_res["ok"], true);
+        assert_eq!(reset_res["pose_uncertain"], false);
+
+        let Outcome::Tool(rev_after) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "step".into(),
+                    arguments: json!({"kind": "reverse", "distance_m": 0.15}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected reverse after reset");
+        };
+        assert_eq!(
+            rev_after["reason"], "obstacle_veto",
+            "B3: reverse into retained keep-out must still veto after simulated reset_map"
+        );
+
+        let Outcome::ToolWithImages {
+            images: imgs_after, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected post-reset look");
+        };
+        assert_eq!(
+            imgs_before[0].sha256, imgs_after[0].sha256,
+            "B3: simulated camera image must be invariant across reset_map"
+        );
+
+        // N2: Recalling pre-reset view marks historical_map_frame=true; space.recent_views only
+        //     shows post-reset epoch views (not v1).
+        let Outcome::ToolWithImages {
+            result: recalled, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "recall_view".into(),
+                    arguments: json!({"view_id": v1_id}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected recalled view");
+        };
+        assert_eq!(recalled["historical_map_frame"], true);
+        let Outcome::ToolWithImages {
+            result: map_after, ..
+        } = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_map_image".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected map image");
+        };
+        let recent_ids: Vec<&str> = map_after["space"]["recent_views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["view_id"].as_str())
+            .collect();
+        assert!(
+            !recent_ids.contains(&v1_id.as_str()),
+            "N2: pre-reset view {v1_id} must not appear in current space.recent_views: {recent_ids:?}"
+        );
+
+        // N5: Simulated console override TTL expiry, persistent ttl_s=0, partial update, & vitals.
+        let Outcome::Tool(c1) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"mood": "happy", "pill": "hi", "ttl_s": 0.02}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c1["override"]["pill"], "HI");
+        let Outcome::Tool(v_active) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(v_active["console"]["override"]["mood"], "happy");
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let Outcome::Tool(c_after_exp) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"bl": 60}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert!(
+            c_after_exp.get("override").is_none(),
+            "N5: expired simulated override must disappear on subsequent set_console: {c_after_exp}"
+        );
+        let Outcome::Tool(v_exp) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert!(
+            v_exp["console"].get("override").is_none(),
+            "N5: expired simulated override must disappear in get_vitals"
+        );
+
+        // Persistent ttl_s=0 override survives partial updates until clear=true.
+        let _ = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"mood": "thinking", "ttl_s": 0.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await;
+        let Outcome::Tool(c_part) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"thought": "Still thinking", "ttl_s": 0.0}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c_part["override"]["mood"], "thinking");
+        assert_eq!(c_part["override"]["txt"], "Still thinking");
+
+        let Outcome::Tool(c_clear) = ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "set_console".into(),
+                    arguments: json!({"clear": true}),
+                },
+                deadline,
+                cancel,
+            )
+            .await
+        else {
+            panic!();
+        };
+        assert_eq!(c_clear["cleared"], true);
+        assert!(c_clear.get("override").is_none());
+
+        // N3: fit_vitals_to_budget trims older recent_steps before dropping console recent_events!
+        let raw_f = [[300u16; 8]; 8];
+        let raw_r = [[250u16; 8]; 8];
+        let mut big = json!({
+            "ok": true,
+            "recent_steps": (1..=6).map(|i| json!({
+                "step_id": i,
+                "move_spec": format!("waypoint:+0.{i}0,+0.25"),
+                "stop_reason": "target_reached",
+                "travel_cm": 25.0,
+                "start_pose": {"x_m": 0.1, "y_m": 0.2, "heading_deg": 0.0},
+                "end_pose": {"x_m": 0.3, "y_m": 0.4, "heading_deg": 10.0},
+                "veto_detail": "x".repeat(950)
+            })).collect::<Vec<_>>(),
+            "console": {
+                "connected": true,
+                "lift_latched": false,
+                "recent_events": [
+                    {"seq": 2, "kind": "action", "act": "pet", "accepted": true},
+                    {"seq": 1, "kind": "bump", "dir": "front", "mg": 520}
+                ]
+            },
+            "front_terrain": {"ok": true, "raw_mm": raw_f},
+            "rear_terrain": {"ok": true, "raw_mm": raw_r}
+        });
+        assert!(encoded_vitals_tool_message_bytes(&big) > MAX_VITALS_TOOL_MSG_BYTES);
+        fit_vitals_to_budget(&mut big);
+        assert!(encoded_vitals_tool_message_bytes(&big) <= MAX_VITALS_TOOL_MSG_BYTES);
+        assert_eq!(
+            big["console"]["recent_events"][0]["act"], "pet",
+            "N3: recent pet/bump events must survive when trimming older recent_steps frees budget"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

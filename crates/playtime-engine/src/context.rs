@@ -417,6 +417,17 @@ pub fn tool_message_encoded_size(name: &str, result: &Value) -> u64 {
     encoded_size(&tool_message(name, result))
 }
 
+/// Returns the exact retained text byte size charged by the controller for a
+/// multimodal tool message carrying `images` (excluding base64 image payloads,
+/// which are accounted for separately as image tokens).
+pub fn tool_message_with_images_text_bytes(
+    name: &str,
+    result: &Value,
+    images: &[ImageAttachment],
+) -> u64 {
+    message_context_text_bytes(&tool_message_with_images(name, result, images))
+}
+
 pub(crate) fn fit_tool_result(name: &str, result: Value, maximum: u64) -> Value {
     fit_tool_result_with_notice(
         name,

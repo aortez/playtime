@@ -960,5 +960,34 @@ mod projection_tests {
             magenta > 80,
             "expected tactile bump ring & badge pixels in viewport, got {magenta}"
         );
+
+        // Q3: Verify the red POSE UNCERTAIN header banner is rendered in rows 16..44 when
+        // pose_uncertain is true, and absent when false.
+        let mut certain_map = map.clone();
+        certain_map.pose_uncertain = false;
+        certain_map.pose_uncertain_reason = None;
+        let certain_png = render_png(&certain_map).unwrap();
+        let certain_img = image::load_from_memory(&certain_png).unwrap().to_rgba8();
+        let count_red_header = |im: &image::RgbaImage| -> usize {
+            let mut n = 0usize;
+            for y in 16..44 {
+                for x in 476..742 {
+                    let p = im.get_pixel(x, y);
+                    if p[0] == RED[0] && p[1] == RED[1] && p[2] == RED[2] {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            count_red_header(&certain_img),
+            0,
+            "header must not draw red uncertainty banner when pose_uncertain=false"
+        );
+        assert!(
+            count_red_header(&img) > 1_000,
+            "header must draw red POSE UNCERTAIN banner when pose_uncertain=true"
+        );
     }
 }
