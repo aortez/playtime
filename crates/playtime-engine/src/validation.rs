@@ -208,7 +208,12 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
         }
         "set_console" => {
             let has_clear = arguments.get("clear").and_then(Value::as_bool) == Some(true);
+            let has_clear_canvas =
+                arguments.get("clear_canvas").and_then(Value::as_bool) == Some(true);
+            let has_image = arguments.contains_key("image_file");
             let has_action = has_clear
+                || has_clear_canvas
+                || has_image
                 || [
                     "mood", "pill", "thought", "gaze", "page", "voice", "speak", "song", "bl",
                     "vol",
@@ -217,9 +222,30 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 .any(|k| arguments.contains_key(*k));
             if !has_action {
                 return Some(
-                    "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, or clear=true"
+                    "set_console requires at least one of mood, pill, thought, gaze, page, voice, speak, song, bl, vol, image_file, clear=true, or clear_canvas=true"
                         .into(),
                 );
+            }
+            if has_image && has_clear_canvas {
+                return Some("set_console cannot combine image_file and clear_canvas=true".into());
+            }
+            if !has_image && (arguments.contains_key("title") || arguments.contains_key("subtitle"))
+            {
+                return Some("set_console title/subtitle require image_file".into());
+            }
+            if let Some(val) = arguments.get("image_file") {
+                let Some(s) = val.as_str() else {
+                    return Some("set_console image_file must be a string".into());
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 160 {
+                    return Some("set_console image_file must be 1..=160 characters".into());
+                }
+                if let Err(err) =
+                    playtime_protocol::scratchpad::validate_relative_path(trimmed, false)
+                {
+                    return Some(format!("Invalid set_console image_file: {err}"));
+                }
             }
             let audio_triggers = ["voice", "speak", "song"]
                 .iter()
@@ -228,7 +254,13 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             if audio_triggers > 1 {
                 return Some("set_console accepts at most one of voice, speak, or song".into());
             }
-            for (field, max_len) in [("pill", 19usize), ("thought", 127), ("speak", 95)] {
+            for (field, max_len) in [
+                ("pill", 19usize),
+                ("thought", 127),
+                ("speak", 95),
+                ("title", 23),
+                ("subtitle", 27),
+            ] {
                 if let Some(val) = arguments.get(field) {
                     let Some(s) = val.as_str() else {
                         return Some(format!("set_console {field} must be a string"));
@@ -1190,6 +1222,50 @@ mod tests {
         assert!(validate_call(&tools, "set_console", &json!({"thought":"爱你"})).is_some());
         assert!(validate_call(&tools, "set_console", &json!({"speak":"hi 你好"})).is_some());
         assert!(validate_call(&tools, "set_console", &json!({"gaze":[120,0]})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"image_file":"room_sketch.png","title":"ROOM MAP","subtitle":"FRONT VIEW","ttl_s":60})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "set_console", &json!({"page":"canvas"})).is_none());
+        assert!(validate_call(&tools, "set_console", &json!({"clear_canvas":true})).is_none());
+        assert!(validate_call(&tools, "set_console", &json!({"clear_canvas":false})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"image_file":"a.png","clear_canvas":true})
+            )
+            .is_some()
+        );
+        assert!(validate_call(&tools, "set_console", &json!({"title":"ORPHAN"})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"image_file":"a.png","title":"日本語"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"image_file":"/scratch/room.png"})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "set_console",
+                &json!({"image_file":"../secret.png"})
+            )
+            .is_some()
+        );
         assert!(validate_call(&tools, "reset_map", &json!({})).is_none());
         assert!(validate_call(&tools, "reset_map", &json!({"keep_landmarks":false})).is_some());
 

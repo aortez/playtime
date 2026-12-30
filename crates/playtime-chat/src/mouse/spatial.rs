@@ -888,10 +888,43 @@ fn fit_map_result_budget(result: &mut Value, images: &[ImageAttachment], max_byt
     });
 }
 
+pub(super) fn parse_pi_map_values(m_val: Value, v_val: Value) -> Result<SpatialMap> {
+    let m: PiMap = serde_json::from_value(m_val)?;
+    let v: PiViews = serde_json::from_value(v_val)?;
+    pi_map(m, v)
+}
+
 impl MouseWorkspace {
-    async fn get_scene(&self, deadline: Instant, cancel: CancellationToken) -> Result<SpatialMap> {
+    pub(super) fn cached_scene(&self) -> Option<SpatialMap> {
+        let cur_ep = self.last_map_epoch_seen.lock().ok().and_then(|g| *g);
+        self.last_scene.lock().ok().and_then(|g| {
+            let (ep, map) = g.as_ref()?;
+            if cur_ep.is_some() && ep.is_some() && *ep != cur_ep {
+                None
+            } else {
+                Some(map.clone())
+            }
+        })
+    }
+
+    pub(super) fn cached_live_pose(&self) -> Option<MapPose> {
+        self.last_live_pose.lock().ok().and_then(|g| *g)
+    }
+
+    pub(super) async fn get_scene(
+        &self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<SpatialMap> {
         if let Some(sim) = &self.sim {
-            return Ok(sim.map());
+            let map = sim.map();
+            if let Ok(mut g) = self.last_scene.lock() {
+                *g = Some((None, map.clone()));
+            }
+            if let Ok(mut pg) = self.last_live_pose.lock() {
+                *pg = Some(map.pose);
+            }
+            return Ok(map);
         }
         for _ in 0..3 {
             let m: PiMap = serde_json::from_value(
@@ -903,7 +936,15 @@ impl MouseWorkspace {
                     .await?,
             )?;
             if m.revision == v.revision {
-                return pi_map(m, v);
+                let map = pi_map(m, v)?;
+                let cur_ep = self.last_map_epoch_seen.lock().ok().and_then(|g| *g);
+                if let Ok(mut g) = self.last_scene.lock() {
+                    *g = Some((cur_ep, map.clone()));
+                }
+                if let Ok(mut pg) = self.last_live_pose.lock() {
+                    *pg = Some(map.pose);
+                }
+                return Ok(map);
             }
         }
         Err("map changed during capture, inspect again".into())
@@ -1184,11 +1225,14 @@ impl MouseWorkspace {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_motion(
         &mut self,
         endpoint: &str,
         payload: Value,
         allow_replan: bool,
+        start_pose: Option<MapPose>,
+        is_partial_leg: bool,
         deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<Value> {
@@ -1210,6 +1254,17 @@ impl MouseWorkspace {
         } else {
             None
         };
+        let console_scene = if self.console_canvas_ready() {
+            self.cached_scene()
+        } else {
+            None
+        };
+        let display_pose = start_pose.or_else(|| self.cached_live_pose());
+        let console_route = if self.console_canvas_ready() {
+            extract_world_route_points(endpoint, &payload, plan.as_ref(), display_pose)
+        } else {
+            None
+        };
         let oled_mode_label = match endpoint {
             "/goto" => "GOTO",
             "/orbit" => "ORBIT",
@@ -1217,6 +1272,7 @@ impl MouseWorkspace {
             _ => "MOVE",
         };
         let mut last_oled_push: Option<Instant> = None;
+        let mut last_console_push: Option<Instant> = None;
         if let Some((ref pts, total_len)) = oled_route {
             let segs = pts.len().saturating_sub(1).max(1);
             let fb = super::oled_viz::render_route_progress_oled(
@@ -1229,6 +1285,26 @@ impl MouseWorkspace {
             );
             self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
             last_oled_push = Some(Instant::now());
+        }
+        if let Some((ref pts, total_len)) = console_route {
+            let segs = pts.len().saturating_sub(1).max(1);
+            let sub = if total_len > 0.0 {
+                format!("{total_len:.2}M REMAINING")
+            } else {
+                "NAVIGATING...".to_owned()
+            };
+            let frame = super::console_viz::render_nav_map_console(
+                console_scene.as_ref(),
+                display_pose,
+                pts,
+                0,
+                0.0,
+                true,
+                &format!("{oled_mode_label} SEG 1/{segs}"),
+                &sub,
+            );
+            self.queue_console_canvas_activity(&frame, true, 30.0);
+            last_console_push = Some(Instant::now());
         }
         let mut id = initial_id;
         let mut replanned = false;
@@ -1282,6 +1358,37 @@ impl MouseWorkspace {
                 );
                 self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
                 last_oled_push = Some(Instant::now());
+            }
+            if let Some((ref pts, total_len)) = console_route
+                && !replanned
+                && last_console_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(900))
+                && consistent_active_step_id(&status) == Some(id)
+            {
+                let total_segs = pts.len().saturating_sub(1).max(1);
+                let active_seg = status["path_active_segment"]
+                    .as_u64()
+                    .map(|s| (s as usize).min(total_segs.saturating_sub(1)))
+                    .unwrap_or(0);
+                let rem_m = status["path_remaining_m"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let frac = estimate_segment_fraction(pts, active_seg, rem_m, total_len);
+                let sub = match rem_m {
+                    Some(m) => format!("{m:.2}M REMAINING"),
+                    None => "NAVIGATING...".to_owned(),
+                };
+                let frame = super::console_viz::render_nav_map_console(
+                    console_scene.as_ref(),
+                    display_pose,
+                    pts,
+                    active_seg,
+                    frac,
+                    true,
+                    &format!("{oled_mode_label} SEG {}/{total_segs}", active_seg + 1),
+                    &sub,
+                );
+                self.queue_console_canvas_activity(&frame, true, 30.0);
+                last_console_push = Some(Instant::now());
             }
             let done = &status["last_step"];
             if done["step_id"] == id {
@@ -1361,9 +1468,11 @@ impl MouseWorkspace {
                 if let Some(s) = splices_opt.filter(|&s| s > 0) {
                     result["path_splices"] = json!(s);
                 }
+                let plan_truncated = plan
+                    .as_ref()
+                    .and_then(|p| p.get("truncated").and_then(Value::as_bool));
                 if let Some(p) = plan {
-                    let truncated = p.get("truncated").and_then(Value::as_bool);
-                    match truncated {
+                    match plan_truncated {
                         Some(true) => {
                             result["partial_segment"] = json!(true);
                             result["destination_reached"] = json!(false);
@@ -1376,7 +1485,7 @@ impl MouseWorkspace {
                         }
                     }
                     let keep_plan_key = route_unchanged_confirmed
-                        || (truncated == Some(true)
+                        || (plan_truncated == Some(true)
                             && !replanned
                             && splices_opt == Some(0)
                             && (initial_route_sig.is_none()
@@ -1389,6 +1498,82 @@ impl MouseWorkspace {
                     }
                 } else if replanned {
                     result["destination_reached"] = json!(false);
+                }
+
+                // B4: Emit terminal console frame strictly from the validated navigation outcome,
+                // never claiming ARRIVED / 0.00M on truncated, replanned, or unsuccessful moves.
+                if let Some((ref pts, _)) = console_route {
+                    let partial = is_partial_leg || plan_truncated == Some(true);
+                    let route_diverged = replanned || splices_opt != Some(0);
+                    let dest_reached = if result.get("destination_reached").is_some() {
+                        result["destination_reached"] == true && !partial
+                    } else {
+                        success && route_unchanged_confirmed && !partial
+                    };
+                    let total_segs = pts.len().saturating_sub(1).max(1);
+                    let (route_slice, seg, frac, show_marker, title, sub): (
+                        &[(f64, f64)],
+                        usize,
+                        f64,
+                        bool,
+                        String,
+                        String,
+                    ) = if dest_reached {
+                        (
+                            pts.as_slice(),
+                            total_segs.saturating_sub(1),
+                            1.0,
+                            true,
+                            format!("{oled_mode_label} ARRIVED"),
+                            "0.00M REMAINING".to_owned(),
+                        )
+                    } else if success && partial && !route_diverged {
+                        (
+                            pts.as_slice(),
+                            total_segs.saturating_sub(1),
+                            1.0,
+                            true,
+                            format!("{oled_mode_label} LEG DONE"),
+                            "PARTIAL ROUTE".to_owned(),
+                        )
+                    } else if success {
+                        (
+                            &[],
+                            0,
+                            0.0,
+                            false,
+                            format!(
+                                "{oled_mode_label} {}",
+                                if replanned { "REPLANNED" } else { "STEP DONE" }
+                            ),
+                            "REFRESH MAP".to_owned(),
+                        )
+                    } else {
+                        let reason_clean = done["stop_reason"]
+                            .as_str()
+                            .unwrap_or("stopped")
+                            .replace('_', " ")
+                            .to_ascii_uppercase();
+                        (
+                            if route_diverged { &[] } else { pts.as_slice() },
+                            0,
+                            0.0,
+                            false,
+                            format!("{oled_mode_label} STOPPED"),
+                            reason_clean,
+                        )
+                    };
+                    let frame = super::console_viz::render_nav_map_console(
+                        console_scene.as_ref(),
+                        display_pose,
+                        route_slice,
+                        seg,
+                        frac,
+                        show_marker,
+                        &title,
+                        &sub,
+                    );
+                    self.queue_console_canvas_activity(&frame, true, 20.0);
                 }
                 return Ok(result);
             }
@@ -1743,8 +1928,16 @@ impl MouseWorkspace {
         let mut res = if let Some(sim) = &mut self.sim {
             sim.follow(&world)
         } else {
-            self.dispatch_motion("/path", json!({"waypoints":path}), false, deadline, cancel)
-                .await?
+            self.dispatch_motion(
+                "/path",
+                json!({"waypoints":path}),
+                false,
+                Some(map.pose),
+                nav_truncated,
+                deadline,
+                cancel,
+            )
+            .await?
         };
         if nav_truncated {
             res["truncated"] = json!(true);
@@ -1985,8 +2178,16 @@ impl MouseWorkspace {
                 .await;
         }
         self.offered = None;
-        self.dispatch_motion("/goto", payload, replan_on_veto, deadline, cancel)
-            .await
+        self.dispatch_motion(
+            "/goto",
+            payload,
+            replan_on_veto,
+            self.cached_live_pose(),
+            false,
+            deadline,
+            cancel,
+        )
+        .await
     }
 
     async fn retrace_trail_goto(
@@ -2089,22 +2290,45 @@ impl MouseWorkspace {
                 aborted_reason = Some("cancelled_or_deadline".into());
                 break;
             }
-            if self.oled_supported && oled_home_pts.len() >= 2 {
+            if (self.oled_supported || self.console_canvas_ready()) && oled_home_pts.len() >= 2 {
                 let seg_idx = (leg_idx * (oled_home_pts.len() - 1) / legs.len().max(1))
                     .min(oled_home_pts.len().saturating_sub(2));
-                let fb = super::oled_viz::render_route_progress_oled(
-                    &oled_home_pts,
-                    seg_idx,
-                    0.15,
-                    if explicit_goal.is_none() {
-                        "HOME"
-                    } else {
-                        "BACKTRK"
-                    },
-                    &format!("LEG {}/{}", leg_idx + 1, legs.len()),
-                    Some((total_length_m - distance_m).max(0.0)),
-                );
-                self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+                let mode_tag = if explicit_goal.is_none() {
+                    "HOME"
+                } else {
+                    "BACKTRK"
+                };
+                let leg_tag = format!("LEG {}/{}", leg_idx + 1, legs.len());
+                let rem = Some((total_length_m - distance_m).max(0.0));
+                if self.oled_supported {
+                    let fb = super::oled_viz::render_route_progress_oled(
+                        &oled_home_pts,
+                        seg_idx,
+                        0.15,
+                        mode_tag,
+                        &leg_tag,
+                        rem,
+                    );
+                    self.push_oled_bitmap(&fb, deadline, cancel.clone()).await;
+                }
+                if self.console_canvas_ready() {
+                    let scene = self.cached_scene().unwrap_or_else(|| initial_scene.clone());
+                    let sub = match rem {
+                        Some(m) => format!("{m:.2}M REMAINING"),
+                        None => "NAVIGATING...".to_owned(),
+                    };
+                    let frame = super::console_viz::render_nav_map_console(
+                        Some(&scene),
+                        Some(last_pose),
+                        &oled_home_pts,
+                        seg_idx,
+                        0.15,
+                        true,
+                        &format!("{mode_tag} {leg_tag}"),
+                        &sub,
+                    );
+                    self.queue_console_canvas_activity(&frame, true, 30.0);
+                }
             }
             let body = self.fetch_vitals(deadline, cancel.clone()).await?;
             if let Some(v) = self.motion_veto(&body) {
@@ -2130,6 +2354,8 @@ impl MouseWorkspace {
                         "/path",
                         json!({"waypoints": local_pts}),
                         false,
+                        Some(map.pose),
+                        leg_idx + 1 < legs.len() || truncated,
                         deadline,
                         cancel.clone(),
                     )
@@ -2312,8 +2538,16 @@ impl MouseWorkspace {
                 .await;
         }
         self.offered = None;
-        self.dispatch_motion("/orbit", payload, false, deadline, cancel)
-            .await
+        self.dispatch_motion(
+            "/orbit",
+            payload,
+            false,
+            self.cached_live_pose(),
+            false,
+            deadline,
+            cancel,
+        )
+        .await
     }
 
     pub(super) async fn drive_around_tool(
@@ -2520,6 +2754,21 @@ impl MouseWorkspace {
             }));
         }
 
+        let roam_mode_label = if mode == "explore" {
+            "EXPLORE"
+        } else {
+            "CRUISE"
+        };
+        let mut last_console_roam_push: Option<Instant> = None;
+        if self.console_canvas_ready() {
+            self.queue_console_roam_refresh(
+                format!("{roam_mode_label} START"),
+                "0.00M DRIVEN".to_owned(),
+                30.0,
+            );
+            last_console_roam_push = Some(Instant::now());
+        }
+
         loop {
             bounded(deadline, &cancel, async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2531,6 +2780,25 @@ impl MouseWorkspace {
                 .await?;
             let r = &status["roam"];
             if r["id"] == roam_id && r["active"] == true {
+                if self.console_canvas_ready()
+                    && last_console_roam_push
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+                {
+                    let elapsed_s = r["elapsed_s"].as_f64().unwrap_or(0.0);
+                    let dist_m = r["distance_m"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0);
+                    let sub = match dist_m {
+                        Some(m) => format!("{m:.2}M DRIVEN"),
+                        None => "LIVE ROOM MAP".to_owned(),
+                    };
+                    self.queue_console_roam_refresh(
+                        format!("{roam_mode_label} {elapsed_s:.0}S"),
+                        sub,
+                        30.0,
+                    );
+                    last_console_roam_push = Some(Instant::now());
+                }
                 continue;
             }
             if r["id"] == roam_id && r["active"] == false {
@@ -2552,6 +2820,26 @@ impl MouseWorkspace {
                         stop_reason,
                         "duration_complete" | "distance_complete" | "frontiers_complete"
                     );
+                if self.console_canvas_ready() {
+                    let dist_m = r["distance_m"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0);
+                    let (title, sub) = if ok {
+                        (
+                            format!("{roam_mode_label} DONE"),
+                            match dist_m {
+                                Some(m) => format!("{m:.2}M DRIVEN"),
+                                None => "COMPLETE".to_owned(),
+                            },
+                        )
+                    } else {
+                        (
+                            format!("{roam_mode_label} STOPPED"),
+                            stop_reason.replace('_', " ").to_ascii_uppercase(),
+                        )
+                    };
+                    self.queue_console_roam_refresh(title, sub, 25.0);
+                }
                 return Ok(json!({
                     "ok": ok,
                     "source": "live",
@@ -2908,6 +3196,63 @@ fn world_leg_to_local_waypoints(pose: MapPose, leg_world: &[Point]) -> Vec<Waypo
         }
     }
     out
+}
+
+fn extract_world_route_points(
+    endpoint: &str,
+    payload: &Value,
+    plan: Option<&Value>,
+    start_pose: Option<MapPose>,
+) -> Option<(Vec<(f64, f64)>, f64)> {
+    if !matches!(endpoint, "/goto" | "/path" | "/orbit") {
+        return None;
+    }
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    if let Some(p) = plan
+        && let Some(arr) = p.get("world_waypoints").and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(pair) = item.as_array()
+                && let (Some(x), Some(y)) = (
+                    pair.first().and_then(Value::as_f64),
+                    pair.get(1).and_then(Value::as_f64),
+                )
+                && x.is_finite()
+                && y.is_finite()
+            {
+                pts.push((x, y));
+            }
+        }
+    }
+    if pts.len() < 2 {
+        let origin = start_pose.unwrap_or_default();
+        let local_arr = plan
+            .and_then(|p| p.get("local_waypoints").and_then(Value::as_array))
+            .or_else(|| payload.get("waypoints").and_then(Value::as_array));
+        if let Some(arr) = local_arr {
+            pts.clear();
+            pts.push((origin.position.x_m, origin.position.y_m));
+            for item in arr {
+                if let (Some(dx), Some(dy)) = (
+                    item.get("dx_m").and_then(Value::as_f64),
+                    item.get("dy_m").and_then(Value::as_f64),
+                ) && dx.is_finite()
+                    && dy.is_finite()
+                {
+                    let wp = origin.world(dx, dy);
+                    pts.push((wp.x_m, wp.y_m));
+                }
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        total += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    }
+    Some((pts, total))
 }
 
 fn extract_oled_route_points(

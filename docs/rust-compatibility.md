@@ -1,16 +1,19 @@
 # Rust compatibility and goldens
 
-## Mouse console sentiment, lift/tactile telemetry, and map reset (2026-12-29)
+## Mouse console sentiment, 16-color canvas, lift/tactile telemetry, and map reset (2026-12-29 / 2026-12-30)
 
 `ToolProfile::MouseV1` adds `set_console` (`POST /console` ASCII mood, pill,
-thought, gaze, page, backlight, volume, voice/speak/song) and `reset_map`
+thought, gaze, page including `"canvas"`, backlight, volume, voice/speak/song,
+plus 16-color `104×104` `/scratch`-relative `image_file` with optional `title`,
+`subtitle`, and `clear_canvas`) and `reset_map`
 (`POST /map/reset?keep_landmarks=1`, idle/armed-gated, always preserving
-landmarks) alongside compact console, surface, lift-cutout, `pose_uncertain`,
-and tactile bump obstacle telemetry in `get_vitals` and `get_map_image`. `motion_veto` blocks wheel commands while `lift_latched` or
-`lift_hold_active` is active so lift acknowledgements remain human-operated.
-Adding tools and updating `prompts/playtime-mouse-v1.txt` changes the Mouse
-session fingerprint; start a fresh Mouse session. Non-Mouse profiles, archived
-runs, and behavioral goldens are unchanged.
+landmarks) alongside compact console, surface, canvas capability/status,
+lift-cutout, `pose_uncertain`, and tactile bump obstacle telemetry in
+`get_vitals` and `get_map_image`. `motion_veto` blocks wheel commands while
+`lift_latched` or `lift_hold_active` is active so lift acknowledgements remain
+human-operated. Updating `mouse-tools-v1.json` and `prompts/playtime-mouse-v1.txt`
+changes the Mouse session fingerprint; start a fresh Mouse session. Non-Mouse
+profiles, archived runs, and behavioral goldens are unchanged.
 
 ## Mouse camera capability (2026-12-25)
 
