@@ -565,6 +565,20 @@ fn compact_stage_schema_data(
             }
         }
     }
+    if !slim_constraints {
+        for key in ["directives", "emotes", "director_targets"] {
+            if let Some(arr) = data.get(key).and_then(Value::as_array) {
+                let items: Vec<Value> = arr
+                    .iter()
+                    .take(16)
+                    .filter_map(|v| v.as_str().map(|s| json!(truncate_chars_owned(s, 96))))
+                    .collect();
+                if !items.is_empty() {
+                    compact.insert(key.into(), Value::Array(items));
+                }
+            }
+        }
+    }
     if let Some(pc) = data.get("playtime_constraints").and_then(Value::as_object) {
         let mut pc_out = serde_json::Map::new();
         for arr_key in ["disallowed_fields", "empty_ops_disallow_extra_fields"] {
@@ -584,6 +598,85 @@ fn compact_stage_schema_data(
     }
     compact.insert("compacted".into(), json!(true));
     Value::Object(compact)
+}
+
+fn round_stage_f64_1(val: &Value) -> Option<Value> {
+    let n = val.as_f64().filter(|v| v.is_finite())?;
+    Some(json!((n * 10.0).round() / 10.0))
+}
+
+fn compact_stage_scene_director_summary(scene: &serde_json::Map<String, Value>) -> Value {
+    let mut slim = serde_json::Map::new();
+    for key in ["scenario", "phase", "lifecycle", "event"] {
+        if let Some(s) = scene.get(key).and_then(Value::as_str) {
+            slim.insert(key.into(), json!(truncate_chars_owned(s, 48)));
+        }
+    }
+    if let Some(tick) = scene.get("tick").and_then(Value::as_u64) {
+        slim.insert("tick".into(), json!(tick));
+    }
+    if let Some(clock) = scene.get("clock").and_then(Value::as_object) {
+        let mut c = serde_json::Map::new();
+        for key in ["time_label", "lifecycle"] {
+            if let Some(s) = clock.get(key).and_then(Value::as_str) {
+                c.insert(key.into(), json!(truncate_chars_owned(s, 32)));
+            }
+        }
+        if let Some(floor_y) = clock.get("floor_y").and_then(round_stage_f64_1) {
+            c.insert("floor_y".into(), floor_y);
+        }
+        if let Some(bounds) = clock.get("arena_bounds").and_then(Value::as_array) {
+            let rounded: Vec<Value> = bounds
+                .iter()
+                .take(4)
+                .filter_map(round_stage_f64_1)
+                .collect();
+            if rounded.len() == 4 {
+                c.insert("arena_bounds".into(), Value::Array(rounded));
+            }
+        }
+        if !c.is_empty() {
+            slim.insert("clock".into(), Value::Object(c));
+        }
+    }
+    if let Some(actors) = scene.get("actors").and_then(Value::as_array) {
+        let keep = actors.len().min(12);
+        let mut compact_actors = Vec::with_capacity(keep);
+        for actor in actors.iter().take(keep) {
+            if let Some(aobj) = actor.as_object() {
+                let mut item = serde_json::Map::new();
+                for key in ["id", "posture", "facing"] {
+                    if let Some(s) = aobj.get(key).and_then(Value::as_str) {
+                        item.insert(key.into(), json!(truncate_chars_owned(s, 40)));
+                    }
+                }
+                if let Some(pos) = aobj.get("pos").and_then(Value::as_array) {
+                    let rounded: Vec<Value> =
+                        pos.iter().take(2).filter_map(round_stage_f64_1).collect();
+                    if rounded.len() == 2 {
+                        item.insert("pos".into(), Value::Array(rounded));
+                    }
+                }
+                if let Some(lease) = aobj.get("lease").and_then(Value::as_object)
+                    && let Some(dir) = lease.get("directive").and_then(Value::as_str)
+                {
+                    let mut l = serde_json::Map::new();
+                    l.insert("directive".into(), json!(truncate_chars_owned(dir, 24)));
+                    if let Some(st) = lease.get("status").and_then(Value::as_str) {
+                        l.insert("status".into(), json!(truncate_chars_owned(st, 24)));
+                    }
+                    item.insert("lease".into(), Value::Object(l));
+                }
+                compact_actors.push(Value::Object(item));
+            }
+        }
+        slim.insert("actors".into(), Value::Array(compact_actors));
+        if actors.len() > keep {
+            slim.insert("actors_omitted".into(), json!(actors.len() - keep));
+        }
+    }
+    slim.insert("compacted".into(), json!(true));
+    Value::Object(slim)
 }
 
 fn compact_stage_scene_summary(scene: &serde_json::Map<String, Value>) -> Value {
@@ -759,7 +852,13 @@ fn fit_stage_session_result(name: &str, result: Value, maximum: u64, notice: &st
             compact_stage_snapshot_image(img),
         );
     }
-    if let Some(scene) = orig.get("scene").and_then(Value::as_object) {
+    if let Some(scene) = orig.get("scene").and_then(Value::as_object)
+        && !try_insert(
+            &mut val,
+            "scene",
+            compact_stage_scene_director_summary(scene),
+        )
+    {
         let _ = try_insert(&mut val, "scene", compact_stage_scene_summary(scene));
     }
     // B5: Always prefer an existing validated `bookmarks_total` (already computed
@@ -1303,6 +1402,37 @@ mod tests {
         assert_eq!(fitted["steps_taken"], 900);
         assert_eq!(fitted["bookmarks_total"], 64);
         assert_eq!(fitted["context_truncated"], true);
+
+        // 1b. With a 2048 B quota, actor IDs/positions & Clock bounds survive quota compaction.
+        let stage_state = json!({
+            "schema_version": 1,
+            "ok": true,
+            "op": "state",
+            "source": "live",
+            "sim_tick": 180,
+            "sim_seconds": 3.0,
+            "history": (0..80).map(|i| json!({"tick": i * 6, "label": format!("step({i})")})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 180,
+                "clock": {"time_label": "00:00", "floor_y": -32.2159, "arena_bounds": [-68.18, -32.21, 68.18, 32.21]},
+                "actors": [
+                    {"id": "clock.duck", "pos": [12.34, -30.85], "posture": "grounded", "facing": "left"},
+                    {"id": "clock.crow:0", "pos": [-18.0, 17.6], "posture": "perched", "facing": "right"}
+                ]
+            }
+        });
+        assert!(tool_message_encoded_size("spacewars_stage_session", &stage_state) > 2048);
+        let fitted_2k = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            stage_state,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_2k) <= 2048);
+        assert_eq!(fitted_2k["scene"]["actors"][0]["id"], "clock.duck");
+        assert_eq!(fitted_2k["scene"]["actors"][0]["pos"], json!([12.3, -30.9]));
+        assert_eq!(fitted_2k["scene"]["clock"]["floor_y"], json!(-32.2));
 
         // 2. Oversized schema payload under 1-call (8192 B) and 2-call (4096 B) quotas.
         let schema_resp = json!({
