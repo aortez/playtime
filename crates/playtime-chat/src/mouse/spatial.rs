@@ -1,6 +1,6 @@
 //! Spatial tools for the Mouse profile. Candidates belong to the snapshot presented to the model.
 use super::*;
-use landmarks::{FREE, OCCUPIED, TrackedLowObstacle, UNKNOWN, Viewpoint};
+use landmarks::{FREE, OCCUPIED, TactileObstacle, TrackedLowObstacle, UNKNOWN, Viewpoint};
 use serde::{Deserialize, Serialize};
 
 pub(super) const CLEARANCE: f64 = 0.145 + 0.022;
@@ -66,6 +66,12 @@ struct PiMap {
     landmarks: Vec<PiPin>,
     #[serde(default)]
     tracked_low_obstacles: Vec<Value>,
+    #[serde(default)]
+    tactile_obstacles: Vec<Value>,
+    #[serde(default)]
+    pose_uncertain: bool,
+    #[serde(default)]
+    pose_uncertain_reason: Option<String>,
 }
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     let mut out = String::new();
@@ -114,6 +120,43 @@ fn parse_pi_tracked_low(v: &Value) -> Option<TrackedLowObstacle> {
         z_m,
         radius_m: radius_m.clamp(0.03, 2.0),
         state: truncate_utf8_bytes(state_raw, 32),
+        hits,
+    })
+}
+fn parse_pi_tactile_obstacle(v: &Value) -> Option<TactileObstacle> {
+    let obj = v.as_object()?;
+    let id = obj.get("id")?.as_u64()?;
+    let x_m = obj.get("x_m")?.as_f64()?;
+    let y_m = obj.get("y_m")?.as_f64()?;
+    let radius_m = match obj.get("radius_m") {
+        None => 0.08,
+        Some(v) => v.as_f64()?,
+    };
+    let dir_raw = match obj.get("dir") {
+        None => "bump",
+        Some(v) => v.as_str()?,
+    };
+    let peak_mg = obj
+        .get("peak_mg")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u64::from(u16::MAX)) as u16;
+    let hits = obj
+        .get("hits")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .min(u64::from(u32::MAX)) as u32;
+    let pos = Point::new(x_m, y_m);
+    if !pos.finite() || x_m.abs() > 100.0 || y_m.abs() > 100.0 || !radius_m.is_finite() {
+        return None;
+    }
+    let dir = truncate_utf8_bytes(dir_raw.trim(), 24);
+    Some(TactileObstacle {
+        id,
+        position: pos,
+        radius_m: radius_m.clamp(0.03, 1.0),
+        dir: if dir.is_empty() { "bump".into() } else { dir },
+        peak_mg,
         hits,
     })
 }
@@ -178,6 +221,17 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
             invalid_tracked_low_obstacles += 1;
         }
     }
+    let mut tactile_obstacles = Vec::new();
+    for raw in m.tactile_obstacles.iter().take(64) {
+        if let Some(obs) = parse_pi_tactile_obstacle(raw) {
+            tactile_obstacles.push(obs);
+        }
+    }
+    let pose_uncertain_reason = m
+        .pose_uncertain_reason
+        .as_deref()
+        .map(|s| truncate_utf8_bytes(s.trim(), 48))
+        .filter(|s| !s.is_empty());
     let map = SpatialMap {
         revision: m.revision,
         pose: m.pose,
@@ -207,6 +261,9 @@ fn pi_map(m: PiMap, v: PiViews) -> Result<SpatialMap> {
             .collect(),
         tracked_low_obstacles,
         invalid_tracked_low_obstacles,
+        tactile_obstacles,
+        pose_uncertain: m.pose_uncertain,
+        pose_uncertain_reason,
         viewpoints: v
             .viewpoints
             .into_iter()
@@ -683,6 +740,19 @@ fn compact_space(m: &SpatialMap) -> Value {
     if m.invalid_tracked_low_obstacles > 0 {
         out["invalid_tracked_low_obstacles"] = json!(m.invalid_tracked_low_obstacles);
     }
+    if !m.tactile_obstacles.is_empty() {
+        let shown_tactile = m.tactile_obstacles.len().min(16);
+        out["tactile_obstacles"] = json!(&m.tactile_obstacles[..shown_tactile]);
+        if m.tactile_obstacles.len() > shown_tactile {
+            out["more_tactile_obstacles"] = json!(m.tactile_obstacles.len() - shown_tactile);
+        }
+    }
+    if m.pose_uncertain {
+        out["pose_uncertain"] = json!(true);
+        if let Some(reason) = &m.pose_uncertain_reason {
+            out["pose_uncertain_reason"] = json!(reason);
+        }
+    }
     out
 }
 
@@ -700,6 +770,8 @@ fn fit_map_result_budget(result: &mut Value, max_bytes: usize) {
             "tracked_low_obstacles",
             "more_tracked_low_obstacles",
         ),
+        ("/space", "tactile_obstacles", "more_tactile_obstacles"),
+        ("/body/console", "recent_events", "recent_events_omitted"),
         ("", "experience", "experience_omitted"),
         ("/body", "recent_steps", "recent_steps_omitted"),
         ("/space", "landmarks", "more_landmarks"),
@@ -847,13 +919,16 @@ impl MouseWorkspace {
         })
         .await?;
         let png = png?;
-        let caption = if map.tracked_low_obstacles.is_empty() {
-            format!("Mouse map rev {rev}, forward up, red pins are keep-outs")
-        } else {
-            format!(
-                "Mouse map rev {rev}, forward up, red pins are keep-outs, amber T-badges are ToF low obstacles"
-            )
-        };
+        let mut caption = format!("Mouse map rev {rev}, forward up, red pins are keep-outs");
+        if !map.tracked_low_obstacles.is_empty() {
+            caption.push_str(", amber T-badges are ToF low obstacles");
+        }
+        if !map.tactile_obstacles.is_empty() {
+            caption.push_str(", magenta B-badges are tactile bumps");
+        }
+        if map.pose_uncertain {
+            caption.push_str(" [POSE UNCERTAIN]");
+        }
         let img = ImageAttachment::from_bytes(
             "image/png",
             &png,
@@ -981,6 +1056,30 @@ impl MouseWorkspace {
                 json!({"ok":false,"vetoed":true,"reason":"tether_not_disconnected",
                 "tether_state":v["tether_state"],"charging_estimate":v["charging_estimate"]}),
             );
+        }
+        if v["lift_latched"] == true || v["console"]["lift_latched"] == true {
+            let mut resp = json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "lift_latched",
+                "note": "Motors locked after mid-motion lift. Set Mouse flat on the floor and have the operator tap STOP on the touchscreen or click Acknowledge Lift in Desktop.",
+            });
+            let lift_id = v
+                .get("lift_event_id")
+                .filter(|x| !x.is_null())
+                .or_else(|| v.pointer("/console/lift_event_id").filter(|x| !x.is_null()));
+            if let Some(id) = lift_id {
+                resp["lift_event_id"] = id.clone();
+            }
+            return Some(resp);
+        }
+        if v["lift_hold_active"] == true || v["console"]["lift_hold_active"] == true {
+            return Some(json!({
+                "ok": false,
+                "vetoed": true,
+                "reason": "lift_hold_active",
+                "note": "Mouse was lifted while idle. Wait ~2 s flat and stationary on the floor for the lift hold to clear.",
+            }));
         }
         if v["motion_armed"] != true {
             return Some(veto("motion_disabled"));

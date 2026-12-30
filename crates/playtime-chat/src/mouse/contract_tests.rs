@@ -3766,3 +3766,246 @@ async fn get_vitals_dual_tof_fits_two_tool_budget_and_handles_invalid_and_failed
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn console_vitals_set_console_reset_map_lift_veto_and_map_tactile_overlays() {
+    let console_status = |lift_latched: bool, lift_hold: bool, pose_uncertain: bool| {
+        reply(
+            "GET /status",
+            json!({
+                "uptime_s": 512.0,
+                "sensor_rig": "centered",
+                "hardware": {"camera": {"mount": "fixed"}},
+                "power": {"v_volts": 12.02, "state": "discharging", "tether_state": "disconnected", "level": "ok"},
+                "motion": {
+                    "motion_enabled": true,
+                    "mode": "idle",
+                    "lift_latched": lift_latched,
+                    "lift_event_id": if lift_latched { json!(7) } else { Value::Null },
+                    "lidar": {"forward_clearance_m": 0.95}
+                },
+                "world": {
+                    "revision": 5,
+                    "map_epoch": 2,
+                    "pose": {"x_m": 0.1, "y_m": 0.2, "heading_deg": 0.0},
+                    "pose_uncertain": pose_uncertain,
+                    "pose_uncertain_reason": if pose_uncertain { json!("console_lift") } else { Value::Null },
+                    "lift_relocations": 1,
+                    "tactile_obstacles": [
+                        {
+                            "id": 3,
+                            "x_m": 0.1,
+                            "y_m": 0.55,
+                            "radius_m": 0.08,
+                            "dir": "front",
+                            "peak_mg": 540,
+                            "created_mono_ms": 1000,
+                            "expires_mono_ms": 91000,
+                            "hits": 2
+                        }
+                    ],
+                    "fusion": {
+                        "live_tof_available": true,
+                        "tracked_low_obstacles": 0,
+                        "tactile_obstacles_count": 1
+                    }
+                },
+                "console": {
+                    "enabled": true,
+                    "connected": true,
+                    "session_ready": true,
+                    "page": "face",
+                    "backlight_pct": 85,
+                    "imu_ok": true,
+                    "lift_latched": lift_latched,
+                    "lift_hold_active": lift_hold,
+                    "lift_event_id": if lift_latched { json!(7) } else { Value::Null },
+                    "lift_count": 1,
+                    "bump_count": 2,
+                    "bump_reflex_count": 1,
+                    "surface": {
+                        "surface": "rough",
+                        "vib_rms_mg": 135,
+                        "vib_ema_mg": 114.64,
+                        "rough_streak_ms": 500,
+                        "rough_transitions": 2,
+                        "rough_active": true,
+                        "age_ms": 120
+                    },
+                    "recent_events": [
+                        {"seq": 9, "unix_s": 100, "mono_ms": 9000, "device_ms": 9000, "kind": "action", "detail": {"act": "pet", "accepted": true}},
+                        {"seq": 8, "unix_s": 99, "mono_ms": 8000, "device_ms": 8000, "kind": "bump", "detail": {"dir": "front", "mg": 540, "reflex_triggered": true, "obstacle_marked": true}}
+                    ]
+                }
+            }),
+        )
+    };
+    let pose = json!({"x_m": 0.1, "y_m": 0.2, "heading_deg": 0.0});
+    let (mut ws, server) = fixture(vec![
+        // 1. get_vitals with latched lift + pet + bump + rough surface
+        console_status(true, true, true),
+        // 2. step while lift_latched -> vetoed with reason="lift_latched" (no POST /step)
+        console_status(true, true, true),
+        // 3. step while lift_hold_active (idle lift) -> vetoed with reason="lift_hold_active"
+        console_status(false, true, true),
+        // 4. set_console posts mood/pill/thought/gaze/voice to POST /console
+        reply(
+            "POST /console",
+            json!({
+                "enabled": true,
+                "connected": true,
+                "session_ready": true,
+                "page": "thought",
+                "backlight_pct": 90,
+                "override": {"mood": "petted", "pill": "THANKS!", "txt": "That felt nice!", "gaze": [25, -10], "source": "llm", "expires_in_s": 45.0},
+                "recent_events": [{"seq": 9, "kind": "action", "detail": {"act": "pet"}}]
+            }),
+        ),
+        // 5. get_map_image surfaces pose_uncertain + tactile_obstacles in space JSON & PNG
+        console_status(false, false, true),
+        reply(
+            "GET /map?cells=1",
+            json!({
+                "revision": 5,
+                "pose": pose,
+                "trail": [pose],
+                "grid": {"cols": 4, "rows": 4, "min_x_m": -1.0, "min_y_m": -1.0, "cell_m": 0.5, "cells": "#..............?"},
+                "landmarks": [],
+                "tracked_low_obstacles": [],
+                "tactile_obstacles": [{"id": 3, "x_m": 0.1, "y_m": 0.55, "radius_m": 0.08, "dir": "front", "peak_mg": 540, "hits": 2}],
+                "pose_uncertain": true,
+                "pose_uncertain_reason": "console_lift"
+            }),
+        ),
+        reply(
+            "GET /viewpoints",
+            json!({"revision": 5, "pose": pose, "viewpoints": []}),
+        ),
+        reply("GET /lidar/sectors", json!({"sectors": []})),
+        // 6. reset_map posts POST /map/reset?keep_landmarks=1
+        reply(
+            "POST /map/reset?keep_landmarks=1",
+            json!({"revision": 6, "map_epoch": 3, "pose_uncertain": false}),
+        ),
+        // 7. set_console when daemon lacks --console (404) returns ok:false cleanly
+        Reply {
+            route: "POST /console",
+            status: 404,
+            seq: None,
+            bytes: br#"{"error":"console not enabled"}"#.to_vec(),
+        },
+    ])
+    .await;
+
+    let vitals = call(&mut ws, "get_vitals", json!({})).await;
+    assert_eq!(vitals["motion_armed"], false, "lift must disarm motion");
+    assert_eq!(vitals["lift_latched"], true);
+    assert_eq!(vitals["lift_event_id"], 7);
+    assert_eq!(vitals["lift_hold_active"], true);
+    assert_eq!(
+        vitals["identity"]["console"],
+        "Waveshare RP2040 1.69\" Touch LCD + IMU"
+    );
+    assert_eq!(vitals["console"]["surface"]["surface"], "rough");
+    assert_eq!(vitals["console"]["surface"]["vib_ema_mg"], 114.6);
+    assert_eq!(vitals["console"]["recent_events"][0]["act"], "pet");
+    assert_eq!(vitals["console"]["recent_events"][1]["dir"], "front");
+    assert_eq!(vitals["world"]["pose_uncertain"], true);
+    assert_eq!(vitals["world"]["tactile_obstacles"][0]["peak_mg"], 540);
+    assert!(
+        vitals["world"]["tactile_obstacles"][0]
+            .get("created_mono_ms")
+            .is_none(),
+        "compact world tactile_obstacles should trim verbose timestamps"
+    );
+
+    let veto_latched = call(
+        &mut ws,
+        "step",
+        json!({"kind": "forward", "distance_m": 0.12}),
+    )
+    .await;
+    assert_eq!(veto_latched["vetoed"], true);
+    assert_eq!(veto_latched["reason"], "lift_latched");
+    assert_eq!(veto_latched["lift_event_id"], 7);
+
+    let veto_hold = call(
+        &mut ws,
+        "step",
+        json!({"kind": "forward", "distance_m": 0.12}),
+    )
+    .await;
+    assert_eq!(veto_hold["vetoed"], true);
+    assert_eq!(veto_hold["reason"], "lift_hold_active");
+
+    let cons = call(
+        &mut ws,
+        "set_console",
+        json!({
+            "mood": "petted",
+            "pill": "THANKS!",
+            "thought": "That felt nice!",
+            "gaze": [25, -10],
+            "page": "thought",
+            "voice": "happy",
+            "bl": 90,
+            "ttl_s": 45.0
+        }),
+    )
+    .await;
+    assert_eq!(cons["ok"], true, "{cons}");
+    assert_eq!(cons["page"], "thought");
+    assert_eq!(cons["override"]["mood"], "petted");
+    assert!(
+        cons.get("recent_events").is_none(),
+        "set_console reply must stay compact without echoing recent_events"
+    );
+
+    let map_img = call(&mut ws, "get_map_image", json!({})).await;
+    assert_eq!(map_img["space"]["pose_uncertain"], true);
+    assert_eq!(map_img["space"]["pose_uncertain_reason"], "console_lift");
+    assert_eq!(map_img["space"]["tactile_obstacles"][0]["id"], 3);
+    assert_eq!(map_img["space"]["tactile_obstacles"][0]["dir"], "front");
+
+    let reset = call(&mut ws, "reset_map", json!({})).await;
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert_eq!(reset["keep_landmarks"], true);
+    assert_eq!(reset["map_epoch"], 3);
+    assert_eq!(reset["pose_uncertain"], false);
+
+    let missing = call(&mut ws, "set_console", json!({"voice": "squeak"})).await;
+    assert_eq!(missing["ok"], false);
+    assert!(
+        missing["error"].as_str().unwrap().contains("404"),
+        "expected HTTP 404 console error, got {missing}"
+    );
+
+    let posted = server.await.unwrap();
+    assert_eq!(posted.len(), 3);
+    assert_eq!(posted[0]["source"], "llm");
+    assert_eq!(posted[0]["mood"], "petted");
+    assert_eq!(posted[0]["thought"], "That felt nice!");
+    assert_eq!(posted[0]["voice"], "happy");
+    assert_eq!(posted[1], json!({}));
+    assert_eq!(posted[2]["voice"], "squeak");
+
+    // Simulated workspace also supports set_console and reset_map cleanly.
+    let mut sim_ws = MouseWorkspace::open(
+        MouseTarget::Simulated(SimMouseConfig::default()),
+        false,
+        "unused".into(),
+    )
+    .unwrap();
+    let sim_c = call(
+        &mut sim_ws,
+        "set_console",
+        json!({"mood": "happy", "pill": "HI", "thought": "Sim ready", "page": "thought"}),
+    )
+    .await;
+    assert_eq!(sim_c["ok"], true);
+    assert_eq!(sim_c["source"], "simulated");
+    assert_eq!(sim_c["override"]["mood"], "happy");
+    let sim_r = call(&mut sim_ws, "reset_map", json!({"keep_landmarks": false})).await;
+    assert_eq!(sim_r["ok"], true);
+    assert_eq!(sim_r["pose_uncertain"], false);
+}
