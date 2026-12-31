@@ -98,6 +98,147 @@ impl Default for SimMouseConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArenaCameraSource {
+    /// Disabled (`--arena-cam off` or default for `--mouse-sim`).
+    Disabled,
+    /// Auto-detect local `mouse-arena` helper (`MOUSE_ARENA_BIN`, `PATH`, `~/.local/bin/mouse-arena`).
+    Auto,
+    /// Fetch from a local loopback HTTP bridge (`mouse-desktop`), serving `GET /status` and
+    /// `GET /arena.jpg?fresh=1`.
+    BridgeUrl(String),
+    /// Invoke an explicit local helper binary via `<cmd> --snap <tmp.jpg>`.
+    Command(PathBuf),
+}
+
+impl ArenaCameraSource {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("arena camera source must not be empty".into());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" | "false" => return Ok(Self::Disabled),
+            "auto" => return Ok(Self::Auto),
+            _ => {}
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let parsed = reqwest::Url::parse(trimmed)?;
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            );
+            if parsed.scheme() != "http"
+                || !is_loopback
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(
+                    "arena camera bridge URL must be a plain loopback http://127.0.0.1:<port> URL"
+                        .into(),
+                );
+            }
+            let normalized = trimmed
+                .trim_end_matches('/')
+                .trim_end_matches("/arena.jpg")
+                .trim_end_matches('/')
+                .to_owned();
+            return Ok(Self::BridgeUrl(normalized));
+        }
+        Ok(Self::Command(PathBuf::from(trimmed)))
+    }
+}
+
+const ARENA_MAX_DIM_PX: u32 = 1280;
+const MAX_ARENA_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const ARENA_FETCH_MAX_TIMEOUT: Duration = Duration::from_secs(12);
+const ARENA_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_arena_camera_cmd() -> Option<PathBuf> {
+    if let Some(override_bin) = std::env::var_os("MOUSE_ARENA_BIN")
+        && !override_bin.is_empty()
+    {
+        let p = PathBuf::from(override_bin);
+        return is_executable_file(&p).then_some(p);
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("mouse-arena");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/mouse-arena");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn prepare_arena_jpeg(raw: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
+    if raw.is_empty() {
+        return Err("arena camera returned empty image".into());
+    }
+    if raw.len() > MAX_ARENA_IMAGE_BYTES {
+        return Err(format!(
+            "arena camera image too large ({} bytes > {})",
+            raw.len(),
+            MAX_ARENA_IMAGE_BYTES
+        )
+        .into());
+    }
+    if let Some((w, h)) = jpeg_dimensions(&raw)
+        && w > 0
+        && h > 0
+        && w <= ARENA_MAX_DIM_PX
+        && h <= ARENA_MAX_DIM_PX
+    {
+        return Ok((raw, w, h));
+    }
+    let decoded =
+        image::load_from_memory(&raw).map_err(|e| format!("invalid arena camera image: {e}"))?;
+    let resized = if decoded.width() > ARENA_MAX_DIM_PX || decoded.height() > ARENA_MAX_DIM_PX {
+        decoded.resize(
+            ARENA_MAX_DIM_PX,
+            ARENA_MAX_DIM_PX,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    let rgb = resized.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    let mut out = Vec::with_capacity(96 * 1024);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88);
+    encoder
+        .encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("failed to encode arena JPEG: {e}"))?;
+    Ok((out, w, h))
+}
+
 #[derive(Clone, Debug)]
 pub enum MouseTarget {
     Live { base_url: String },
@@ -255,6 +396,8 @@ type CachedSceneCell = Arc<std::sync::Mutex<Option<(Option<u64>, SpatialMap)>>>;
 pub struct MouseWorkspace {
     target: MouseTarget,
     http: Option<reqwest::Client>,
+    arena_cam: ArenaCameraSource,
+    arena_http: Option<reqwest::Client>,
     sim: Option<SimState>,
     allow_motion: bool,
     notes_path: PathBuf,
@@ -350,9 +493,15 @@ impl MouseWorkspace {
         };
         let recent = load_persisted_experience(&notes_path);
         let views = views::ViewStore::load_for_notes(&notes_path);
+        let arena_cam = match target {
+            MouseTarget::Live { .. } => ArenaCameraSource::Auto,
+            MouseTarget::Simulated(_) => ArenaCameraSource::Disabled,
+        };
         Ok(Self {
             target,
             http,
+            arena_cam,
+            arena_http: None,
             sim,
             allow_motion,
             notes_path,
@@ -378,6 +527,51 @@ impl MouseWorkspace {
     pub fn with_memory_file(mut self, memory_path: Option<PathBuf>) -> Self {
         self.memory_path = memory_path;
         self
+    }
+
+    pub fn with_arena_camera(mut self, source: ArenaCameraSource) -> Result<Self> {
+        self.arena_http = match &source {
+            ArenaCameraSource::BridgeUrl(url) => Some(build_rover_http_client(url)?),
+            _ => None,
+        };
+        self.arena_cam = source;
+        Ok(self)
+    }
+
+    async fn arena_camera_available(&self, deadline: Instant, cancel: CancellationToken) -> bool {
+        match &self.arena_cam {
+            ArenaCameraSource::Disabled => false,
+            ArenaCameraSource::Auto => resolve_arena_camera_cmd().is_some(),
+            ArenaCameraSource::Command(path) => is_executable_file(path),
+            ArenaCameraSource::BridgeUrl(base) => {
+                let Some(client) = &self.arena_http else {
+                    return false;
+                };
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let timeout = rem.min(ARENA_STATUS_PROBE_TIMEOUT);
+                let url = format!("{base}/status");
+                let req = client.get(&url).timeout(timeout).send();
+                let resp = tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    res = req => match res {
+                        Ok(r) if r.status().is_success() => r,
+                        _ => return false,
+                    },
+                };
+                let body = tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    res = resp.bytes() => match res {
+                        Ok(b) => b,
+                        Err(_) => return false,
+                    },
+                };
+                serde_json::from_slice::<Value>(&body)
+                    .map(|v| v["available"] == true && v["enabled"] == true)
+                    .unwrap_or(false)
+            }
+        }
     }
 
     pub fn with_scratchpad(mut self, scratchpad: Option<crate::scratchpad::Scratchpad>) -> Self {
@@ -818,6 +1012,7 @@ impl MouseWorkspace {
                     "roam_active": roam_active,
                     "motion_armed": self.allow_motion && status["motion"]["motion_enabled"] == true && tether_state == "disconnected" && !on_charger && !lift_latched && !lift_hold_active,
                     "allow_motion_flag": self.allow_motion,
+                    "arena_camera_available": self.arena_camera_available(deadline, cancel.clone()).await,
                 });
                 if lift_latched {
                     out["lift_latched"] = json!(true);
@@ -1026,6 +1221,7 @@ impl MouseWorkspace {
                     "moving_now": false,
                     "motion_armed": self.allow_motion && sim.tether_state == "disconnected" && !sim.charging,
                     "allow_motion_flag": self.allow_motion,
+                    "arena_camera_available": self.arena_camera_available(deadline, cancel.clone()).await,
                     "console": sim_console,
                 });
                 if sim.pose_uncertain {
@@ -1319,6 +1515,254 @@ impl MouseWorkspace {
         }
     }
 
+    async fn tool_look_arena(
+        &mut self,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<Outcome> {
+        let raw_bytes: Vec<u8> = match &self.arena_cam {
+            ArenaCameraSource::Disabled => {
+                return Ok(Outcome::Tool(json!({
+                    "ok": false,
+                    "reason": "arena_camera_disabled",
+                    "error": "Arena camera is disabled by operator; use onboard look and sensors."
+                })));
+            }
+            ArenaCameraSource::BridgeUrl(base) => {
+                let Some(client) = &self.arena_http else {
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "reason": "arena_camera_unavailable",
+                        "error": "Arena camera HTTP client unavailable."
+                    })));
+                };
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("mouse tool deadline expired".into());
+                };
+                let timeout = rem.min(ARENA_FETCH_MAX_TIMEOUT);
+                let url = format!("{base}/arena.jpg?fresh=1");
+                let req = client.get(&url).timeout(timeout).send();
+                let mut resp = tokio::select! {
+                    _ = cancel.cancelled() => return Err("mouse tool cancelled".into()),
+                    res = req => match res {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "reason": "arena_camera_unavailable",
+                                "error": format!("Arena camera bridge unreachable: {err}")
+                            })));
+                        }
+                    },
+                };
+                let status = resp.status();
+                if status == reqwest::StatusCode::FORBIDDEN {
+                    let body = resp.text().await.unwrap_or_default();
+                    let msg = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| {
+                            "Arena camera is disabled by operator; use onboard look and sensors."
+                                .into()
+                        });
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "reason": "arena_camera_disabled",
+                        "error": msg
+                    })));
+                }
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    let msg = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned))
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Arena camera returned HTTP {status}"));
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "reason": "arena_camera_unavailable",
+                        "error": msg
+                    })));
+                }
+                if resp
+                    .content_length()
+                    .is_some_and(|len| len > MAX_ARENA_IMAGE_BYTES as u64)
+                {
+                    return Err("arena camera response exceeds maximum image size".into());
+                }
+                let mut buf = Vec::with_capacity(
+                    resp.content_length()
+                        .map(|n| (n as usize).min(256 * 1024))
+                        .unwrap_or(128 * 1024),
+                );
+                loop {
+                    let chunk = tokio::select! {
+                        _ = cancel.cancelled() => return Err("mouse tool cancelled".into()),
+                        res = resp.chunk() => res.map_err(|e| format!("failed reading arena image: {e}"))?,
+                    };
+                    let Some(bytes) = chunk else {
+                        break;
+                    };
+                    if buf.len().saturating_add(bytes.len()) > MAX_ARENA_IMAGE_BYTES {
+                        return Err("arena camera image exceeds maximum allowed size".into());
+                    }
+                    buf.extend_from_slice(&bytes);
+                }
+                buf
+            }
+            ArenaCameraSource::Auto | ArenaCameraSource::Command(_) => {
+                let cmd_path = match &self.arena_cam {
+                    ArenaCameraSource::Auto => match resolve_arena_camera_cmd() {
+                        Some(p) => p,
+                        None => {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "reason": "arena_camera_unavailable",
+                                "error": "mouse-arena helper not installed on host; use onboard look and sensors."
+                            })));
+                        }
+                    },
+                    ArenaCameraSource::Command(p) => {
+                        if !is_executable_file(p) {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "reason": "arena_camera_unavailable",
+                                "error": format!("Arena camera helper not executable: {}", p.display())
+                            })));
+                        }
+                        p.clone()
+                    }
+                    _ => unreachable!(),
+                };
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("mouse tool deadline expired".into());
+                };
+                let timeout = rem.min(ARENA_FETCH_MAX_TIMEOUT);
+
+                static SNAP_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let seq = SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "mouse-arena-snap-{}-{seq}-{nanos}.jpg",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&tmp_path);
+
+                struct TempFileGuard(PathBuf);
+                impl Drop for TempFileGuard {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_file(&self.0);
+                    }
+                }
+                let _guard = TempFileGuard(tmp_path.clone());
+
+                let mut cmd = tokio::process::Command::new(&cmd_path);
+                cmd.arg("--snap")
+                    .arg(&tmp_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                let child = cmd.spawn().map_err(|e| {
+                    format!(
+                        "failed to spawn arena camera helper {}: {e}",
+                        cmd_path.display()
+                    )
+                })?;
+                let output = tokio::select! {
+                    _ = cancel.cancelled() => return Err("mouse tool cancelled".into()),
+                    res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(err)) => {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "reason": "arena_camera_unavailable",
+                                "error": format!("Arena camera helper failed: {err}")
+                            })));
+                        }
+                        Err(_) => {
+                            return Ok(Outcome::Tool(json!({
+                                "ok": false,
+                                "reason": "arena_camera_unavailable",
+                                "error": "Arena camera capture timed out."
+                            })));
+                        }
+                    }
+                };
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("exit status {}", output.status)
+                    };
+                    return Ok(Outcome::Tool(json!({
+                        "ok": false,
+                        "reason": "arena_camera_unavailable",
+                        "error": format!("Arena camera capture failed: {detail}")
+                    })));
+                }
+                let meta = fs::metadata(&tmp_path)
+                    .map_err(|e| format!("arena camera helper did not write snapshot file: {e}"))?;
+                if meta.len() > MAX_ARENA_IMAGE_BYTES as u64 {
+                    return Err("arena camera snapshot exceeds maximum image size".into());
+                }
+                fs::read(&tmp_path)
+                    .map_err(|e| format!("failed to read arena snapshot file: {e}"))?
+            }
+        };
+
+        let (jpeg, w, h) = tokio::task::spawn_blocking(move || prepare_arena_jpeg(raw_bytes))
+            .await
+            .map_err(|e| format!("arena image processing task failed: {e}"))??;
+        let label = "Overhead arena camera".to_owned();
+        let img =
+            ImageAttachment::from_bytes("image/jpeg", &jpeg, Some(w), Some(h), Some(label.clone()))
+                .map_err(|e| e.0)?;
+        self.save_tool_image(&img.sha256, "jpg", &jpeg);
+        let view_pose = self
+            .sim
+            .as_ref()
+            .map(|s| s.pose)
+            .or_else(|| self.last_live_pose.lock().ok().and_then(|g| *g))
+            .unwrap_or_default();
+        let view_id = self.views.record(
+            "look_arena",
+            view_pose,
+            None,
+            "image/jpeg",
+            "jpg",
+            Some(w),
+            Some(h),
+            img.sha256.clone(),
+            label,
+        );
+        self.views.save_for_notes(&self.notes_path);
+        let meta = json!({
+            "ok": true,
+            "source": "arena_camera",
+            "view_id": view_id,
+            "width": w,
+            "height": h,
+            "bytes": jpeg.len(),
+            "sha256": img.sha256,
+            "note": "External overhead room camera showing Mouse itself (blue LiDAR cap, 4 wheels, front round screen) in the arena."
+        });
+        self.publish_scratch_bytes("latest_arena.jpg", &jpeg);
+        self.publish_scratch_json("latest_arena.json", &meta);
+        Ok(Outcome::ToolWithImages {
+            result: meta,
+            images: vec![img],
+        })
+    }
+
     async fn finalize_motion_outcome(
         &mut self,
         mut result: Value,
@@ -1553,6 +1997,11 @@ impl MouseWorkspace {
                         result: meta,
                         images: vec![img],
                     })
+            }
+            "look_arena" => {
+                self.push_oled_activity("Arena check", "curious", deadline, cancel.clone())
+                    .await;
+                self.tool_look_arena(deadline, cancel).await
             }
             "recall_view" => Ok(self.tool_recall_view(&request.arguments)),
             "panorama" => {
@@ -6115,6 +6564,266 @@ mod tests {
             0,
             "B2: invalid image_file in mixed batch must reject whole batch before executing pivot"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn look_arena_supports_bridge_downscaling_gating_and_helper_snap() {
+        // 1. ArenaCameraSource::parse enforces loopback-only bridge URLs and parses off/auto/cmd.
+        assert_eq!(
+            ArenaCameraSource::parse("off").unwrap(),
+            ArenaCameraSource::Disabled
+        );
+        assert_eq!(
+            ArenaCameraSource::parse("auto").unwrap(),
+            ArenaCameraSource::Auto
+        );
+        assert_eq!(
+            ArenaCameraSource::parse("http://127.0.0.1:41234/arena.jpg").unwrap(),
+            ArenaCameraSource::BridgeUrl("http://127.0.0.1:41234".into())
+        );
+        assert!(ArenaCameraSource::parse("http://192.168.1.50:7421").is_err());
+        assert!(ArenaCameraSource::parse("https://127.0.0.1:41234").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-look-arena-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("mouse-notes.md");
+
+        // Build a large synthetic 1600x900 JPEG to verify downscaling to <= 1280px.
+        let mut big_jpg = Vec::new();
+        {
+            let img = image::RgbImage::from_fn(1600, 900, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+            });
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut big_jpg, 80);
+            enc.encode(img.as_raw(), 1600, 900, image::ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+
+        // 2. Disabled source reports arena_camera_available=false and rejects look_arena cleanly.
+        let mut disabled_ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig::default()),
+            false,
+            notes.clone(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let vitals_off = disabled_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match vitals_off {
+            Outcome::Tool(v) => assert_eq!(v["arena_camera_available"], json!(false)),
+            other => panic!("expected Tool outcome, got {other:?}"),
+        }
+        let call_off = disabled_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look_arena".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match call_off {
+            Outcome::Tool(v) => {
+                assert_eq!(v["ok"], json!(false));
+                assert_eq!(v["reason"], json!("arena_camera_disabled"));
+            }
+            other => panic!("expected Tool outcome, got {other:?}"),
+        }
+
+        // 3. Loopback HTTP bridge: serves /status and /arena.jpg?fresh=1, flips enabled dynamically.
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let enabled = Arc::new(AtomicBool::new(true));
+        let enabled_srv = Arc::clone(&enabled);
+        let jpg_srv = big_jpg.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let is_enabled = enabled_srv.load(Ordering::SeqCst);
+                if req.starts_with("GET /status ") {
+                    let body = json!({
+                        "available": true,
+                        "enabled": is_enabled,
+                        "streaming": true,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /arena.jpg") {
+                    if is_enabled {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            jpg_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&jpg_srv);
+                    } else {
+                        let body = json!({"error": "disabled by desktop toggle"}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let mut bridge_ws = MouseWorkspace::open(
+            MouseTarget::Simulated(SimMouseConfig::default()),
+            false,
+            notes.clone(),
+        )
+        .unwrap()
+        .with_arena_camera(ArenaCameraSource::BridgeUrl(format!("http://{addr}")))
+        .unwrap();
+
+        let vitals_on = bridge_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match vitals_on {
+            Outcome::Tool(v) => assert_eq!(v["arena_camera_available"], json!(true)),
+            other => panic!("expected Tool outcome, got {other:?}"),
+        }
+
+        let got = bridge_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look_arena".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match got {
+            Outcome::ToolWithImages { result, images } => {
+                assert_eq!(result["ok"], json!(true));
+                assert_eq!(result["source"], json!("arena_camera"));
+                assert_eq!(result["width"], json!(1280));
+                assert_eq!(result["height"], json!(720));
+                assert_eq!(images.len(), 1);
+                let sha = result["sha256"].as_str().unwrap();
+                assert!(dir.join("tool-images").join(format!("{sha}.jpg")).is_file());
+            }
+            other => panic!("expected ToolWithImages, got {other:?}"),
+        }
+
+        // Flip permission OFF mid-session: get_vitals immediately reports false and look_arena returns disabled.
+        enabled.store(false, Ordering::SeqCst);
+        let vitals_toggled = bridge_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "get_vitals".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match vitals_toggled {
+            Outcome::Tool(v) => assert_eq!(v["arena_camera_available"], json!(false)),
+            other => panic!("expected Tool outcome, got {other:?}"),
+        }
+        let blocked = bridge_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "look_arena".into(),
+                    arguments: json!({}),
+                },
+                deadline,
+                CancellationToken::new(),
+            )
+            .await;
+        match blocked {
+            Outcome::Tool(v) => {
+                assert_eq!(v["ok"], json!(false));
+                assert_eq!(v["reason"], json!("arena_camera_disabled"));
+            }
+            other => panic!("expected Tool outcome, got {other:?}"),
+        }
+        srv.join().unwrap();
+
+        // 4. Explicit helper executable via `--snap <path>` (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fixture_jpg = dir.join("fixture.jpg");
+            fs::write(&fixture_jpg, &big_jpg).unwrap();
+            let helper = dir.join("fake-mouse-arena");
+            fs::write(
+                &helper,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = \"--snap\" ] && cp '{}' \"$2\"\n",
+                    fixture_jpg.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&helper).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&helper, perms).unwrap();
+
+            let mut cmd_ws = MouseWorkspace::open(
+                MouseTarget::Simulated(SimMouseConfig::default()),
+                false,
+                notes.clone(),
+            )
+            .unwrap()
+            .with_arena_camera(ArenaCameraSource::Command(helper))
+            .unwrap();
+            let snap_out = cmd_ws
+                .execute_tool(
+                    &ToolRequest {
+                        name: "look_arena".into(),
+                        arguments: json!({}),
+                    },
+                    deadline,
+                    CancellationToken::new(),
+                )
+                .await;
+            match snap_out {
+                Outcome::ToolWithImages { result, images } => {
+                    assert_eq!(result["ok"], json!(true));
+                    assert_eq!(result["width"], json!(1280));
+                    assert_eq!(result["height"], json!(720));
+                    assert_eq!(images.len(), 1);
+                }
+                other => panic!("expected ToolWithImages from helper, got {other:?}"),
+            }
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
