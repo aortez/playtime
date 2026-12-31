@@ -144,7 +144,9 @@ impl DevbotWorkspace {
     async fn check_ready(&self, deadline: Instant, cancel: CancellationToken) -> Result<()> {
         match &self.target {
             DevbotTarget::Live { .. } => {
-                let (status, _) = self.live_request("GET", "/v1/status", None, deadline, cancel).await?;
+                let (status, _) = self
+                    .live_request("GET", "/v1/status", None, deadline, cancel)
+                    .await?;
                 if status != 200 {
                     return Err(format!("GET /v1/status returned HTTP {status}").into());
                 }
@@ -205,9 +207,8 @@ impl DevbotWorkspace {
                 }
                 raw.extend_from_slice(&chunk);
             }
-            let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
-                json!({"raw": String::from_utf8_lossy(&raw).into_owned()})
-            });
+            let parsed = serde_json::from_slice::<Value>(&raw)
+                .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw).into_owned()}));
             Ok::<(u16, Value), crate::Error>((status, parsed))
         };
         bounded(deadline, &cancel, fut).await
@@ -240,7 +241,11 @@ impl DevbotWorkspace {
         match request.name.as_str() {
             "devbot_overview" => {
                 let val = self
-                    .live_get_ok(&format!("/v1/projects/{project}/overview"), deadline, cancel)
+                    .live_get_ok(
+                        &format!("/v1/projects/{project}/overview"),
+                        deadline,
+                        cancel,
+                    )
                     .await?;
                 Ok(compact_overview(val))
             }
@@ -273,7 +278,11 @@ impl DevbotWorkspace {
             }
             "devbot_findings" => {
                 let val = self
-                    .live_get_ok(&format!("/v1/projects/{project}/findings"), deadline, cancel)
+                    .live_get_ok(
+                        &format!("/v1/projects/{project}/findings"),
+                        deadline,
+                        cancel,
+                    )
                     .await?;
                 if let Some(finding_id) = args
                     .get("finding_id")
@@ -302,7 +311,11 @@ impl DevbotWorkspace {
             "devbot_outcomes" => {
                 let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
                 let mut val = self
-                    .live_get_ok(&format!("/v1/projects/{project}/outcomes"), deadline, cancel)
+                    .live_get_ok(
+                        &format!("/v1/projects/{project}/outcomes"),
+                        deadline,
+                        cancel,
+                    )
                     .await?;
                 trim_newest_first(&mut val, "outcomes", limit);
                 Ok(val)
@@ -334,9 +347,7 @@ impl DevbotWorkspace {
                 Ok(compact_board(board, limit))
             }
             "devbot_task_detail" => {
-                let task_id = args["task_id"]
-                    .as_str()
-                    .ok_or("task_id string required")?;
+                let task_id = args["task_id"].as_str().ok_or("task_id string required")?;
                 validate_uuid_like(task_id, "task_id")?;
                 let detail = self
                     .live_get_ok(
@@ -680,10 +691,7 @@ impl DevbotWorkspace {
                     .get("input")
                     .and_then(Value::as_object)
                     .ok_or("input object required")?;
-                let preview_id = format!(
-                    "99999999-9999-4999-8999-{:012}",
-                    sim.next_preview
-                );
+                let preview_id = format!("99999999-9999-4999-8999-{:012}", sim.next_preview);
                 sim.next_preview += 1;
                 Ok(json!({
                     "ok": true,
@@ -778,7 +786,9 @@ fn read_private_token(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     let uid = fs::metadata("/proc/self")?.uid();
     if !meta.file_type().is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err("devbot token file must be a regular file owned by you with 0600 permissions".into());
+        return Err(
+            "devbot token file must be a regular file owned by you with 0600 permissions".into(),
+        );
     }
     if meta.len() as usize > MAX_TOKEN_BYTES {
         return Err("devbot token file exceeds 256 bytes".into());
@@ -840,7 +850,14 @@ fn compact_goal_result(res: &Value, max_summary_chars: usize) -> Value {
         return res.clone();
     };
     let mut out = Map::new();
-    for key in ["recorded_at", "kind", "task", "finding_id", "commit", "progress_id"] {
+    for key in [
+        "recorded_at",
+        "kind",
+        "task",
+        "finding_id",
+        "commit",
+        "progress_id",
+    ] {
         if let Some(v) = obj.get(key)
             && !v.is_null()
         {
@@ -848,7 +865,10 @@ fn compact_goal_result(res: &Value, max_summary_chars: usize) -> Value {
         }
     }
     if let Some(summary) = obj.get("summary").and_then(Value::as_str) {
-        out.insert("summary".into(), Value::String(truncate_chars(summary, max_summary_chars).0));
+        out.insert(
+            "summary".into(),
+            Value::String(truncate_chars(summary, max_summary_chars).0),
+        );
     }
     Value::Object(out)
 }
@@ -978,12 +998,7 @@ fn compact_goals_list(mut val: Value, include_all: bool) -> Value {
     let mut omitted_terminal = 0usize;
     if !include_all {
         let before = goals.len();
-        goals.retain(|g| {
-            matches!(
-                g["status"].as_str(),
-                Some("active" | "proposed" | "paused")
-            )
-        });
+        goals.retain(|g| matches!(g["status"].as_str(), Some("active" | "proposed" | "paused")));
         omitted_terminal = before.saturating_sub(goals.len());
     }
     goals.sort_by(|a, b| {
@@ -1026,7 +1041,10 @@ fn compact_single_finding_response(val: &Value, finding_id: &str) -> Value {
     let Some(findings) = val.get("findings").and_then(Value::as_array) else {
         return val.clone();
     };
-    let Some(found) = findings.iter().find(|f| f["id"].as_str() == Some(finding_id)) else {
+    let Some(found) = findings
+        .iter()
+        .find(|f| f["id"].as_str() == Some(finding_id))
+    else {
         return json!({
             "ok": false,
             "error": format!("Finding {finding_id} not found"),
@@ -1097,9 +1115,8 @@ fn compact_findings_list(mut val: Value, task_filter: Option<&str>, limit: usize
     if let Some(findings) = val.get_mut("findings").and_then(Value::as_array_mut) {
         *findings = findings.iter().map(compact_finding_summary).collect();
     }
-    val["hint"] = json!(
-        "Pass finding_id to inspect full probe, prediction, probe_log, and evidence_refs."
-    );
+    val["hint"] =
+        json!("Pass finding_id to inspect full probe, prediction, probe_log, and evidence_refs.");
     val
 }
 
@@ -1108,7 +1125,13 @@ fn compact_older_appraisal(appraisal: &Value) -> Value {
         return appraisal.clone();
     };
     let mut out = Map::new();
-    for key in ["id", "recorded_at", "base_commit", "reason", "proposed_goals"] {
+    for key in [
+        "id",
+        "recorded_at",
+        "base_commit",
+        "reason",
+        "proposed_goals",
+    ] {
         if let Some(v) = obj.get(key) {
             out.insert(key.into(), v.clone());
         }
@@ -1287,7 +1310,10 @@ fn compact_task_record(task: &Value) -> Value {
                     row.insert("goal".into(), Value::String(truncate_chars(goal, 300).0));
                 }
                 if let Some(summary) = w.get("summary").and_then(Value::as_str) {
-                    row.insert("summary".into(), Value::String(truncate_chars(summary, 360).0));
+                    row.insert(
+                        "summary".into(),
+                        Value::String(truncate_chars(summary, 360).0),
+                    );
                 }
                 Value::Object(row)
             })
@@ -1729,7 +1755,10 @@ mod tests {
                 saw_proposal = true;
             }
         }
-        assert!(saw_proposal, "expected structured proposal card in ToolResult stream");
+        assert!(
+            saw_proposal,
+            "expected structured proposal card in ToolResult stream"
+        );
 
         // Session reopens cleanly from disk with the same config once released.
         drop(done.session);
@@ -1913,7 +1942,11 @@ mod tests {
 
         let list = compact_goals_list(raw.clone(), false);
         let list_json = serde_json::to_string(&list).unwrap();
-        assert!(list_json.len() < 8_192, "compacted goals list was {} bytes", list_json.len());
+        assert!(
+            list_json.len() < 8_192,
+            "compacted goals list was {} bytes",
+            list_json.len()
+        );
         assert_eq!(list["omitted_terminal_goals"], 1);
         let goals = list["goals"].as_array().unwrap();
         assert_eq!(goals.len(), 3);
@@ -1929,7 +1962,10 @@ mod tests {
         // Single-goal lookup returns full untruncated rationale/operator_note and up to 12 results.
         let single = compact_single_goal_response(&raw, "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
         assert_eq!(single["goal"]["rationale"].as_str().unwrap().len(), 1500);
-        assert_eq!(single["goal"]["operator_note"].as_str().unwrap().len(), 1500);
+        assert_eq!(
+            single["goal"]["operator_note"].as_str().unwrap().len(),
+            1500
+        );
         assert_eq!(single["goal"]["results"].as_array().unwrap().len(), 12);
         assert_eq!(single["goal"]["omitted_older_results"], 12);
     }
@@ -1967,10 +2003,17 @@ mod tests {
 
         let list = compact_findings_list(raw_findings.clone(), None, 6);
         let list_json = serde_json::to_string(&list).unwrap();
-        assert!(list_json.len() < 12_000, "findings list was {} bytes", list_json.len());
+        assert!(
+            list_json.len() < 12_000,
+            "findings list was {} bytes",
+            list_json.len()
+        );
         assert_eq!(list["findings"].as_array().unwrap().len(), 6);
         assert_eq!(list["omitted_older"], 16);
-        assert_eq!(list["findings"][0]["id"], "11111111-1111-4111-8111-000000000021");
+        assert_eq!(
+            list["findings"][0]["id"],
+            "11111111-1111-4111-8111-000000000021"
+        );
         assert_eq!(list["findings"][0]["has_probe_log"], true);
         assert!(list["findings"][0].get("probe").is_none());
 
@@ -2072,7 +2115,11 @@ mod tests {
 
         let compacted = compact_task_detail(raw);
         let encoded = serde_json::to_string(&compacted).unwrap();
-        assert!(encoded.len() < 8_192, "compacted task detail was {} bytes", encoded.len());
+        assert!(
+            encoded.len() < 8_192,
+            "compacted task detail was {} bytes",
+            encoded.len()
+        );
         assert_eq!(compacted["view"]["status"], "retired");
         assert_eq!(compacted["task"]["retired"]["outcome"], "cancelled");
         assert_eq!(compacted["task"]["released"], true);

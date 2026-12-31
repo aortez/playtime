@@ -1436,6 +1436,12 @@ mod limit_arguments {
         assert!(Args::try_parse_from(sim).is_ok());
 
         // Mixing --devbot-url and --devbot-sim is rejected by clap.
-        assert!(Args::try_parse_from(sim.into_iter().chain(["--devbot-url", "http://127.0.0.1:1"])).is_err());
+        assert!(
+            Args::try_parse_from(
+                sim.into_iter()
+                    .chain(["--devbot-url", "http://127.0.0.1:1"])
+            )
+            .is_err()
+        );
     }
 }

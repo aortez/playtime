@@ -1018,7 +1018,9 @@ impl Effects for ProjectEffects {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_COMMAND_SECONDS, MIN_COMMAND_SECONDS, default_summary_tokens, with_command_seconds};
+    use super::{
+        MAX_COMMAND_SECONDS, MIN_COMMAND_SECONDS, default_summary_tokens, with_command_seconds,
+    };
 
     #[test]
     fn default_summary_tokens_scales_with_context_and_respects_call_floor() {
@@ -1031,7 +1033,9 @@ mod tests {
 
     #[test]
     fn with_command_seconds_validates_bounds_and_updates_limit() {
-        use playtime_core::{CommonLimits, CommonParameters, RunMode, Sha256Digest, WorkshopLimits};
+        use playtime_core::{
+            CommonLimits, CommonParameters, RunMode, Sha256Digest, WorkshopLimits,
+        };
         use playtime_engine::{
             ToolPolicy,
             chat::ConversationConfig,
