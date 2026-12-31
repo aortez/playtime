@@ -2445,3 +2445,14 @@ Multimodal tool-result fitting (`Policy::fit_result`) and controller aggregate
 output-byte accounting now reserve and charge the exact retained text overhead
 of `tool_message_with_images` attachments. Saved session schema versions, tool
 schemas, prompts, model locks, and goldens are unchanged.
+
+## Basalt 0.12.0 on Bird and llama.cpp b13850 on Mario (2026-12-30)
+
+The Responses adapter accepts the exact Basalt 0.12.0 engine and API source
+digests listed in [the transport guide](rust-strata.md#identity-and-settings).
+llama-server locks may name the CUDA build `b13850` (`75a8b7209...`). The
+launcher selects Glimmer 1.5 v3 and Mistral 5 Nano v4 on Bird, and v2 of
+Mario's three Glimmer 1.5 locks. Basalt 0.12.0 also reports which reasoning
+efforts each template accepts, so the Bird locks record them. Model files,
+templates and sampling settings are unchanged. Earlier locks keep their
+fingerprints. Start fresh sessions for the new locks.

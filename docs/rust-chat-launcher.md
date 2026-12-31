@@ -57,7 +57,7 @@ It requires Python 3.11+ on both ends and the locked local Docker workshop image
 Framework uses the existing `framework` SSH alias and its Gyro owner helpers.
 Bird uses `oldman@oldman-bird.local`, `~/.ssh/id_ed25519_oldman_bird_codex` and its
 `.local/lib/codex-basalt/basalt-session.py` owner. The Bird profiles in this example
-require [Basalt 0.11.0](rust-strata.md#identity-and-settings) and the matching
+require [Basalt 0.12.0](rust-strata.md#identity-and-settings) and the matching
 model packs on Bird. Framework retains its existing `warm-session.py` / Gyro helpers.
 The legacy Bird Strata preset remains readable for historical sessions; its old
 4090 hardware configuration is no longer available.
