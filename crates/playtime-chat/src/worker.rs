@@ -685,6 +685,26 @@ pub fn native_config(
     Ok(config)
 }
 
+pub const MIN_COMMAND_SECONDS: u64 = 10;
+pub const MAX_COMMAND_SECONDS: u64 = 600;
+
+/// Apply a caller-selected per-command `exec` timeout (10..=600 seconds) and
+/// re-validate the frozen configuration.
+pub fn with_command_seconds(
+    mut config: playtime_engine::chat::ConversationConfig,
+    command_seconds: u64,
+) -> Result<playtime_engine::chat::ConversationConfig> {
+    if !(MIN_COMMAND_SECONDS..=MAX_COMMAND_SECONDS).contains(&command_seconds) {
+        return Err(format!(
+            "command_seconds must be between {MIN_COMMAND_SECONDS} and {MAX_COMMAND_SECONDS}"
+        )
+        .into());
+    }
+    config.execution.limits.command_seconds = command_seconds.try_into()?;
+    config.validate()?;
+    Ok(config)
+}
+
 /// Apply caller-selected turn and call limits and re-validate the frozen configuration.
 pub fn with_turn_limits(
     mut config: playtime_engine::chat::ConversationConfig,
@@ -998,7 +1018,9 @@ impl Effects for ProjectEffects {
 
 #[cfg(test)]
 mod tests {
-    use super::default_summary_tokens;
+    use super::{
+        MAX_COMMAND_SECONDS, MIN_COMMAND_SECONDS, default_summary_tokens, with_command_seconds,
+    };
 
     #[test]
     fn default_summary_tokens_scales_with_context_and_respects_call_floor() {
@@ -1007,5 +1029,62 @@ mod tests {
         assert_eq!(default_summary_tokens(131_072, 12_288), 8192);
         assert_eq!(default_summary_tokens(131_072, 4096), 4096);
         assert_eq!(default_summary_tokens(131_072, 2048), 4096);
+    }
+
+    #[test]
+    fn with_command_seconds_validates_bounds_and_updates_limit() {
+        use playtime_core::{
+            CommonLimits, CommonParameters, RunMode, Sha256Digest, WorkshopLimits,
+        };
+        use playtime_engine::{
+            ToolPolicy,
+            chat::ConversationConfig,
+            compaction::CompactionSettings,
+            execution::{ExecutionConfig, ToolProfile},
+        };
+        let mut execution = ExecutionConfig::workshop(
+            CommonParameters {
+                sampling_seed: 1,
+                limits: CommonLimits {
+                    wall_seconds: 1200.try_into().unwrap(),
+                    generated_tokens: 32768.try_into().unwrap(),
+                    tokens_per_call: 8192.try_into().unwrap(),
+                    context_tokens: 65536.try_into().unwrap(),
+                    model_seconds: 300.try_into().unwrap(),
+                    command_seconds: 90.try_into().unwrap(),
+                    output_bytes: 16384.try_into().unwrap(),
+                    log_bytes: (16 * 1024 * 1024).try_into().unwrap(),
+                },
+                workshop: WorkshopLimits {
+                    cpu_cores: 1.0,
+                    memory_bytes: (1024 * 1024 * 1024).try_into().unwrap(),
+                    workspace_bytes: (1024 * 1024).try_into().unwrap(),
+                    tmp_bytes: (64 * 1024 * 1024).try_into().unwrap(),
+                    pids: 64.try_into().unwrap(),
+                },
+            },
+            ToolPolicy::ConfirmedExternal {
+                return_overhead_ms: 1000,
+            },
+        );
+        execution.tool_profile = ToolProfile::InPlaceV1;
+        let cfg = ConversationConfig {
+            schema_version: 1,
+            model: Sha256Digest::new("1".repeat(64)).unwrap(),
+            workspace: Sha256Digest::new("2".repeat(64)).unwrap(),
+            instructions: "Work.".into(),
+            inventory: "In-place".into(),
+            mode: RunMode::LiveSmoke,
+            execution,
+            compaction: CompactionSettings {
+                allow_finish_run: false,
+                summary_tokens: 4096.try_into().unwrap(),
+                ..Default::default()
+            },
+        };
+        assert!(with_command_seconds(cfg.clone(), MIN_COMMAND_SECONDS - 1).is_err());
+        assert!(with_command_seconds(cfg.clone(), MAX_COMMAND_SECONDS + 1).is_err());
+        let updated = with_command_seconds(cfg, 300).unwrap();
+        assert_eq!(updated.execution.limits.command_seconds.get(), 300);
     }
 }

@@ -873,11 +873,9 @@ fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -
             "integer" => value.is_i64() || value.is_u64(),
             "number" => value.is_number(),
             "object" => value.as_object().is_some_and(|object| {
-                if property.get("properties").is_some() {
-                    validate_object(property, object).is_none()
-                } else {
-                    true
-                }
+                property
+                    .get("properties")
+                    .is_none_or(|_| validate_object(property, object).is_none())
             }),
             "array" => value.as_array().is_some_and(|items| {
                 let count = items.len() as u64;
@@ -1816,6 +1814,115 @@ mod tests {
                 &tools,
                 "spacewars_stage_session",
                 &json!({"request": {"op": "state", "request_id": 7}})
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn devbot_tools_validate_read_and_proposal_arguments() {
+        let tools = ToolProfile::DevbotV1.tools(false);
+        assert_eq!(tools.len(), 12);
+        assert!(validate_call(&tools, "devbot_overview", &json!({})).is_none());
+        assert!(validate_call(&tools, "devbot_goals", &json!({"include_all": true})).is_none());
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_goals",
+                &json!({"goal_id": "cedf0981-0000-0000-0000-000000000000"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_findings",
+                &json!({"finding_id": "44444444-4444-4444-8444-444444444444"})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_findings",
+                &json!({"task_id": "11111111-1111-4111-8111-111111111111", "limit": 6})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_read_file",
+                &json!({"path": "docs/smb-mission.md", "start_line": 1, "end_line": 80})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_search_files",
+                &json!({"query": "cadence", "path_prefix": "docs", "max_matches": 20})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "goal_approve",
+                    "input": {"goal_id": "cedf0981-0000-0000-0000-000000000000", "priority": 1},
+                    "rationale": "Promote Goal 3 to top priority."
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "work",
+                    "task_id": "cedf0981-0000-0000-0000-000000000001",
+                    "input": {"instruction": "Revert ONLY out-of-scope edits."},
+                    "rationale": "Clean up out-of-scope file edits without manual checkout changes."
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "archive_released",
+                    "input": {"keep_recent": 10},
+                    "rationale": "Delete older released local execution journals to free inventory slots."
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "shell_exec",
+                    "input": {},
+                    "rationale": "invalid action"
+                })
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "devbot_propose_action",
+                &json!({
+                    "action": "queue_note",
+                    "input": "not-an-object",
+                    "rationale": "bad input type"
+                })
             )
             .is_some()
         );

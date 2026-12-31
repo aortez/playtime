@@ -23,6 +23,7 @@ pub struct Overrides {
     pub tokens_per_call: Option<NonZeroU64>,
     pub context_tokens: Option<NonZeroU64>,
     pub model_seconds: Option<NonZeroU64>,
+    pub command_seconds: Option<NonZeroU64>,
     pub summary_tokens: Option<NonZeroU64>,
 }
 
@@ -37,6 +38,7 @@ impl Overrides {
             tokens_per_call: Some(limits.tokens_per_call),
             context_tokens: Some(limits.context_tokens),
             model_seconds: Some(limits.model_seconds),
+            command_seconds: Some(limits.command_seconds),
             summary_tokens: Some(config.compaction.summary_tokens),
         }
     }
@@ -108,6 +110,7 @@ pub fn reopened(
     limits.tokens_per_call = overrides.tokens_per_call.unwrap_or(kept.tokens_per_call);
     limits.context_tokens = overrides.context_tokens.unwrap_or(kept.context_tokens);
     limits.model_seconds = overrides.model_seconds.unwrap_or(kept.model_seconds);
+    limits.command_seconds = overrides.command_seconds.unwrap_or(kept.command_seconds);
     config.compaction.summary_tokens = overrides
         .summary_tokens
         .unwrap_or(saved.compaction.summary_tokens);

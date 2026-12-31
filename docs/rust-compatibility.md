@@ -2388,6 +2388,14 @@ Simulated floor inspection requests use reachable angles or report
 Mouse session for the updated tool descriptions. Archived exposures retain
 their recorded angles.
 
+## Bird profiles on Basalt 0.11.0 (2026-12-23)
+
+The Responses adapter accepts the exact Basalt 0.11.0 engine and API source
+digests listed in [the transport guide](rust-strata.md#identity-and-settings).
+The launcher selects Glimmer 1.5 v2 and Mistral 5 Nano v3. These schema-2 locks
+include the observed vision flag and retain each profile's sampling settings.
+Earlier locks keep their fingerprints. Start fresh sessions for the new locks.
+
 ## SpacewarsV1 stage director and headless film pass-throughs (2026-12-28)
 
 `ToolProfile::SpacewarsV1` and `prompts/playtime-spacewars-v1.txt` add

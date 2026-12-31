@@ -1,19 +1,19 @@
 # Launching project chat from codex-launcher
 
 The launcher runs the standalone [project chat console](rust-chat-console.md)
-with the host's reviewed Gyro-M DFlash2 preset:
+with a reviewed profile. The examples below use these menu names.
 
-| Entry | Inference host | Server context |
-| --- | --- | --- |
-| `playtime-framework-fast` | Framework, HIP | 163,840 tokens |
-| `playtime-bird-iq4` | Bird PRO 5000, Basalt Flash-Next IQ4 | 163,840 tokens |
-| `playtime-bird-nvfp4` | Bird PRO 5000, Basalt Flash-Next NVFP4-DQ8 | 163,840 tokens |
+| Entry | Inference host | Server context | Work / summary effort |
+| --- | --- | ---: | --- |
+| `playtime-framework-fast` | Framework, HIP | 163,840 tokens | medium / none |
+| `playtime-bird-glimmer15` | Bird PRO 5000, Glimmer 1.5 | 262,144 tokens | xhigh / low |
+| `playtime-bird-mistral5-nano` | Bird PRO 5000, Mistral 5 Nano | 262,144 tokens | high / low |
 
-All use medium work thinking and no summary thinking. Codex does not participate
-in the agent loop. Project tools run on the workstation that launches the console.
+Codex does not participate in the agent loop. Project tools run on the workstation
+that launches the console.
 
-For ordinary host development, select the [host coding preset](rust-host-coding.md):
-`codex-launcher playtime-bird-nvfp4 --preset coding-host`. It uses the same chat
+For ordinary host development, use the [host coding preset](rust-host-coding.md)
+with `codex-launcher playtime-bird-glimmer15 --preset coding-host`. It uses the same chat
 and compaction harness with Playtime's coding prompt, your real workspace path,
 and your user account's tools/filesystem/network/device access. The existing
 entries continue to select the Docker workshop unless this preset is explicit.
@@ -31,7 +31,7 @@ an earlier prompt, pass it: `--agent-prompt codex` for the previous default, or
 `minimal` for the original short prompt. For example:
 
 ```sh
-codex-launcher playtime-bird-nvfp4 --sessions --agent-prompt codex
+codex-launcher playtime-bird-glimmer15 --sessions --agent-prompt codex
 ```
 
 Use that same selection for explicit `--session` and recovery commands. Prompt
@@ -56,10 +56,9 @@ worker guide](rust-headless-worker.md) lists the files a worker launch reads.
 It requires Python 3.11+ on both ends and the locked local Docker workshop image.
 Framework uses the existing `framework` SSH alias and its Gyro owner helpers.
 Bird uses `oldman@oldman-bird.local`, `~/.ssh/id_ed25519_oldman_bird_codex` and its
-`.local/lib/codex-basalt/basalt-session.py` owner. Install Playtime first,
-then run Notes' `oldman-bird/install-basalt-profiles.py` to install that owner,
-Codex profiles and both Playtime menu entries. It refuses active clients before
-updating. Framework retains its existing `warm-session.py` / Gyro helpers.
+`.local/lib/codex-basalt/basalt-session.py` owner. The Bird profiles in this example
+require [Basalt 0.11.0](rust-strata.md#identity-and-settings) and the matching
+model packs on Bird. Framework retains its existing `warm-session.py` / Gyro helpers.
 The legacy Bird Strata preset remains readable for historical sessions; its old
 4090 hardware configuration is no longer available.
 The Playtime installer does not update remote helpers, models or engines.
@@ -81,15 +80,27 @@ effort = "medium"
 tools = "project Docker; no external network"
 
 [[harness]]
-name = "playtime-bird-nvfp4"
+name = "playtime-bird-glimmer15"
 harness = "Playtime"
-description = "Flash-Next NVFP4-DQ8 on Bird PRO 5000; up to two clients."
-launch = ["~/.local/lib/playtime-chat/run-strata.py", "bird-basalt-nvfp4"]
-status = ["~/.local/lib/playtime-chat/run-strata.py", "--status", "bird-basalt-nvfp4"]
-model = "bird-qwen38-flashnext-nvfp4-dq8-basalt"
+description = "Muse Glimmer 1.5 on Bird PRO 5000"
+launch = ["~/.local/lib/playtime-chat/run-strata.py", "bird-basalt-glimmer15"]
+status = ["~/.local/lib/playtime-chat/run-strata.py", "--status", "bird-basalt-glimmer15"]
+model = "bird-muse-glimmer-15-nvfp4-basalt"
 provider = "Basalt on Bird"
-context_window = 163840
-effort = "medium"
+context_window = 262144
+effort = "xhigh"
+tools = "project Docker; no external network"
+
+[[harness]]
+name = "playtime-bird-mistral5-nano"
+harness = "Playtime"
+description = "Mistral 5 Nano on Bird PRO 5000"
+launch = ["~/.local/lib/playtime-chat/run-strata.py", "bird-basalt-mistral5-nano"]
+status = ["~/.local/lib/playtime-chat/run-strata.py", "--status", "bird-basalt-mistral5-nano"]
+model = "bird-mistral5-nano-mxfp4-basalt"
+provider = "Basalt on Bird"
+context_window = 262144
+effort = "high"
 tools = "project Docker; no external network"
 ```
 
@@ -97,22 +108,19 @@ From the project directory, select that entry in the menu, or run:
 
 ```sh
 codex-launcher playtime-framework-fast
-codex-launcher playtime-bird-nvfp4
+codex-launcher playtime-bird-glimmer15
 # One turn, with optional machine-readable event output:
 codex-launcher playtime-framework-fast --prompt 'Inspect the project and explain its tests.' --json
 ```
 
-Use `playtime-bird-iq4` for the workhorse baseline. Both Bird entries share one
-Basalt process with Codex and Devbot: at most two clients of the same model,
-160K context per client. A third client or a different quant is refused while
-leases are held. The last clean release leaves the model warm for 30 minutes.
-An interrupted client closes admission until its peer finishes, then stops the
-owned server. A new launch waits up to two minutes for this drain, reports why it
-is waiting, and can be cancelled with Ctrl-C. If the peer is still active at the
-deadline, the launch asks you to let it finish or close it before retrying.
-Switching quant with no clients reloads the model. The 3090 stays
-idle. The first verified launch hashes the whole pack; later launches can reuse
-its verified hash while file identity is unchanged.
+Bird serves one model at a time. Glimmer and Mistral each admit up to four
+clients of the same profile across Codex, Devbot and Playtime. A request for
+a different profile is refused while any client is active. After the last clean
+release, a different profile can load immediately. With no new requests the
+owner keeps the model warm for 30 minutes. An interruption closes admission
+until the remaining clients finish and the owner stops the server. The first
+verified launch hashes the whole pack. Later launches can reuse its verified
+hash while file identity is unchanged.
 
 Interactive launches show a local session picker **before starting the model**
 when a resumable conversation exists. Otherwise they start a new conversation
@@ -131,7 +139,7 @@ Explicit `--session`, `--recover-compaction`, `--recover-interrupted`, and headl
 bypass selection. Use a leading `--sessions` to request the picker explicitly:
 
 ```sh
-codex-launcher playtime-bird-nvfp4 --sessions --workspace /absolute/project
+codex-launcher playtime-bird-glimmer15 --sessions --workspace /absolute/project
 ```
 
 Discovery checks at most 200 recent directories and displays up to 20 matches
@@ -182,10 +190,11 @@ and effort controls.
 `scripts/chat/run-strata.py` owns an SSH forward and a client lease for the whole
 chat session. Strata's warm supervisor keeps the original Gyro helper alive and
 admits one client. Basalt's owner holds the same exclusive Bird host lock and
-admits up to two clients of one quant. Both retain ownership between clients. An idle matching profile is
-reused; an idle different profile is stopped through its original helper before
-starting the requested one. Active clients cannot be evicted. Menu status checks use the read-only
-`--status` path; they never start or hash a model.
+admits clients according to the loaded profile. Both retain ownership between
+clients. The owner reuses an idle matching profile. Switching profiles stops the
+idle engine through its original helper before loading the requested model. Active
+clients cannot be evicted. Menu status checks use the read-only `--status` path
+without starting or hashing a model.
 
 After startup, the wrapper reads the helper's own session location and runs the
 bundled verifier over SSH. It records actual argv, relevant environment and launch
@@ -245,7 +254,7 @@ model retains its GPU/RAM allocations. No model settings or accuracy tradeoff is
 idle host immediately (an active chat makes this command refuse):
 
 ```sh
-codex-launcher playtime-bird-nvfp4 --stop-server
+codex-launcher playtime-bird-glimmer15 --stop-server
 codex-launcher playtime-framework-fast --stop-server
 ```
 
@@ -254,8 +263,8 @@ contains `{"idle_seconds":1800}`. Zero means retain until explicit stop or profi
 switch. The policy is read on each clean release. An unavailable idle-status probe
 defers expiry and retries; it never authorizes interrupting an unknown request.
 
-The installer includes the historical Strata locks, both reviewed Basalt locks and
-the [local llama-server](#local-llama-server-profiles) lock.
+The installer includes historical Strata and Basalt locks, the current Bird
+locks and the [local llama-server](#local-llama-server-profiles) lock.
 Ollama was retired on both hosts on November 13, 2026, including the helpers'
 stop/restart hooks. It is not restarted when a console exits. No other active
 inference session is evicted to make a test run.

@@ -95,6 +95,9 @@ struct Args {
     tokens_per_call: u64,
     #[arg(long, default_value_t = worker::DEFAULT_MODEL_SECONDS)]
     model_seconds: u64,
+    /// Optional per-command `exec` timeout in seconds (10..=600).
+    #[arg(long)]
+    command_seconds: Option<u64>,
     #[arg(long)]
     mission: Option<PathBuf>,
     #[arg(long)]
@@ -793,6 +796,11 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         args.tokens_per_call,
         args.model_seconds,
     )?;
+    let config = if let Some(command_seconds) = args.command_seconds {
+        worker::with_command_seconds(config, command_seconds)?
+    } else {
+        config
+    };
     let has_long_work = long_work.is_some();
     let structured_summary = args.structured_summary || has_long_work;
     let config = if has_long_work
@@ -811,11 +819,14 @@ async fn run(args: Args, cancel: CancellationToken) -> Result<()> {
         config
     };
     // A saved session resumes under the binding it was saved with, and only with
-    // the limits this invocation sets (preserving saved `summary_tokens` so
-    // upgrading default summary caps never invalidates existing sessions).
+    // the limits this invocation sets (preserving saved `summary_tokens`, and
+    // saved `command_seconds` unless explicitly overridden).
     let config = if resume {
         let overrides = playtime_chat::sessions::Overrides {
             summary_tokens: None,
+            command_seconds: args
+                .command_seconds
+                .map(|_| config.execution.limits.command_seconds),
             ..playtime_chat::sessions::Overrides::all(&config)
         };
         playtime_chat::sessions::resume_config(

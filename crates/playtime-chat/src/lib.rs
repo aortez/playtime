@@ -1,6 +1,7 @@
 //! Async effect driver and terminal-client adapters for the shared chat harness.
 //! No alternate agent loop or compaction policy lives here.
 pub mod contract;
+pub mod devbot;
 pub mod environment;
 pub mod helper;
 pub mod host;

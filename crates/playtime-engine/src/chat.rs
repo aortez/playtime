@@ -107,6 +107,7 @@ impl ConversationConfig {
                         | crate::execution::ToolProfile::MouseV1
                         | crate::execution::ToolProfile::SpacewarsV1
                         | crate::execution::ToolProfile::PmttmV1
+                        | crate::execution::ToolProfile::DevbotV1
                 )
                 && self.execution.workshop.is_some())
             || self.instructions.trim().is_empty()
@@ -147,6 +148,9 @@ impl ConversationConfig {
                 .calibration
                 .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
             || saved.history.compactions >= saved.next_sequence
+            || saved
+                .calibration
+                .is_some_and(|c| c.tokens == 0 || c.bytes == 0)
             || saved
                 .next_sequence
                 .checked_add(self.execution.limits.log_bytes.get())
