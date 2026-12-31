@@ -2759,17 +2759,6 @@ impl TurnStreamReducer {
                     {
                         self.turn.proposals.push(card);
                     }
-                    if ok && tool_name.as_deref() == Some("look_arena") {
-                        let sha256 = val["sha256"].as_str().map(str::to_owned);
-                        if sha256.is_some() {
-                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
-                                sha256,
-                                ext: "jpg",
-                                label: "Arena camera (overhead)".into(),
-                                fallback_snapshot: false,
-                            }]));
-                        }
-                    }
                     if ok && tool_name.as_deref() == Some("look") {
                         let sha256 = val["sha256"].as_str().map(str::to_owned);
                         if sha256.is_some() {
@@ -9044,6 +9033,29 @@ time.sleep(30)
             }
             other => panic!("expected AttachMouseImages hook, got {other:?}"),
         }
+
+        // Negative preset check: Pmttm preset must not attach Mouse look_arena images.
+        let mut pmttm_reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-pmttm-arena".into(),
+                prompt: "check".into(),
+                ..Default::default()
+            },
+            ChatPreset::Pmttm,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        pmttm_reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"look_arena","arguments":{}}}}}}"#,
+        );
+        let pmttm_hook = pmttm_reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"source":"arena_camera","width":1280,"height":720,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#,
+        );
+        assert!(
+            pmttm_hook.is_none(),
+            "Pmttm reducer must ignore Mouse look_arena tool results"
+        );
 
         let cfg = RunnerConfig {
             preset: ChatPreset::Mouse,

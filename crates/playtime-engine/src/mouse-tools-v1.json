@@ -38,7 +38,7 @@
     "type": "function",
     "function": {
       "name": "look_arena",
-      "description": "Overhead arena cam showing Mouse.",
+      "description": "Overhead arena cam (shows Mouse).",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -199,7 +199,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark (x/y, dx/dy, bearing/world_heading+range); low_obstacle=keep-out.",
+      "description": "Pin landmark (x/y, dx/dy, bearing/heading+range); keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -267,7 +267,7 @@
     "type": "function",
     "function": {
       "name": "move_path",
-      "description": "1-12 points (+dx fwd,+dy R; <=1.2m rad,<=2.4m).",
+      "description": "1-12 pts (+dx fwd,+dy R; <=1.2m,<=2.4m).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -390,7 +390,7 @@
     "type": "function",
     "function": {
       "name": "orbit_landmark",
-      "description": "360 orbit around landmark or x_m/y_m.",
+      "description": "360 orbit landmark or x_m/y_m.",
       "parameters": {
         "type": "object",
         "properties": {

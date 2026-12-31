@@ -17,6 +17,18 @@ class Environments(unittest.TestCase):
         args = ['--preset', 'mouse', '--mouse-sim', '--mouse-sim-fixed-camera', '--prompt', 'look']
         self.assertEqual(env.chat_options(args), {'--preset': 'mouse', '--prompt': 'look'})
 
+    def test_arena_cam_option_parses_both_forms_and_preserves_following_prompt(self):
+        args_split = ['--preset', 'mouse', '--arena-cam', 'off', '--prompt', 'check']
+        self.assertEqual(
+            env.chat_options(args_split),
+            {'--preset': 'mouse', '--arena-cam': 'off', '--prompt': 'check'},
+        )
+        args_eq = ['--preset', 'mouse', '--arena-cam=http://127.0.0.1:41234', '--prompt', 'look']
+        self.assertEqual(
+            env.chat_options(args_eq),
+            {'--preset': 'mouse', '--arena-cam': 'http://127.0.0.1:41234', '--prompt': 'look'},
+        )
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

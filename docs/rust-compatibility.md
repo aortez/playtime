@@ -1,5 +1,18 @@
 # Rust compatibility and goldens
 
+## Mouse overhead arena camera tool (`look_arena`) (2026-12-31)
+
+`ToolProfile::MouseV1` adds `look_arena` and reports `arena_camera_available`
+in explicit `get_vitals` responses. Live Mouse sessions default to
+`--arena-cam auto` (auto-detecting a local `mouse-arena` helper; opt out with
+`--arena-cam off` or point at `mouse-desktop`'s loopback HTTP bridge via
+`--arena-cam http://127.0.0.1:<port>`), while `--mouse-sim` defaults to
+disabled. Updating `mouse-tools-v1.json` and `prompts/playtime-mouse-v1.txt`
+changes the Mouse session fingerprint; existing Mouse conversations require a
+fresh session. 32K admission support remains targeting the standard Mouse
+configuration without `--scratchpad` (`armed_32k_mouse_admission`). Non-Mouse
+profiles, archived runs, and behavioral goldens are unchanged.
+
 ## Mouse console sentiment, 16-color canvas, lift/tactile telemetry, and map reset (2026-12-29 / 2026-12-30)
 
 `ToolProfile::MouseV1` adds `set_console` (`POST /console` ASCII mood, pill,

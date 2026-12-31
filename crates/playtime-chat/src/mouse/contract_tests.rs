@@ -4693,7 +4693,31 @@ async fn console_canvas_concurrent_nonblocking_orientation_honest_terminal_surve
         px
     };
 
-    // B1: Delayed /console (650 ms) and /map (650 ms) MUST NOT interrupt a tight 350 ms goto!
+    // B1: Delayed /console (650 ms), /map (650 ms), AND slow arena bridge /status (650 ms)
+    // MUST NOT interrupt a tight 350 ms goto or trigger an unsolicited /stop!
+    let slow_arena_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_arena_addr = slow_arena_listener.local_addr().unwrap();
+    let slow_arena_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = slow_arena_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let body = r#"{"available":true,"enabled":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    ws = ws
+        .with_arena_camera(ArenaCameraSource::BridgeUrl(format!(
+            "http://{slow_arena_addr}"
+        )))
+        .unwrap();
     state.console_delay_ms.store(650, Ordering::Relaxed);
     state.map_delay_ms.store(650, Ordering::Relaxed);
     let tight_dl = Instant::now() + Duration::from_millis(350);
@@ -4712,13 +4736,15 @@ async fn console_canvas_concurrent_nonblocking_orientation_honest_terminal_surve
     };
     assert_eq!(
         fast_g_val["ok"], true,
-        "B1: slow console must not break tight goto: {fast_g_val}"
+        "B1: slow console/arena bridge must not break tight goto: {fast_g_val}"
     );
     assert_eq!(
         state.stop_count.load(Ordering::Relaxed),
         0,
         "B1: must not issue /stop"
     );
+    slow_arena_task.abort();
+    ws = ws.with_arena_camera(ArenaCameraSource::Disabled).unwrap();
 
     // Reset delays for deterministic pixel & semantic assertions.
     state.console_delay_ms.store(0, Ordering::Relaxed);

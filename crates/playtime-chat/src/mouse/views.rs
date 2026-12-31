@@ -13,11 +13,19 @@ use std::{
 
 pub const MAX_RETAINED_VIEWS: usize = 48;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisualView {
     pub view_id: String,
     pub source: String,
     pub pose: MapPose,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external_view: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pose_unknown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_clearance_m: Option<f64>,
     pub media_type: String,
@@ -38,17 +46,25 @@ pub struct VisualView {
 
 impl VisualView {
     pub fn compact_json(&self) -> Value {
-        let mut obj = json!({
-            "view_id": self.view_id,
-            "source": self.source,
-            "pose": {
+        let pose_val = if self.pose_unknown {
+            Value::Null
+        } else {
+            json!({
                 "x_m": (self.pose.position.x_m * 1000.0).round() / 1000.0,
                 "y_m": (self.pose.position.y_m * 1000.0).round() / 1000.0,
                 "heading_deg": (self.pose.heading_deg * 10.0).round() / 10.0,
-            },
+            })
+        };
+        let mut obj = json!({
+            "view_id": self.view_id,
+            "source": self.source,
+            "pose": pose_val,
             "label": self.label,
             "sha256": self.sha256,
         });
+        if self.external_view {
+            obj["external_view"] = json!(true);
+        }
         if let Some(clr) = self.forward_clearance_m {
             obj["forward_clearance_m"] = json!((clr * 1000.0).round() / 1000.0);
         }
@@ -125,7 +141,46 @@ impl ViewStore {
             view_id: view_id.clone(),
             source: source.to_owned(),
             pose,
+            external_view: false,
+            pose_unknown: false,
             forward_clearance_m,
+            media_type: media_type.to_owned(),
+            ext: ext.to_owned(),
+            width,
+            height,
+            sha256,
+            label,
+            landmarks: Vec::new(),
+            note: None,
+            map_epoch: self.current_map_epoch,
+        });
+        self.trim_to_cap();
+        view_id
+    }
+
+    /// Record an external (non-directional, e.g. overhead arena camera) view,
+    /// preserving unknown rover pose explicitly and excluding it from onboard sightlines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_external(
+        &mut self,
+        source: &str,
+        pose: Option<MapPose>,
+        media_type: &str,
+        ext: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        sha256: String,
+        label: String,
+    ) -> String {
+        self.next_id += 1;
+        let view_id = format!("v{}", self.next_id);
+        self.views.push(VisualView {
+            view_id: view_id.clone(),
+            source: source.to_owned(),
+            pose: pose.unwrap_or_default(),
+            external_view: true,
+            pose_unknown: pose.is_none(),
+            forward_clearance_m: None,
             media_type: media_type.to_owned(),
             ext: ext.to_owned(),
             width,
@@ -244,6 +299,9 @@ impl ViewStore {
         let mut out: Vec<MapPose> = Vec::new();
         for view in self.views.iter().rev() {
             if view.map_epoch != self.current_map_epoch
+                || view.external_view
+                || view.pose_unknown
+                || view.source == "look_arena"
                 || !view.pose.position.finite()
                 || !view.pose.heading_deg.is_finite()
             {
