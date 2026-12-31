@@ -128,6 +128,10 @@ struct Args {
     /// Explicitly arm bounded wheel steps and paths for --preset mouse (still refused while charging).
     #[arg(long)]
     allow_motion: bool,
+    /// Overhead arena camera source for --preset mouse: `auto` (default for live), `off`,
+    /// loopback bridge URL (`http://127.0.0.1:<port>`), or path to a `mouse-arena` helper binary.
+    #[arg(long)]
+    arena_cam: Option<String>,
     /// Local pmttmd HTTP URL (e.g. http://127.0.0.1:7431), for --preset pmttm.
     #[arg(long)]
     pmttm_url: Option<String>,
@@ -499,6 +503,7 @@ async fn main_run(mut args: Args) -> Result<i32> {
     } else if args.mouse_url.is_some()
         || args.mouse_sim
         || args.allow_motion
+        || args.arena_cam.is_some()
         || args.memory_file.is_some()
     {
         return Err("mouse flags require --preset mouse".into());
@@ -656,12 +661,19 @@ async fn main_run(mut args: Args) -> Result<i32> {
                 ..Default::default()
             })
         };
+        let arena_cam = match args.arena_cam.as_deref() {
+            Some(spec) => Some(playtime_chat::mouse::ArenaCameraSource::parse(spec)?),
+            None => None,
+        };
         let mut workspace = playtime_chat::mouse::MouseWorkspace::open(
             target,
             args.allow_motion,
             notes_path.clone(),
         )?
         .with_memory_file(args.memory_file.clone());
+        if let Some(src) = arena_cam {
+            workspace = workspace.with_arena_camera(src)?;
+        }
         if use_scratchpad {
             if local_selection {
                 workspace = workspace.with_scratchpad_enabled(true);

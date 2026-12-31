@@ -19,7 +19,7 @@
     "type": "function",
     "function": {
       "name": "look",
-      "description": "View ahead; pan(-90..90,+R)/tilt(-20..45,+up) need pan_tilt.",
+      "description": "View ahead; pan/tilt need pan_tilt.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -37,8 +37,20 @@
   {
     "type": "function",
     "function": {
+      "name": "look_arena",
+      "description": "Overhead arena cam (shows Mouse).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "panorama",
-      "description": "pan_tilt: 1-3 views (def [-60,0,60], tilt 0/sim -20).",
+      "description": "pan_tilt: 1-3 views (def [-60,0,60]).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -187,7 +199,7 @@
     "type": "function",
     "function": {
       "name": "record_landmark",
-      "description": "Pin landmark (x/y, dx/dy, bearing/world_heading+range); low_obstacle=keep-out.",
+      "description": "Pin landmark (x/y, dx/dy, bearing/heading+range); keep-out.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -255,7 +267,7 @@
     "type": "function",
     "function": {
       "name": "move_path",
-      "description": "1-12 points (+dx fwd,+dy R; <=1.2m rad,<=2.4m).",
+      "description": "1-12 pts (+dx fwd,+dy R; <=1.2m,<=2.4m).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -322,7 +334,7 @@
     "type": "function",
     "function": {
       "name": "goto",
-      "description": "Route to x/y, dx/dy, landmark, or target=\"start\".",
+      "description": "Route to x/y, dx/dy, landmark, or start.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -378,7 +390,7 @@
     "type": "function",
     "function": {
       "name": "orbit_landmark",
-      "description": "360 orbit around landmark or x_m/y_m.",
+      "description": "360 orbit landmark or x_m/y_m.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -454,7 +466,7 @@
     "type": "function",
     "function": {
       "name": "survey_from_here",
-      "description": "In-place pano+ToF (stops 2..8 or angles_deg).",
+      "description": "In-place pano+ToF (stops/angles_deg).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -489,7 +501,7 @@
     "type": "function",
     "function": {
       "name": "recall_view",
-      "description": "List views or recall by view_id/landmark.",
+      "description": "List or recall view_id/landmark.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -560,7 +572,7 @@
     "type": "function",
     "function": {
       "name": "set_display",
-      "description": "OLED text/mood, /scratch 128x32 art/anim, or LEDs.",
+      "description": "OLED text/mood, /scratch 128x32, or LEDs.",
       "parameters": {
         "type": "object",
         "properties": {

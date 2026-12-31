@@ -97,6 +97,10 @@ struct Args {
     #[arg(long)]
     memory_file: Option<PathBuf>,
 
+    /// Overhead arena camera source for --preset mouse (`auto`, `off`, loopback bridge URL, or helper path).
+    #[arg(long)]
+    arena_cam: Option<String>,
+
     /// Live Space Wars Unix control socket (default: /tmp/spacewars-control.sock).
     #[arg(long, conflicts_with = "spacewars_sim")]
     spacewars_socket: Option<PathBuf>,
@@ -253,6 +257,7 @@ fn build_runner_config(args: Args) -> Result<RunnerConfig, String> {
                 MotionMode::ReadOnly
             },
             memory_file: args.memory_file,
+            arena_cam: args.arena_cam,
         },
         spacewars: SpacewarsRunnerConfig {
             socket: args.spacewars_socket,

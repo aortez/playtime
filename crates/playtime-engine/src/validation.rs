@@ -986,6 +986,8 @@ mod tests {
         assert!(validate_call(&tools, "get_vitals", &json!({})).is_none());
         assert!(validate_call(&tools, "get_vitals", &json!({"include_terrain": true})).is_none());
         assert!(validate_call(&tools, "get_vitals", &json!({"include_terrain": "yes"})).is_some());
+        assert!(validate_call(&tools, "look_arena", &json!({})).is_none());
+        assert!(validate_call(&tools, "look_arena", &json!({"extra": 1})).is_some());
         assert!(validate_call(&tools, "get_vitals", &json!({"extra": 1})).is_some());
         assert!(validate_call(&tools, "goto", &json!({"unknown_key":1})).is_some());
         assert!(validate_call(&tools, "goto", &json!({})).is_some());

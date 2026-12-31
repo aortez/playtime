@@ -115,6 +115,9 @@ pub struct MouseRunnerConfig {
     pub sim_fixed_camera: bool,
     pub initial_motion_mode: MotionMode,
     pub memory_file: Option<PathBuf>,
+    /// Optional `--arena-cam` spec forwarded to `playtime-chat` (e.g. `off`, `auto`,
+    /// `http://127.0.0.1:<port>` desktop bridge, or helper binary path).
+    pub arena_cam: Option<String>,
 }
 
 impl Default for MouseRunnerConfig {
@@ -126,6 +129,7 @@ impl Default for MouseRunnerConfig {
             sim_fixed_camera: false,
             initial_motion_mode: MotionMode::ReadOnly,
             memory_file: None,
+            arena_cam: None,
         }
     }
 }
@@ -2841,6 +2845,17 @@ impl TurnStreamReducer {
                     {
                         self.turn.proposals.push(card);
                     }
+                    if ok && tool_name.as_deref() == Some("look_arena") {
+                        let sha256 = val["sha256"].as_str().map(str::to_owned);
+                        if sha256.is_some() {
+                            return Some(StreamHook::AttachMouseImages(vec![MouseImageRef {
+                                sha256,
+                                ext: "jpg",
+                                label: "Arena camera (overhead)".into(),
+                                fallback_snapshot: false,
+                            }]));
+                        }
+                    }
                     if ok && tool_name.as_deref() == Some("look") {
                         let label = val["camera_mount"]
                             .as_str()
@@ -4604,6 +4619,9 @@ fn append_preset_args(
             cmd.arg("--notes-file").arg(notes_path);
             if let Some(mem_path) = memory_path {
                 cmd.arg("--memory-file").arg(mem_path);
+            }
+            if let Some(ref arena_cam) = cfg.mouse.arena_cam {
+                cmd.arg("--arena-cam").arg(arena_cam);
             }
             if motion_mode == MotionMode::Armed {
                 cmd.arg("--allow-motion");
@@ -8981,6 +8999,99 @@ time.sleep(30)
         assert_eq!(
             serde_json::from_str::<Value>(&reqs[1].1).unwrap()["target_z"],
             140.0
+        );
+    }
+
+    #[test]
+    fn mouse_look_arena_attaches_inline_image_and_forwards_arena_cam_arg() {
+        let mut reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-arena".into(),
+                prompt: "check arena cam".into(),
+                ..Default::default()
+            },
+            ChatPreset::Mouse,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"look_arena","arguments":{}}}}}}"#,
+        );
+        let hook = reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"source":"arena_camera","width":1280,"height":720,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#,
+        );
+        match hook {
+            Some(StreamHook::AttachMouseImages(refs)) => {
+                assert_eq!(refs.len(), 1);
+                assert_eq!(refs[0].ext, "jpg");
+                assert_eq!(refs[0].label, "Arena camera (overhead)");
+                assert_eq!(
+                    refs[0].sha256.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
+            }
+            other => panic!("expected AttachMouseImages hook, got {other:?}"),
+        }
+
+        // Negative preset check: Pmttm preset must not attach Mouse look_arena images.
+        let mut pmttm_reducer = TurnStreamReducer::new(
+            ChatTurn {
+                id: "t-pmttm-arena".into(),
+                prompt: "check".into(),
+                ..Default::default()
+            },
+            ChatPreset::Pmttm,
+            MotionMode::ReadOnly,
+            None,
+            85,
+        );
+        pmttm_reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"effect","effect":{"id":1,"kind":{"kind":"tool","data":{"name":"look_arena","arguments":{}}}}}}"#,
+        );
+        let pmttm_hook = pmttm_reducer.apply_json_line(
+            r#"{"schema_version":1,"event":{"type":"tool_result","value":{"ok":true,"source":"arena_camera","width":1280,"height":720,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#,
+        );
+        assert!(
+            pmttm_hook.is_none(),
+            "Pmttm reducer must ignore Mouse look_arena tool results"
+        );
+
+        let cfg = RunnerConfig {
+            preset: ChatPreset::Mouse,
+            endpoint_source: EndpointSource::Demo,
+            playtime_chat_bin: PathBuf::from("playtime-chat"),
+            workspace: PathBuf::from("."),
+            state_dir: PathBuf::from("."),
+            mouse: MouseRunnerConfig {
+                url: Some("http://mouse.local:7421".into()),
+                arena_cam: Some("http://127.0.0.1:41234".into()),
+                ..Default::default()
+            },
+            spacewars: SpacewarsRunnerConfig::default(),
+            extra_args: Vec::new(),
+            show_close_button: false,
+        };
+        let mut cmd = Command::new("playtime-chat");
+        append_preset_args(
+            &mut cmd,
+            &cfg,
+            MotionMode::ReadOnly,
+            SpacewarsAuthority::default(),
+            Path::new("/tmp/mouse-notes.md"),
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args
+            .iter()
+            .position(|a| a == "--arena-cam")
+            .expect("expected --arena-cam flag");
+        assert_eq!(
+            args.get(pos + 1).map(String::as_str),
+            Some("http://127.0.0.1:41234")
         );
     }
 }

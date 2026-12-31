@@ -188,7 +188,7 @@ def chat_options(args):
     values = {'--workspace', '--state-dir', '--session', '--recover-compaction', '--recover-interrupted',
               '--inspect-interrupted', '--prompt', '--prompt-file', '--completion-receipt', '--launch-id', '--context-tokens', '--wall-seconds', '--tokens-per-call',
               '--generated-tokens', '--summary-tokens', '--output-bytes', '--agent-prompt', '--preset',
-              '--mouse-url', '--notes-file', '--memory-file', '--scratch-dir',
+              '--mouse-url', '--arena-cam', '--notes-file', '--memory-file', '--scratch-dir',
               '--spacewars-socket', '--training-remote', '--spacewars-cli',
               '--engine-agent', '--engine-client', '--spacewars-film-dir'}
     switches = {'--json', '--stream', '--select-session', '--list-sessions', '--acknowledge-uncertain-tools',
