@@ -55,7 +55,7 @@
       "helper": ".local/lib/codex-mario-glimmer/glimmer-session.py",
       "state_parent": ".local/state/codex-mario-glimmer",
       "port": 8092,
-      "model_lock": "mario-llama-glimmer15-q4xl-v1.lock.json",
+      "model_lock": "mario-llama-glimmer15-q4xl-v2.lock.json",
       "startup_timeout": 150,
       "cleanup_timeout": 40
     },
@@ -65,7 +65,7 @@
       "helper": ".local/lib/codex-mario-glimmer/glimmer-vl-session.py",
       "state_parent": ".local/state/codex-mario-glimmer",
       "port": 8092,
-      "model_lock": "mario-llama-glimmer15-q4xl-vl-v1.lock.json",
+      "model_lock": "mario-llama-glimmer15-q4xl-vl-v2.lock.json",
       "startup_timeout": 150,
       "cleanup_timeout": 40
     },
@@ -75,7 +75,7 @@
       "helper": ".local/lib/codex-mario-glimmer/glimmer-vl-session.py",
       "state_parent": ".local/state/codex-mario-glimmer",
       "port": 8093,
-      "model_lock": "mario-llama-glimmer15-q4xl-vl-3090-v1.lock.json",
+      "model_lock": "mario-llama-glimmer15-q4xl-vl-3090-v2.lock.json",
       "startup_timeout": 150,
       "cleanup_timeout": 40
     },
@@ -142,7 +142,7 @@
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
       "drafting": "mtp4",
-      "model_lock": "bird-basalt-mistral5-nano-v3.lock.json",
+      "model_lock": "bird-basalt-mistral5-nano-v4.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },
@@ -156,7 +156,7 @@
       "state_parent": ".local/state/codex-basalt",
       "port": 8082,
       "drafting": "dflash16",
-      "model_lock": "bird-basalt-glimmer15-v2.lock.json",
+      "model_lock": "bird-basalt-glimmer15-v3.lock.json",
       "startup_timeout": 450,
       "cleanup_timeout": 65
     },

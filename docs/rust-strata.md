@@ -85,12 +85,14 @@ The reviewed CUDA Basalt runtimes are:
 | 0.9.0 | `6e9f3faa09e02a6a82585713fab0e3370f6ace1e75219c24dd49dfcf05dfecd2` | `f63d3dabcbff6cec90c8c3a30a5fc3b21f9d60d2e9ae66217cf1fd83c2715cda` |
 | 0.10.0 | `9f9d68c2c240eda08e487700414e8cc1d847e246f4e3be6ff6a292a618785fc7` | `394598e2fb639fb743fa86d9b2b456922ef7ecafa8959c23ee19a941fb78b43e` |
 | 0.11.0 | `a800521d84f2d1353120210d5892ebb39d31cfc3e5059e9d5976f3b122c44eb7` | `5c4cd9f18328e0b78db172ff18bf5a952b4b734670e38f436ec7a22325c42e9a` |
+| 0.12.0 | `9bf8138d9216e973a76b739c3573ffb35cc3cf8d735a8dc83ed98833f53a20e5` | `cb53cad95001e6a76f2ad123a972d40e8333dd21bc7b4b4b6e3b76698fd33931` |
 
-On Bird, `bird-basalt-glimmer15-v2.lock.json` and
-`bird-basalt-mistral5-nano-v3.lock.json` pin Basalt 0.11.0. Both record four
-slots, a 262,144-token context and the server's advertised vision capability.
-The model packs, templates and sampling settings match the 0.10.0 profiles.
-Start a new session when changing locks.
+On Bird, `bird-basalt-glimmer15-v3.lock.json` and
+`bird-basalt-mistral5-nano-v4.lock.json` pin Basalt 0.12.0. Both record four
+slots, a 262,144-token context, the server's advertised vision capability and
+the reasoning efforts that its template accepts. The model packs, templates and
+sampling settings match the 0.11.0 profiles. Start a new session when changing
+locks.
 
 The host verifier checks the API process, its CUDA child, selected GPU, complete
 model pack, serving Python/templates and launch configuration before lending it.

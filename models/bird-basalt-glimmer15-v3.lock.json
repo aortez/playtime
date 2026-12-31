@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "identity": {
+    "service": "basalt",
+    "parallel": 4,
+    "model": "bird-muse-glimmer-15-nvfp4-basalt",
+    "engine": "0.12.0",
+    "context_tokens": 262144,
+    "model_path": "/home/oldman/Basalt-data/models/Muse-Glimmer-1.5-30B-NVFP4.basalt",
+    "template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+    "defaults": {
+      "n_predict": -1,
+      "temperature": 1.0,
+      "top_k": 64,
+      "top_p": 0.95
+    },
+    "template_capabilities": {
+      "reasoning_effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "reasoning_effort_rejected": [
+        "minimal",
+        "max"
+      ],
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true,
+      "supports_reasoning_effort": true,
+      "supports_system_role": true,
+      "supports_tool_calls": true
+    },
+    "shared_settings": null,
+    "vision": true
+  },
+  "host": {
+    "backend": "cuda",
+    "quantization": "NVFP4",
+    "engine_sha256": "9bf8138d9216e973a76b739c3573ffb35cc3cf8d735a8dc83ed98833f53a20e5",
+    "artifacts_manifest_sha256": "4d686b3da5d7d2f115b5c40d5c9e82ac03c42277835fef866d9b707d938bf6f1",
+    "launch_configuration_sha256": "74afd8b0202deb7a20777e7990225d45a33ecddb9b102c63a8dbf0de71fb8966",
+    "responses_source_sha256": "cb53cad95001e6a76f2ad123a972d40e8333dd21bc7b4b4b6e3b76698fd33931"
+  },
+  "settings": {
+    "thinking": "xhigh",
+    "summary_thinking": "low",
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "penalty_last_n": 64
+  }
+}

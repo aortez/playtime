@@ -159,12 +159,20 @@ fn basalt_locks_keep_their_fingerprints_and_take_no_release_manifest() {
             "16686e92b341ecf4c0d61c81fe6d183d3bfac03a523eb982c7437f28be6b1863",
         ),
         (
+            include_str!("../../../models/bird-basalt-mistral5-nano-v4.lock.json"),
+            "e3069aec516dbafe99ba22f17b7a78c086637dda17c61b415453c59cc5ed857c",
+        ),
+        (
             include_str!("../../../models/bird-basalt-glimmer15-v1.lock.json"),
             "13ec545e27345bb68e0b883d71f63093eb506a4d9342d973c51f4c9208c99f42",
         ),
         (
             include_str!("../../../models/bird-basalt-glimmer15-v2.lock.json"),
             "b62b630b12bac2549e56d11a3dddcb534011d3414883a0f5bbff0d287d03fcc6",
+        ),
+        (
+            include_str!("../../../models/bird-basalt-glimmer15-v3.lock.json"),
+            "805f9daff0148266868e6a624b1ee314b78c7d92e54061df4f364ef0216df9ab",
         ),
     ] {
         let basalt = lock(text);
@@ -225,4 +233,30 @@ fn llama_locks_keep_their_fingerprints_and_validate() {
         glimmer_vl_3090.fingerprint().unwrap(),
         glimmer_vl.fingerprint().unwrap()
     );
+
+    // The b13850 locks change only the build. Settings and server identity carry over.
+    for (text, earlier, fingerprint) in [
+        (
+            include_str!("../../../models/mario-llama-glimmer15-q4xl-v2.lock.json"),
+            &glimmer,
+            "550bf6590def980f5ee5ed4d887e01c7e18857a1fce25e221186854c064014a7",
+        ),
+        (
+            include_str!("../../../models/mario-llama-glimmer15-q4xl-vl-v2.lock.json"),
+            &glimmer_vl,
+            "a7ee250d3fbd0440b6c3e620d9b58839efb266db07e94dc9e4d33bafcc94fd9f",
+        ),
+        (
+            include_str!("../../../models/mario-llama-glimmer15-q4xl-vl-3090-v2.lock.json"),
+            &glimmer_vl_3090,
+            "98b9fb968c8b3e1eac028d55baf8b409ae3249eae94337c8c56b1f69d2d8ecd7",
+        ),
+    ] {
+        let current = lock(text);
+        assert_eq!(current.fingerprint().unwrap(), sha(fingerprint));
+        assert_eq!(current.settings, earlier.settings);
+        let mut same_build = current.identity.clone();
+        same_build.engine = earlier.identity.engine.clone();
+        assert_eq!(same_build, earlier.identity);
+    }
 }

@@ -75,7 +75,7 @@ const STRATA_RELEASES: [(&str, &str, &str); 5] = [
 
 /// Each reviewed Basalt server release, by the engine version it reports,
 /// its `bin/basalt` binary digest, and its `serve/api/responses.py` digest.
-const BASALT_RELEASES: [(&str, &str, &str); 6] = [
+const BASALT_RELEASES: [(&str, &str, &str); 7] = [
     (
         "0.4.1",
         "5a15f95f8bf41fbd61c8e7299910d08049243eb32b26699b0b7a6f7976ad92e8",
@@ -106,13 +106,19 @@ const BASALT_RELEASES: [(&str, &str, &str); 6] = [
         "a800521d84f2d1353120210d5892ebb39d31cfc3e5059e9d5976f3b122c44eb7",
         "5c4cd9f18328e0b78db172ff18bf5a952b4b734670e38f436ec7a22325c42e9a",
     ),
+    (
+        "0.12.0",
+        "9bf8138d9216e973a76b739c3573ffb35cc3cf8d735a8dc83ed98833f53a20e5",
+        "cb53cad95001e6a76f2ad123a972d40e8333dd21bc7b4b4b6e3b76698fd33931",
+    ),
 ];
 
 /// Each reviewed llama.cpp release, by its tag, the commit it names, and its reviewed backend.
-const LLAMA_SERVER_RELEASES: [(&str, &str, &str); 3] = [
+const LLAMA_SERVER_RELEASES: [(&str, &str, &str); 4] = [
     ("v1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28", "cpu"),
     ("b13465", "42d85ab2dbb15e92b62028d8a2857da30c64ce54", "cuda"),
     ("b13598", "a1798caa4710c4e0a59bdad63f2e8aae69e1b65f", "cuda"),
+    ("b13850", "75a8b7209d1adc93c2f358eb4cc312706d2b1116", "cuda"),
 ];
 
 fn is_false(value: &bool) -> bool {
