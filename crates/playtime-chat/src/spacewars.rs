@@ -912,6 +912,7 @@ impl SpacewarsWorkspace {
             | "spacewars_scene_brain"
             | "spacewars_scene_direct"
             | "spacewars_scene_say"
+            | "spacewars_scene_cue"
             | "spacewars_scene_clear" => self
                 .tool_app_mutation(&request.name, &request.arguments, deadline, cancel)
                 .await
@@ -3188,52 +3189,67 @@ impl SpacewarsWorkspace {
         cancel: CancellationToken,
     ) -> Result<Value> {
         let mut sub_args = vec!["scene".to_owned(), "wait".to_owned(), "--json".to_owned()];
-        if let Some(scenario) = args.get("scenario").and_then(Value::as_str) {
-            sub_args.push("--scenario".into());
-            sub_args.push(scenario.into());
-        }
-        if let Some(actor) = args.get("actor").and_then(Value::as_str) {
-            sub_args.push("--actor".into());
-            sub_args.push(actor.into());
-        }
-        if let Some(posture) = args.get("posture").and_then(Value::as_str) {
-            sub_args.push("--posture".into());
-            sub_args.push(posture.into());
-        }
-        if let Some(controller) = args.get("controller").and_then(Value::as_str) {
-            sub_args.push("--controller".into());
-            sub_args.push(controller.into());
-        }
-        if let Some(brain) = args.get("brain").and_then(Value::as_str) {
-            sub_args.push("--brain".into());
-            sub_args.push(brain.into());
-        }
-        if let Some(event) = args.get("event").and_then(Value::as_str) {
-            sub_args.push("--event".into());
-            sub_args.push(event.into());
-        }
-        if args.get("event_idle").and_then(Value::as_bool) == Some(true) {
-            sub_args.push("--event-idle".into());
-        }
-        if let Some(owner) = args.get("planet_owner").and_then(Value::as_str) {
-            sub_args.push("--planet-owner".into());
-            sub_args.push(owner.into());
-        }
-        if let Some(match_over) = args.get("match_over").and_then(Value::as_bool) {
-            sub_args.push("--match-over".into());
-            sub_args.push(if match_over { "true" } else { "false" }.into());
-        }
-        if let Some(lease_id) = args.get("lease_id").and_then(Value::as_u64) {
-            sub_args.push("--lease-id".into());
-            sub_args.push(lease_id.to_string());
-        }
-        if let Some(lease_status) = args.get("lease_status").and_then(Value::as_str) {
-            sub_args.push("--lease-status".into());
-            sub_args.push(lease_status.into());
-        }
-        if let Some(tick_after) = args.get("tick_after").and_then(Value::as_u64) {
-            sub_args.push("--tick-after".into());
-            sub_args.push(tick_after.to_string());
+        if let Some(any_val) = args.get("any").and_then(Value::as_array) {
+            let any_json = serde_json::to_string(&json!({ "any": any_val }))?;
+            sub_args.push(format!("--any-json={any_json}"));
+        } else {
+            if let Some(scenario) = args.get("scenario").and_then(Value::as_str) {
+                sub_args.push(format!("--scenario={scenario}"));
+            }
+            if let Some(actor) = args.get("actor").and_then(Value::as_str) {
+                sub_args.push(format!("--actor={actor}"));
+            }
+            if let Some(absent) = args.get("actor_absent").and_then(Value::as_str) {
+                sub_args.push(format!("--actor-absent={absent}"));
+            }
+            if let Some(posture) = args.get("posture").and_then(Value::as_str) {
+                sub_args.push(format!("--posture={posture}"));
+            }
+            if let Some(controller) = args.get("controller").and_then(Value::as_str) {
+                sub_args.push(format!("--controller={controller}"));
+            }
+            if args.get("human_takeover").and_then(Value::as_bool) == Some(true) {
+                sub_args.push("--human-takeover".into());
+            }
+            if let Some(brain) = args.get("brain").and_then(Value::as_str) {
+                sub_args.push(format!("--brain={brain}"));
+            }
+            if let Some(event) = args.get("event").and_then(Value::as_str) {
+                sub_args.push(format!("--event={event}"));
+            }
+            if args.get("event_idle").and_then(Value::as_bool) == Some(true) {
+                sub_args.push("--event-idle".into());
+            }
+            if args.get("speech_idle").and_then(Value::as_bool) == Some(true) {
+                sub_args.push("--speech-idle".into());
+            }
+            if let Some(owner) = args.get("planet_owner").and_then(Value::as_str) {
+                sub_args.push(format!("--planet-owner={owner}"));
+            }
+            if let Some(match_over) = args.get("match_over").and_then(Value::as_bool) {
+                sub_args.push(format!(
+                    "--match-over={}",
+                    if match_over { "true" } else { "false" }
+                ));
+            }
+            if let Some(lease_id) = args.get("lease_id").and_then(Value::as_u64) {
+                sub_args.push("--lease-id".into());
+                sub_args.push(lease_id.to_string());
+            }
+            if let Some(lease_status) = args.get("lease_status").and_then(Value::as_str) {
+                sub_args.push(format!("--lease-status={lease_status}"));
+            }
+            if args.get("lease_terminal").and_then(Value::as_bool) == Some(true) {
+                sub_args.push("--lease-terminal".into());
+            }
+            if let Some(tick_after) = args.get("tick_after").and_then(Value::as_u64) {
+                sub_args.push("--tick-after".into());
+                sub_args.push(tick_after.to_string());
+            }
+            if let Some(ticks) = args.get("ticks").and_then(Value::as_u64) {
+                sub_args.push("--ticks".into());
+                sub_args.push(ticks.to_string());
+            }
         }
         if let Some(rev) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
             sub_args.push("--expect-scenario-revision".into());
@@ -3244,34 +3260,7 @@ impl SpacewarsWorkspace {
             sub_args.push(format!("{t}s"));
         }
         if let Some(sim) = &mut self.sim {
-            sim.sim_tick += 60;
-            sim.prune_expired_speech();
-            if let Some(target_status) = args.get("lease_status").and_then(Value::as_str) {
-                let target_actor = args.get("actor").and_then(Value::as_str);
-                let target_id = args.get("lease_id").and_then(Value::as_u64);
-                for (id, lease) in &mut sim.leases {
-                    let actor_ok = target_actor.is_none_or(|p| {
-                        id == p || id.strip_prefix(p).is_some_and(|r| r.starts_with(':'))
-                    });
-                    let id_ok = target_id.is_none_or(|want| lease.lease_id == want);
-                    if actor_ok && id_ok {
-                        lease.status = target_status.to_owned();
-                    }
-                }
-            }
-            if args.get("event_idle").and_then(Value::as_bool) == Some(true) {
-                sim.clock_lifecycle = "idle".into();
-                sim.clock_event = None;
-                sim.clock_phase = None;
-                sim.duck_present = false;
-                sim.crow_count = 0;
-            }
-            return Ok(json!({
-                "ok": true,
-                "source": "simulated",
-                "matched": true,
-                "data": sim.scene_state_json(),
-            }));
+            return Ok(simulate_scene_wait(sim, args));
         }
         let SpacewarsTarget::Live {
             socket,
@@ -4173,6 +4162,21 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
                 cli.push("--style".into());
                 cli.push(style.to_owned());
             }
+            if let Some(voice) = args
+                .get("voice")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cli.push(format!("--voice={voice}"));
+            }
+            if let Some(rate) = args.get("rate_wpm").and_then(Value::as_u64) {
+                cli.push("--rate-wpm".into());
+                cli.push(rate.to_string());
+            }
+            if args.get("interrupt").and_then(Value::as_bool) == Some(true) {
+                cli.push("--interrupt".into());
+            }
             if clear {
                 cli.push("--clear".into());
             }
@@ -4195,6 +4199,44 @@ fn build_app_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>, Stri
                 format!("Speak on `{actor}`: \"{}\"", text.as_deref().unwrap_or(""))
             };
             Ok((cli, summary))
+        }
+        "spacewars_scene_cue" => {
+            let cue = args
+                .get("cue")
+                .and_then(Value::as_object)
+                .ok_or("missing cue object")?;
+            let has_beat_key = cue.contains_key("beat");
+            let has_beats_key = cue.contains_key("beats");
+            if has_beat_key == has_beats_key {
+                return Err("cue must specify either `beat` or `beats`, not both".into());
+            }
+            if has_beat_key && !cue["beat"].is_object() {
+                return Err("cue.beat must be a JSON object".into());
+            }
+            if has_beats_key
+                && !cue["beats"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_object))
+            {
+                return Err("cue.beats must be a non-empty array of beat objects".into());
+            }
+            let cue_json = serde_json::to_string(cue)?;
+            let mut cli = vec![
+                "scene".into(),
+                "cue".into(),
+                "--json".into(),
+                "--json-input".into(),
+                cue_json,
+            ];
+            if let Some(r) = args.get("expect_scenario_revision").and_then(Value::as_u64) {
+                cli.push("--expect-scenario-revision".into());
+                cli.push(r.to_string());
+            }
+            if let Some(t) = args.get("timeout_secs").and_then(Value::as_u64) {
+                cli.push("--timeout".into());
+                cli.push(format!("{t}s"));
+            }
+            Ok((cli, summarize_scene_cue(cue)))
         }
         "spacewars_scene_clear" => {
             let actor = args
@@ -4399,6 +4441,478 @@ fn build_training_mutation_cli(name: &str, args: &Value) -> Result<(Vec<String>,
         }
         other => Err(format!("unknown training mutation tool: {other}").into()),
     }
+}
+
+fn summarize_scene_cue(cue: &serde_json::Map<String, Value>) -> String {
+    let beats: Vec<&Value> = if let Some(b) = cue.get("beat").filter(|v| v.is_object()) {
+        vec![b]
+    } else if let Some(arr) = cue.get("beats").and_then(Value::as_array) {
+        arr.iter().filter(|v| v.is_object()).collect()
+    } else {
+        Vec::new()
+    };
+    let kinds: Vec<&str> = beats
+        .iter()
+        .take(4)
+        .map(|b| b.get("type").and_then(Value::as_str).unwrap_or("beat"))
+        .collect();
+    let suffix = if beats.len() > 4 { ", …" } else { "" };
+    let interrupt = if cue.get("interrupt_speech").and_then(Value::as_bool) == Some(true) {
+        " [INTERRUPT SPEECH]"
+    } else {
+        ""
+    };
+    if kinds.is_empty() {
+        format!("Apply live scene cue (0 beats){interrupt}")
+    } else {
+        format!(
+            "Apply live scene cue ({} beat(s): {}{suffix}){interrupt}",
+            beats.len(),
+            kinds.join(", ")
+        )
+    }
+}
+
+fn sim_actor_matches(actor_id: &str, pattern: &str) -> bool {
+    let p = pattern.trim();
+    !p.is_empty() && (actor_id == p || actor_id.strip_prefix(p).is_some_and(|r| r.starts_with(':')))
+}
+
+fn sim_eval_predicate(state: &Value, pred: &Value, baseline_tick: u64) -> bool {
+    let Some(obj) = pred.as_object() else {
+        return false;
+    };
+    if let Some(rev) = obj.get("scenario_revision").and_then(Value::as_u64)
+        && state["scenario_revision"].as_u64() != Some(rev)
+    {
+        return false;
+    }
+    if let Some(scen) = obj.get("scenario").and_then(Value::as_str)
+        && state["scenario"].as_str() != Some(scen)
+    {
+        return false;
+    }
+    let tick = state["tick"].as_u64().unwrap_or(0);
+    if let Some(after) = obj.get("tick_after").and_then(Value::as_u64)
+        && tick <= after
+    {
+        return false;
+    }
+    if let Some(delta) = obj
+        .get("tick_delta")
+        .or_else(|| obj.get("ticks"))
+        .and_then(Value::as_u64)
+        && tick < baseline_tick.saturating_add(delta)
+    {
+        return false;
+    }
+    let actors = state["actors"].as_array();
+    if let Some(absent) = obj.get("actor_absent").and_then(Value::as_str)
+        && actors.is_some_and(|list| {
+            list.iter().any(|a| {
+                a["id"]
+                    .as_str()
+                    .is_some_and(|id| sim_actor_matches(id, absent))
+            })
+        })
+    {
+        return false;
+    }
+    if let Some(ev) = obj
+        .get("event_kind")
+        .or_else(|| obj.get("event"))
+        .and_then(Value::as_str)
+    {
+        let matched = state["clock"]["event_kind"].as_str() == Some(ev)
+            || state["clock"]["active_visitors"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|x| x.as_str() == Some(ev)));
+        if !matched {
+            return false;
+        }
+    }
+    if obj.get("event_idle").and_then(Value::as_bool) == Some(true)
+        && !(state["clock"]["lifecycle"].as_str() == Some("idle")
+            && state["clock"]["event_kind"].is_null())
+    {
+        return false;
+    }
+    if obj.get("speech_idle").and_then(Value::as_bool) == Some(true) {
+        let has_speech = actors.is_some_and(|list| {
+            list.iter()
+                .any(|a| a.get("saying").and_then(Value::as_str).is_some())
+        });
+        if has_speech {
+            return false;
+        }
+    }
+    if let Some(owner_spec) = obj.get("planet_owner").and_then(Value::as_str)
+        && let Some((pid_s, seat_s)) = owner_spec.split_once(':')
+        && let Ok(pid) = pid_s.parse::<u64>()
+    {
+        let want_seat =
+            if seat_s.eq_ignore_ascii_case("neutral") || seat_s.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                seat_s.parse::<u64>().ok()
+            };
+        let ok = state["spacewars"]["planets"]
+            .as_array()
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|p| p["id"].as_u64() == Some(pid) && p["owner"].as_u64() == want_seat)
+            });
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(want_over) = obj.get("match_over").and_then(Value::as_bool)
+        && state["spacewars"]["match_over"].as_bool() != Some(want_over)
+    {
+        return false;
+    }
+
+    let actor_pat = obj.get("actor").and_then(Value::as_str);
+    let posture = obj.get("posture").and_then(Value::as_str);
+    let controller = obj.get("controller").and_then(Value::as_str);
+    let human_takeover = obj.get("human_takeover").and_then(Value::as_bool) == Some(true);
+    let brain = obj.get("brain").and_then(Value::as_str);
+    let lease_id = obj.get("lease_id").and_then(Value::as_u64);
+    let lease_status = obj.get("lease_status").and_then(Value::as_str);
+    let lease_terminal = obj.get("lease_terminal").and_then(Value::as_bool) == Some(true);
+
+    if actor_pat.is_some()
+        || posture.is_some()
+        || controller.is_some()
+        || human_takeover
+        || brain.is_some()
+        || lease_id.is_some()
+        || lease_status.is_some()
+        || lease_terminal
+    {
+        let live_match = actors.is_some_and(|list| {
+            list.iter().any(|a| {
+                actor_pat
+                    .is_none_or(|p| a["id"].as_str().is_some_and(|id| sim_actor_matches(id, p)))
+                    && posture.is_none_or(|p| a["posture"].as_str() == Some(p))
+                    && controller.is_none_or(|c| a["controller"].as_str() == Some(c))
+                    && (!human_takeover
+                        || a["controller"].as_str() == Some("human")
+                        || a["lease"]["status"].as_str() == Some("human_override"))
+                    && brain.is_none_or(|b| a["brain"].as_str() == Some(b))
+                    && lease_id.is_none_or(|id| a["lease"]["lease_id"].as_u64() == Some(id))
+                    && lease_status.is_none_or(|st| a["lease"]["status"].as_str() == Some(st))
+                    && (!lease_terminal
+                        || a["lease"]["status"]
+                            .as_str()
+                            .is_some_and(|st| st != "active"))
+            })
+        });
+        if !live_match {
+            return false;
+        }
+    }
+    true
+}
+
+fn simulate_scene_wait(sim: &mut SimSpacewars, args: &Value) -> Value {
+    if let Some(expected_rev) = args.get("expect_scenario_revision").and_then(Value::as_u64)
+        && sim.scenario_revision != expected_rev
+    {
+        return json!({
+            "ok": false,
+            "source": "simulated",
+            "error": format!("stale-revision: expected {expected_rev}, current {}", sim.scenario_revision),
+        });
+    }
+    let paused = sim.screen == "pause.main";
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(10);
+    let max_ticks = if paused {
+        0
+    } else {
+        timeout_secs.saturating_mul(60)
+    };
+    let baseline_tick = sim.sim_tick;
+    sim.prune_expired_speech();
+
+    let try_advance_for_pred = |sim: &mut SimSpacewars, pred: &Value| -> bool {
+        let state = sim.scene_state_json();
+        if sim_eval_predicate(&state, pred, baseline_tick) {
+            return true;
+        }
+        if paused {
+            return false;
+        }
+        // Compute required tick progression within timeout budget.
+        let mut needed: u64 = 0;
+        if let Some(delta) = pred
+            .get("tick_delta")
+            .or_else(|| pred.get("ticks"))
+            .and_then(Value::as_u64)
+        {
+            needed = needed.max(delta);
+        }
+        if let Some(after) = pred.get("tick_after").and_then(Value::as_u64)
+            && after >= baseline_tick
+        {
+            needed = needed.max(after.saturating_sub(baseline_tick).saturating_add(1));
+        }
+        if pred.get("speech_idle").and_then(Value::as_bool) == Some(true)
+            && let Some(max_exp) = sim.speech.values().map(|(_, exp)| *exp).max()
+            && max_exp > baseline_tick
+        {
+            needed = needed.max(max_exp.saturating_sub(baseline_tick));
+        }
+        if needed > max_ticks {
+            return false;
+        }
+        let prev_tick = sim.sim_tick;
+        let prev_leases = sim.leases.clone();
+        if needed > 0 {
+            sim.sim_tick = baseline_tick.saturating_add(needed);
+            sim.prune_expired_speech();
+        }
+        // Simulate active lease arrival on explicit lease_status/lease_terminal waits.
+        if let Some(target_status) = pred.get("lease_status").and_then(Value::as_str) {
+            let target_actor = pred.get("actor").and_then(Value::as_str);
+            let target_id = pred.get("lease_id").and_then(Value::as_u64);
+            for (id, lease) in &mut sim.leases {
+                if target_actor.is_none_or(|p| sim_actor_matches(id, p))
+                    && target_id.is_none_or(|want| lease.lease_id == want)
+                {
+                    lease.status = target_status.to_owned();
+                }
+            }
+        }
+        if pred.get("lease_terminal").and_then(Value::as_bool) == Some(true)
+            && let Some(target_id) = pred.get("lease_id").and_then(Value::as_u64)
+        {
+            let target_actor = pred.get("actor").and_then(Value::as_str);
+            for (id, lease) in &mut sim.leases {
+                if lease.lease_id == target_id
+                    && lease.status == "active"
+                    && target_actor.is_none_or(|p| sim_actor_matches(id, p))
+                {
+                    lease.status = "arrived".into();
+                }
+            }
+        }
+        if pred.get("event_idle").and_then(Value::as_bool) == Some(true)
+            && pred.get("actor_absent").is_none()
+            && pred.get("actor").is_none()
+        {
+            sim.clock_lifecycle = "idle".into();
+            sim.clock_event = None;
+            sim.clock_phase = None;
+            sim.duck_present = false;
+            sim.crow_count = 0;
+        }
+        let next_state = sim.scene_state_json();
+        if sim_eval_predicate(&next_state, pred, baseline_tick) {
+            true
+        } else {
+            sim.sim_tick = prev_tick;
+            sim.leases = prev_leases;
+            false
+        }
+    };
+
+    if let Some(any_val) = args.get("any").and_then(Value::as_array) {
+        let initial_state = sim.scene_state_json();
+        for (idx, pred) in any_val.iter().enumerate() {
+            if sim_eval_predicate(&initial_state, pred, baseline_tick) {
+                return json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "authoritative": false,
+                    "data": {
+                        "schema_version": 1,
+                        "matched_index": idx,
+                        "matched_name": pred.get("name").and_then(Value::as_str),
+                        "matched_description": format!("simulated condition #{idx}"),
+                        "elapsed_ms": 0,
+                        "state": initial_state,
+                    },
+                });
+            }
+        }
+        for (idx, pred) in any_val.iter().enumerate() {
+            if try_advance_for_pred(sim, pred) {
+                let elapsed_ms = sim.sim_tick.saturating_sub(baseline_tick) * 1000 / 60;
+                return json!({
+                    "ok": true,
+                    "source": "simulated",
+                    "authoritative": false,
+                    "data": {
+                        "schema_version": 1,
+                        "matched_index": idx,
+                        "matched_name": pred.get("name").and_then(Value::as_str),
+                        "matched_description": format!("simulated condition #{idx}"),
+                        "elapsed_ms": elapsed_ms,
+                        "state": sim.scene_state_json(),
+                    },
+                });
+            }
+        }
+        return json!({
+            "ok": false,
+            "source": "simulated",
+            "authoritative": false,
+            "timed_out": true,
+            "error": if paused {
+                "simulated scene is paused; no wait condition matched"
+            } else {
+                "timed out waiting for any simulated scene condition to match"
+            },
+            "data": sim.scene_state_json(),
+        });
+    }
+
+    if try_advance_for_pred(sim, args) {
+        json!({
+            "ok": true,
+            "source": "simulated",
+            "matched": true,
+            "data": sim.scene_state_json(),
+        })
+    } else {
+        json!({
+            "ok": false,
+            "source": "simulated",
+            "matched": false,
+            "timed_out": true,
+            "error": if paused {
+                "simulated scene is paused; wait condition did not match"
+            } else {
+                "timed out waiting for simulated scene condition to match"
+            },
+            "data": sim.scene_state_json(),
+        })
+    }
+}
+
+fn expand_sim_cue_beats<'a>(beats: &'a [Value], out: &mut Vec<&'a Value>) {
+    for beat in beats {
+        if beat.get("type").and_then(Value::as_str) == Some("parallel")
+            && let Some(inner) = beat.get("beats").and_then(Value::as_array)
+        {
+            expand_sim_cue_beats(inner, out);
+        } else {
+            out.push(beat);
+        }
+    }
+}
+
+fn apply_sim_scene_cue(sim: &mut SimSpacewars, args: &Value) -> Value {
+    let Some(cue) = args.get("cue").and_then(Value::as_object) else {
+        return json!({
+            "ok": false,
+            "source": "simulated",
+            "error": "missing cue object",
+        });
+    };
+    let mut flat_beats = Vec::new();
+    if let Some(single) = cue.get("beat").filter(|v| v.is_object()) {
+        expand_sim_cue_beats(std::slice::from_ref(single), &mut flat_beats);
+    } else if let Some(list) = cue.get("beats").and_then(Value::as_array) {
+        expand_sim_cue_beats(list, &mut flat_beats);
+    }
+    if cue.get("interrupt_speech").and_then(Value::as_bool) == Some(true) {
+        sim.speech.clear();
+    }
+    let mut leases = serde_json::Map::new();
+    let mut unsimulated_beats = Vec::new();
+    for beat in &flat_beats {
+        let kind = beat.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "trigger" => {
+                let res = apply_sim_app_mutation(sim, "spacewars_clock_trigger", beat);
+                if res["ok"] != true {
+                    return res;
+                }
+            }
+            "brain" => {
+                let res = apply_sim_app_mutation(sim, "spacewars_scene_brain", beat);
+                if res["ok"] != true {
+                    return res;
+                }
+            }
+            "direct" => {
+                let mut direct_args = serde_json::Map::new();
+                if let Some(a) = beat.get("actor") {
+                    direct_args.insert("actor".into(), a.clone());
+                }
+                if let Some(goal) = beat.get("goal").and_then(Value::as_object) {
+                    for (k, v) in goal {
+                        direct_args.insert(k.clone(), v.clone());
+                    }
+                } else {
+                    for k in ["directive", "target", "ttl_ms"] {
+                        if let Some(v) = beat.get(k) {
+                            direct_args.insert(k.into(), v.clone());
+                        }
+                    }
+                }
+                let res = apply_sim_app_mutation(
+                    sim,
+                    "spacewars_scene_direct",
+                    &Value::Object(direct_args),
+                );
+                if res["ok"] != true {
+                    return res;
+                }
+                if let Some(alias) = beat.get("save_lease_as").and_then(Value::as_str)
+                    && let Some(lease_id) = res["data"]["lease"]["lease_id"].as_u64()
+                    && let Some(actor) = res["data"]["actor"].as_str()
+                {
+                    leases.insert(
+                        alias.to_owned(),
+                        json!({"actor": actor, "lease_id": lease_id}),
+                    );
+                }
+            }
+            "say" => {
+                let res = apply_sim_app_mutation(sim, "spacewars_scene_say", beat);
+                if res["ok"] != true {
+                    return res;
+                }
+            }
+            "clear" => {
+                let res = apply_sim_app_mutation(sim, "spacewars_scene_clear", beat);
+                if res["ok"] != true {
+                    return res;
+                }
+            }
+            "camera" | "sfx" | "caption" => {
+                unsimulated_beats.push(kind.to_owned());
+            }
+            other => {
+                return json!({
+                    "ok": false,
+                    "source": "simulated",
+                    "error": format!("unsupported beat type in simulated scene cue: {other:?}"),
+                });
+            }
+        }
+    }
+    let mut data = json!({
+        "schema_version": 1,
+        "applied_beats": flat_beats.len(),
+        "leases": leases,
+        "state": sim.scene_state_json(),
+    });
+    if !unsimulated_beats.is_empty() {
+        data["unsimulated_beats"] = json!(unsimulated_beats);
+    }
+    json!({
+        "ok": true,
+        "source": "simulated",
+        "authoritative": false,
+        "data": data,
+    })
 }
 
 fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> Value {
@@ -4624,10 +5138,12 @@ fn apply_sim_app_mutation(sim: &mut SimSpacewars, name: &str, args: &Value) -> V
                     "text": text,
                     "style": style,
                     "ttl_ms": ttl_ms,
+                    "voiced": args.get("voice").and_then(Value::as_str).is_some() && !clear,
                     "state": sim.scene_state_json(),
                 }
             })
         }
+        "spacewars_scene_cue" => apply_sim_scene_cue(sim, args),
         "spacewars_scene_clear" => {
             let actor = args
                 .get("actor")
@@ -5067,7 +5583,7 @@ fn compact_stage_scene_director_summary(scene: &serde_json::Map<String, Value>) 
         for actor in actors.iter().take(keep) {
             if let Some(aobj) = actor.as_object() {
                 let mut item = serde_json::Map::new();
-                for key in ["id", "posture", "facing", "brain"] {
+                for key in ["id", "posture", "facing", "brain", "detail"] {
                     if let Some(s) = aobj.get(key).and_then(Value::as_str) {
                         item.insert(key.into(), json!(truncate_stage_str(s, 48)));
                     }
@@ -8356,7 +8872,7 @@ mod tests {
             .execute_tool(
                 &ToolRequest {
                     name: "spacewars_scene_wait".into(),
-                    arguments: json!({"actor": "clock.duck"}),
+                    arguments: json!({"actor": "clock.duck", "ticks": 60}),
                 },
                 deadline,
                 cancel.clone(),
@@ -10042,5 +10558,437 @@ mod tests {
                 "interrupted_first_poll={interrupt_first_poll}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_scene_cue_wait_any_voiced_say_and_compaction_detail_preservation() {
+        // 1. CLI forwarding for spacewars_scene_cue and voiced spacewars_scene_say.
+        let (cue_cli, summary) = build_app_mutation_cli(
+            "spacewars_scene_cue",
+            &json!({
+                "cue": {
+                    "beats": [
+                        {"type": "sfx", "sound": "rimshot"},
+                        {"type": "camera", "mode": "focus", "zoom": 2.0}
+                    ],
+                    "interrupt_speech": true
+                },
+                "expect_scenario_revision": 3,
+                "timeout_secs": 5
+            }),
+        )
+        .unwrap();
+        assert!(summary.contains("2 beat(s)"));
+        assert_eq!(&cue_cli[0..4], &["scene", "cue", "--json", "--json-input"]);
+        assert!(cue_cli[4].contains("\"interrupt_speech\":true"));
+        assert!(cue_cli.contains(&"--expect-scenario-revision".to_owned()));
+        assert!(cue_cli.contains(&"--timeout".to_owned()));
+
+        let (say_cli, _) = build_app_mutation_cli(
+            "spacewars_scene_say",
+            &json!({
+                "actor": "clock.duck",
+                "text": "Live voice!",
+                "voice": "espeak:en-us",
+                "rate_wpm": 185,
+                "interrupt": true
+            }),
+        )
+        .unwrap();
+        assert!(say_cli.contains(&"--voice=espeak:en-us".to_owned()));
+        assert!(say_cli.contains(&"--rate-wpm".to_owned()));
+        assert!(say_cli.contains(&"185".to_owned()));
+        assert!(say_cli.contains(&"--interrupt".to_owned()));
+
+        // 2. App-control gating and simulated execution for spacewars_scene_cue + spacewars_scene_wait(any).
+        let dir = std::env::temp_dir().join(format!(
+            "playtime-spacewars-cue-test-{}",
+            playtime_local::Token::generate().unwrap().expose()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.md");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+
+        let mut ro_ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, false, false, notes.clone())
+                .unwrap();
+        let Outcome::Tool(gated) = ro_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_cue".into(),
+                    arguments: json!({"cue": {"beat": {"type": "sfx", "sound": "rimshot"}}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool outcome");
+        };
+        assert_eq!(gated["pending_confirmation"], true);
+        assert_eq!(gated["tool"], "spacewars_scene_cue");
+
+        let mut sim_ws =
+            SpacewarsWorkspace::open(SpacewarsTarget::Simulated, true, false, notes.clone())
+                .unwrap();
+        let Outcome::Tool(cue_res) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_cue".into(),
+                    arguments: json!({"cue": {"beats": [
+                        {"type": "trigger", "event": "duck"},
+                        {"type": "sfx", "sound": "rimshot"}
+                    ]}}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool outcome");
+        };
+        assert_eq!(cue_res["ok"], true);
+        assert_eq!(cue_res["data"]["applied_beats"], 2);
+        // N1: trigger duck beat actually spawns clock.duck in simulated state!
+        assert!(
+            cue_res["data"]["state"]["actors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "clock.duck")
+        );
+        assert_eq!(cue_res["data"]["unsimulated_beats"], json!(["sfx"]));
+
+        // N1: `any` evaluates predicates honestly (`speech_idle` wins over false `human_takeover`).
+        let Outcome::Tool(wait_res) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_wait".into(),
+                    arguments: json!({
+                        "any": [
+                            {"name": "human_takeover", "human_takeover": true},
+                            {"name": "done", "speech_idle": true}
+                        ]
+                    }),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool outcome");
+        };
+        assert_eq!(wait_res["ok"], true);
+        assert_eq!(wait_res["data"]["matched_index"], 1);
+        assert_eq!(wait_res["data"]["matched_name"], "done");
+
+        // N1: `actor_absent` fails honestly while clock.duck is present, and paused / over-budget tick waits fail.
+        let Outcome::Tool(absent_fail) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_wait".into(),
+                    arguments: json!({"actor_absent": "clock.duck", "timeout_secs": 1}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool outcome");
+        };
+        assert_eq!(absent_fail["ok"], false);
+        assert_eq!(absent_fail["timed_out"], true);
+
+        let Outcome::Tool(over_budget) = sim_ws
+            .execute_tool(
+                &ToolRequest {
+                    name: "spacewars_scene_wait".into(),
+                    arguments: json!({"ticks": 36000, "timeout_secs": 1}),
+                },
+                deadline,
+                cancel.clone(),
+            )
+            .await
+        else {
+            panic!("expected tool outcome");
+        };
+        assert_eq!(over_budget["ok"], false);
+        assert_eq!(over_budget["timed_out"], true);
+
+        // CLI argument hardening: flag-like voice values use `--voice=<val>`.
+        let (say_cli, _) = build_app_mutation_cli(
+            "spacewars_scene_say",
+            &json!({"actor": "clock.duck", "text": "Quack", "voice": "--interrupt"}),
+        )
+        .unwrap();
+        assert!(say_cli.iter().any(|a| a == "--voice=--interrupt"));
+
+        // 3. compact_stage_scene_director_summary retains actor `detail`.
+        let scene_val = json!({
+            "scenario": "clock",
+            "tick": 120,
+            "actors": [
+                {
+                    "id": "clock.tank:0",
+                    "posture": "aiming",
+                    "facing": "right",
+                    "brain": "scripted",
+                    "detail": "reload=0.4s turret=+25deg",
+                    "pos": [-20.0, -32.0]
+                }
+            ]
+        });
+        let compacted = compact_stage_scene_director_summary(scene_val.as_object().unwrap());
+        assert_eq!(
+            compacted["actors"][0]["detail"],
+            "reload=0.4s turret=+25deg"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn controller_batch_preserves_live_scene_wait_and_gated_cue_under_8k_budget() {
+        use playtime_engine::{Effect, EffectKind, ModelResponse, Outcome};
+        use tokio::sync::Mutex;
+
+        struct LiveBatchEffects {
+            tool_name: String,
+            tool_args: Value,
+            call_count: usize,
+            resp: Value,
+            step: usize,
+            observed_tool_messages: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Effects for LiveBatchEffects {
+            async fn execute(
+                &mut self,
+                effect: &Effect,
+                _deadline: Instant,
+                _cancel: CancellationToken,
+                _chunks: mpsc::Sender<Value>,
+            ) -> Outcome {
+                match &effect.kind {
+                    EffectKind::StartWorkspace => Outcome::WorkspaceStarted,
+                    EffectKind::Model(req) => {
+                        self.step += 1;
+                        if self.step == 1 {
+                            let calls: Vec<Value> = (0..self.call_count)
+                                .map(|_| {
+                                    json!({
+                                        "function": {
+                                            "name": self.tool_name,
+                                            "arguments": self.tool_args,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            Outcome::ModelCompleted {
+                                response: ModelResponse {
+                                    message: json!({
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": calls,
+                                    }),
+                                    done: true,
+                                    prompt_tokens: Some(400),
+                                    generated_tokens: Some(64),
+                                },
+                                finish_reason: "tool_calls".into(),
+                            }
+                        } else {
+                            let tool_msgs: Vec<Value> = req
+                                .messages
+                                .iter()
+                                .filter(|m| m["role"] == "tool")
+                                .cloned()
+                                .collect();
+                            *self.observed_tool_messages.lock().unwrap() = tool_msgs;
+                            Outcome::ModelCompleted {
+                                response: ModelResponse {
+                                    message: json!({"role": "assistant", "content": "Done."}),
+                                    done: true,
+                                    prompt_tokens: Some(1200),
+                                    generated_tokens: Some(10),
+                                },
+                                finish_reason: "stop".into(),
+                            }
+                        }
+                    }
+                    EffectKind::Tool(_) => Outcome::Tool(self.resp.clone()),
+                    EffectKind::Cleanup => Outcome::Cleaned(vec![]),
+                    _ => Outcome::Failed("unexpected effect".into()),
+                }
+            }
+            async fn cleanup(&mut self, _deadline: Instant) -> Vec<String> {
+                vec![]
+            }
+        }
+
+        let run_live_batch =
+            |tag: &str, tool_name: &str, tool_args: Value, call_count: usize, payload: Value| {
+                let tag = tag.to_owned();
+                let tool_name = tool_name.to_owned();
+                async move {
+                    let dir = std::env::temp_dir().join(format!(
+                        "playtime-b2-live-{tag}-{}",
+                        playtime_local::Token::generate().unwrap().expose()
+                    ));
+                    playtime_local::PrivateDirectory::open(&dir, true).unwrap();
+                    let session_dir = dir.join("session");
+                    playtime_local::PrivateDirectory::open(&session_dir, true).unwrap();
+                    let ws = SpacewarsWorkspace::open(
+                        SpacewarsTarget::Simulated,
+                        false,
+                        false,
+                        dir.join("notes.md"),
+                    )
+                    .unwrap();
+                    let cfg = ConversationConfig {
+                        schema_version: 2,
+                        model: Sha256Digest::new("0".repeat(64)).unwrap(),
+                        workspace: Sha256Digest::new("1".repeat(64)).unwrap(),
+                        instructions: crate::prompt::AgentPrompt::Playtime.spacewars_instructions(),
+                        inventory: ws.inventory(),
+                        mode: RunMode::Simulation,
+                        execution: ExecutionConfig {
+                            tool_profile: ToolProfile::SpacewarsV1,
+                            tool_policy: ToolPolicy::Simulation,
+                            sampling_seed: 7,
+                            limits: CommonLimits {
+                                wall_seconds: 60.try_into().unwrap(),
+                                generated_tokens: 4_096.try_into().unwrap(),
+                                tokens_per_call: 2_048.try_into().unwrap(),
+                                context_tokens: 65_536.try_into().unwrap(),
+                                model_seconds: 30.try_into().unwrap(),
+                                command_seconds: 30.try_into().unwrap(),
+                                output_bytes: 8_192.try_into().unwrap(),
+                                log_bytes: (1024 * 1024).try_into().unwrap(),
+                            },
+                            workshop: None,
+                            scratchpad: false,
+                        },
+                        compaction: CompactionSettings {
+                            allow_finish_run: false,
+                            summary_tokens: 2_048.try_into().unwrap(),
+                            ..Default::default()
+                        },
+                    };
+                    let session = Session::create(&session_dir, cfg).unwrap();
+                    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let effects = Arc::new(Mutex::new(LiveBatchEffects {
+                        tool_name,
+                        tool_args,
+                        call_count,
+                        resp: payload,
+                        step: 0,
+                        observed_tool_messages: Arc::clone(&observed),
+                    }));
+                    let (tx, mut rx) = runtime::events();
+                    let done = runtime::run_turn(
+                        session,
+                        "Direct the live stage.".into(),
+                        effects,
+                        tx,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                    while rx.try_recv().is_ok() {}
+                    assert_eq!(done.result.reason, StopReason::AgentFinished);
+                    let msgs = observed.lock().unwrap().clone();
+                    let _ = fs::remove_dir_all(&dir);
+                    msgs
+                }
+            };
+
+        // B2a: 4-call batch of >2,048 B `spacewars_scene_wait(any)` retains winning event & actor detail.
+        let wait_payload = json!({
+            "ok": true,
+            "data": {
+                "schema_version": 1,
+                "matched_index": 1,
+                "matched_name": "crow_takeover",
+                "matched_description": "actor=clock.crow, human-takeover",
+                "elapsed_ms": 210,
+                "state": {
+                    "scenario": "clock",
+                    "scenario_revision": 2,
+                    "tick": 500,
+                    "actors": (0..8).map(|i| json!({
+                        "id": format!("clock.crow:{i}"),
+                        "posture": "perched",
+                        "facing": "right",
+                        "brain": "scripted",
+                        "detail": "digit=1 pecks=3",
+                        "pos": [-10.0 + i as f64, 14.0],
+                        "vel": [0.0, 0.0],
+                        "lease": {"lease_id": 7, "directive": "perch", "target": "digit(1)", "status": "arrived", "remaining_ms": 3000}
+                    })).collect::<Vec<_>>()
+                }
+            }
+        });
+        let wait_msgs = run_live_batch(
+            "wait4",
+            "spacewars_scene_wait",
+            json!({"any": [{"name": "crow_takeover", "human_takeover": true}]}),
+            4,
+            wait_payload,
+        )
+        .await;
+        assert_eq!(wait_msgs.len(), 4);
+        let parsed_wait: Value =
+            serde_json::from_str(wait_msgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_wait["ok"], true);
+        assert_eq!(parsed_wait["data"]["matched_index"], 1);
+        assert_eq!(parsed_wait["data"]["matched_name"], "crow_takeover");
+        assert_eq!(
+            parsed_wait["data"]["state"]["actors"][0]["detail"],
+            "digit=1 pecks=3"
+        );
+
+        // B2b: 2-call batch of >4,096 B gated `spacewars_scene_cue` preserves `pending_confirmation` & `summary`.
+        let big_cue = json!({
+            "beats": (0..7).map(|i| json!({
+                "type": "say",
+                "actor": "clock.duck",
+                "text": format!("Line {i}: {}", "A".repeat(110))
+            })).collect::<Vec<_>>(),
+            "interrupt_speech": true
+        });
+        let cue_payload = json!({
+            "ok": false,
+            "pending_confirmation": true,
+            "vetoed": true,
+            "category": "app_control",
+            "reason": "app_control_disabled",
+            "tool": "spacewars_scene_cue",
+            "summary": "Apply live scene cue (7 beat(s): say, say, say, say, …) [INTERRUPT SPEECH]",
+            "cli_program": "spacewars-cli",
+            "cli_args": ["scene", "cue", "--json", "--json-input", serde_json::to_string(&big_cue).unwrap()],
+            "display_command": format!("spacewars-cli scene cue --json-input {}", serde_json::to_string(&big_cue).unwrap()),
+            "args": {"cue": big_cue}
+        });
+        let cue_msgs = run_live_batch(
+            "cue2",
+            "spacewars_scene_cue",
+            json!({"cue": {"beat": {"type": "sfx", "sound": "rimshot"}}}),
+            2,
+            cue_payload,
+        )
+        .await;
+        assert_eq!(cue_msgs.len(), 2);
+        let parsed_cue: Value =
+            serde_json::from_str(cue_msgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_cue["ok"], false);
+        assert_eq!(parsed_cue["pending_confirmation"], true);
+        assert_eq!(parsed_cue["tool"], "spacewars_scene_cue");
+        assert!(
+            parsed_cue["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("INTERRUPT SPEECH"))
+        );
     }
 }

@@ -314,23 +314,88 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
             }
         }
         "spacewars_scene_wait" => {
+            const SINGLE_KEYS: &[&str] = &[
+                "scenario",
+                "actor",
+                "actor_absent",
+                "posture",
+                "controller",
+                "human_takeover",
+                "brain",
+                "event",
+                "event_idle",
+                "speech_idle",
+                "planet_owner",
+                "match_over",
+                "lease_id",
+                "lease_status",
+                "lease_terminal",
+                "tick_after",
+                "ticks",
+            ];
+            if let Some(any_val) = arguments.get("any") {
+                if SINGLE_KEYS.iter().any(|k| arguments.contains_key(*k)) {
+                    return Some(
+                        "spacewars_scene_wait `any` cannot be combined with single-condition fields"
+                            .into(),
+                    );
+                }
+                let Some(items) = any_val.as_array() else {
+                    return Some("spacewars_scene_wait `any` must be an array".into());
+                };
+                if items.is_empty() || items.len() > 16 || !items.iter().all(Value::is_object) {
+                    return Some(
+                        "spacewars_scene_wait `any` must contain 1..=16 condition objects".into(),
+                    );
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    let obj = item.as_object().expect("checked object");
+                    if let Some(err) = validate_scene_wait_any_predicate(obj) {
+                        return Some(format!("spacewars_scene_wait any[{idx}]: {err}"));
+                    }
+                }
+                if serde_json::to_vec(any_val).is_ok_and(|bytes| bytes.len() > 64 * 1024) {
+                    return Some(
+                        "spacewars_scene_wait `any` exceeds maximum 64 KiB JSON payload".into(),
+                    );
+                }
+                return None;
+            }
             let has_condition = arguments.contains_key("scenario")
                 || arguments.contains_key("actor")
+                || arguments.contains_key("actor_absent")
                 || arguments.contains_key("posture")
                 || arguments.contains_key("controller")
+                || arguments.get("human_takeover").and_then(Value::as_bool) == Some(true)
                 || arguments.contains_key("brain")
                 || arguments.contains_key("event")
                 || arguments.get("event_idle").and_then(Value::as_bool) == Some(true)
+                || arguments.get("speech_idle").and_then(Value::as_bool) == Some(true)
                 || arguments.contains_key("planet_owner")
                 || arguments.contains_key("match_over")
                 || arguments.contains_key("lease_id")
                 || arguments.contains_key("lease_status")
-                || arguments.contains_key("tick_after");
+                || arguments.get("lease_terminal").and_then(Value::as_bool) == Some(true)
+                || arguments.contains_key("tick_after")
+                || arguments.contains_key("ticks");
             if !has_condition {
                 return Some(
-                    "spacewars_scene_wait requires at least one wait condition (e.g. actor, lease_id, lease_status, posture, event, event_idle=true, planet_owner, match_over, or tick_after)"
+                    "spacewars_scene_wait requires `any` or at least one wait condition (e.g. actor, actor_absent, lease_id, lease_terminal, lease_status, human_takeover, speech_idle, posture, event, event_idle=true, planet_owner, match_over, tick_after, or ticks)"
                         .into(),
                 );
+            }
+            if arguments.get("lease_terminal").and_then(Value::as_bool) == Some(true) {
+                if !arguments.contains_key("lease_id") {
+                    return Some(
+                        "spacewars_scene_wait lease_terminal=true requires lease_id".into(),
+                    );
+                }
+                if arguments.contains_key("lease_status") {
+                    return Some(
+                        "spacewars_scene_wait lease_terminal=true and lease_status are mutually exclusive"
+                            .into(),
+                    );
+                }
             }
             if let Some(raw) = arguments.get("planet_owner").and_then(Value::as_str) {
                 let valid = raw.split_once(':').is_some_and(|(p, o)| {
@@ -346,7 +411,14 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                     );
                 }
             }
-            for key in ["scenario", "actor", "posture", "brain", "event"] {
+            for key in [
+                "scenario",
+                "actor",
+                "actor_absent",
+                "posture",
+                "brain",
+                "event",
+            ] {
                 if let Some(val) = arguments.get(key)
                     && val.as_str().is_none_or(|s| s.trim().is_empty())
                 {
@@ -444,13 +516,30 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let text = arguments.get("text").and_then(Value::as_str).map(str::trim);
+            let voice = arguments
+                .get("voice")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if let Some(v) = voice
+                && v.is_empty()
+            {
+                return Some("spacewars_scene_say voice must be non-empty when supplied".into());
+            }
             if clear {
                 if text.is_some_and(|s| !s.is_empty()) {
                     return Some(
                         "spacewars_scene_say cannot combine clear=true with non-empty text".into(),
                     );
                 }
+                if arguments.contains_key("voice") || arguments.contains_key("rate_wpm") {
+                    return Some(
+                        "spacewars_scene_say clear=true cannot set voice or rate_wpm".into(),
+                    );
+                }
             } else {
+                if arguments.contains_key("rate_wpm") && voice.is_none() {
+                    return Some("spacewars_scene_say rate_wpm requires voice".into());
+                }
                 match text {
                     Some(s) if !s.is_empty() && s.chars().count() <= 120 => {}
                     Some(s) if s.chars().count() > 120 => {
@@ -465,6 +554,42 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
                         );
                     }
                 }
+            }
+        }
+        "spacewars_scene_cue" => {
+            let Some(cue) = arguments.get("cue").and_then(Value::as_object) else {
+                return Some("spacewars_scene_cue requires a `cue` JSON object".into());
+            };
+            let has_beat_key = cue.contains_key("beat");
+            let has_beats_key = cue.contains_key("beats");
+            if has_beat_key == has_beats_key {
+                return Some(
+                    "spacewars_scene_cue `cue` requires either `beat` or `beats`, not both".into(),
+                );
+            }
+            if has_beat_key && !cue["beat"].is_object() {
+                return Some("spacewars_scene_cue `cue.beat` must be a JSON object".into());
+            }
+            if has_beats_key {
+                let valid_beats = cue["beats"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_object));
+                if !valid_beats {
+                    return Some(
+                        "spacewars_scene_cue `cue.beats` must be a non-empty array of beat objects"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(interrupt) = cue.get("interrupt_speech")
+                && !interrupt.is_boolean()
+            {
+                return Some("spacewars_scene_cue `cue.interrupt_speech` must be a boolean".into());
+            }
+            if serde_json::to_vec(cue).is_ok_and(|bytes| bytes.len() > 64 * 1024) {
+                return Some(
+                    "spacewars_scene_cue `cue` exceeds maximum 64 KiB JSON payload".into(),
+                );
             }
         }
         "spacewars_film_play" => {
@@ -850,6 +975,118 @@ pub(crate) fn validate_call(tools: &[Value], name: &str, arguments: &Value) -> O
     None
 }
 
+fn validate_scene_wait_any_predicate(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if obj.is_empty() {
+        return Some("condition must not be empty".into());
+    }
+    if let Some(name_val) = obj.get("name") {
+        let Some(name) = name_val.as_str() else {
+            return Some("`name` must be a string".into());
+        };
+        if name.is_empty()
+            || name != name.trim()
+            || name.chars().count() > 64
+            || name.chars().any(char::is_control)
+        {
+            return Some(
+                "`name` must be 1..=64 printable characters without leading or trailing whitespace"
+                    .into(),
+            );
+        }
+    }
+    for str_key in [
+        "scenario",
+        "actor",
+        "actor_absent",
+        "posture",
+        "brain",
+        "event_kind",
+        "event",
+    ] {
+        if let Some(val) = obj.get(str_key)
+            && val.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            return Some(format!("`{str_key}` must be a non-empty string"));
+        }
+    }
+    if let Some(ctrl) = obj.get("controller")
+        && !matches!(ctrl.as_str(), Some("human" | "c3" | "scripted"))
+    {
+        return Some("`controller` must be 'human', 'c3', or 'scripted'".into());
+    }
+    for bool_key in [
+        "human_takeover",
+        "event_idle",
+        "speech_idle",
+        "match_over",
+        "lease_terminal",
+    ] {
+        if let Some(val) = obj.get(bool_key)
+            && !val.is_boolean()
+        {
+            return Some(format!("`{bool_key}` must be a boolean"));
+        }
+    }
+    if let Some(id_val) = obj.get("lease_id")
+        && id_val.as_u64().is_none_or(|n| n < 1)
+    {
+        return Some("`lease_id` must be an integer >= 1".into());
+    }
+    if let Some(status_val) = obj.get("lease_status")
+        && !matches!(
+            status_val.as_str(),
+            Some("active" | "arrived" | "blocked" | "target_lost" | "human_override")
+        )
+    {
+        return Some(
+            "`lease_status` must be active, arrived, blocked, target_lost, or human_override"
+                .into(),
+        );
+    }
+    if obj.get("lease_terminal").and_then(Value::as_bool) == Some(true) {
+        if !obj.contains_key("lease_id") {
+            return Some("`lease_terminal` requires `lease_id`".into());
+        }
+        if obj.contains_key("lease_status") {
+            return Some("`lease_terminal` and `lease_status` are mutually exclusive".into());
+        }
+    }
+    for nonneg_key in ["tick_after", "scenario_revision"] {
+        if let Some(val) = obj.get(nonneg_key)
+            && val.as_u64().is_none()
+        {
+            return Some(format!("`{nonneg_key}` must be a non-negative integer"));
+        }
+    }
+    for delta_key in ["tick_delta", "ticks"] {
+        if let Some(val) = obj.get(delta_key)
+            && val.as_u64().is_none_or(|n| !(1..=36_000).contains(&n))
+        {
+            return Some(format!("`{delta_key}` must be an integer in 1..=36000"));
+        }
+    }
+    // Check that at least one active predicate (or forward-compatible extension key) is set.
+    const KNOWN_META_OR_FLAGS: &[&str] = &[
+        "name",
+        "human_takeover",
+        "event_idle",
+        "speech_idle",
+        "lease_terminal",
+    ];
+    let has_active_predicate = obj.iter().any(|(k, v)| match k.as_str() {
+        "name" => false,
+        "human_takeover" | "event_idle" | "speech_idle" | "lease_terminal" => {
+            v.as_bool() == Some(true)
+        }
+        _ if !KNOWN_META_OR_FLAGS.contains(&k.as_str()) => true,
+        _ => false,
+    });
+    if !has_active_predicate {
+        return Some("condition must specify at least one active predicate".into());
+    }
+    None
+}
+
 fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -> Option<String> {
     let Some(properties) = schema["properties"].as_object() else {
         return Some("Missing object schema".into());
@@ -895,7 +1132,9 @@ fn validate_object(schema: &Value, arguments: &serde_json::Map<String, Value>) -
                         "number" => items.iter().all(Value::is_number),
                         "object" => items.iter().all(|item| {
                             item.as_object().is_some_and(|object| {
-                                validate_object(&property["items"], object).is_none()
+                                property["items"].get("properties").is_none_or(|_| {
+                                    validate_object(&property["items"], object).is_none()
+                                })
                             })
                         }),
                         _ => false,
@@ -1340,7 +1579,7 @@ mod tests {
     #[test]
     fn spacewars_tools_validate_live_and_training_contracts() {
         let tools = ToolProfile::SpacewarsV1.tools(false);
-        assert_eq!(tools.len(), 37);
+        assert_eq!(tools.len(), 38);
         assert!(validate_call(&tools, "spacewars_status", &json!({})).is_none());
         assert!(validate_call(&tools, "spacewars_screenshot", &json!({})).is_none());
         assert!(validate_call(&tools, "training_runs_list", &json!({})).is_none());
@@ -1656,6 +1895,63 @@ mod tests {
             .is_some()
         );
         assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck", "text": "Quack!", "voice": "espeak:en-us", "rate_wpm": 180, "interrupt": true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_say",
+                &json!({"actor": "clock.duck", "text": "Quack!", "rate_wpm": 180})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_cue",
+                &json!({"cue": {"beats": [{"type": "sfx", "sound": "rimshot"}], "interrupt_speech": true}})
+            )
+            .is_none()
+        );
+        assert!(validate_call(&tools, "spacewars_scene_cue", &json!({"cue": {}})).is_some());
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"any": [{"name": "human", "human_takeover": true}, {"name": "done", "speech_idle": true}]})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"any": [{"speech_idle": true}], "speech_idle": true})
+            )
+            .is_some()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"lease_id": 4, "lease_terminal": true})
+            )
+            .is_none()
+        );
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"lease_terminal": true})
+            )
+            .is_some()
+        );
+        assert!(
             validate_call(&tools, "spacewars_film_play", &json!({"get_schema": true})).is_none()
         );
         assert!(
@@ -1819,6 +2115,52 @@ mod tests {
             )
             .is_some()
         );
+
+        // N2: spacewars_scene_cue rejects non-object elements and beat+beats key collisions.
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_cue",
+                &json!({"cue": {"beat": {"type": "sfx", "sound": "rimshot"}}})
+            )
+            .is_none()
+        );
+        for bad_cue in [
+            json!({"cue": {"beats": [1, false]}}),
+            json!({"cue": {"beat": null, "beats": [{"type": "sfx"}]}}),
+            json!({"cue": {"beat": "not-an-object"}}),
+            json!({"cue": {"beats": []}}),
+            json!({"cue": {"beat": {"type": "sfx"}, "interrupt_speech": "yes"}}),
+        ] {
+            assert!(
+                validate_call(&tools, "spacewars_scene_cue", &bad_cue).is_some(),
+                "expected invalid scene cue to fail validation: {bad_cue}"
+            );
+        }
+
+        // N3: spacewars_scene_wait `any` validates recognized predicate fields & rejects empties.
+        assert!(
+            validate_call(
+                &tools,
+                "spacewars_scene_wait",
+                &json!({"any": [{"name": "done", "speech_idle": true}, {"name": "ext", "future_flag": true}]})
+            )
+            .is_none()
+        );
+        for bad_wait in [
+            json!({"any": [{}]}),
+            json!({"any": [{"name": "only_name"}]}),
+            json!({"any": [{"speech_idle": 42}]}),
+            json!({"any": [{"lease_terminal": true}]}),
+            json!({"any": [{"lease_id": 7, "lease_terminal": true, "lease_status": "arrived"}]}),
+            json!({"any": [{"tick_delta": 0}]}),
+            json!({"any": [{"name": "\nbad\r", "speech_idle": true}]}),
+        ] {
+            assert!(
+                validate_call(&tools, "spacewars_scene_wait", &bad_wait).is_some(),
+                "expected invalid scene_wait.any to fail validation: {bad_wait}"
+            );
+        }
     }
 
     #[test]

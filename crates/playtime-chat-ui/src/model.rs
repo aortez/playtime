@@ -285,6 +285,8 @@ pub struct ProposalCard {
     pub fields: Vec<(String, String)>,
     #[serde(default)]
     pub effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(default)]
     pub status: ProposalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
