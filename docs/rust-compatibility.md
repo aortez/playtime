@@ -2409,6 +2409,25 @@ The launcher selects Glimmer 1.5 v2 and Mistral 5 Nano v3. These schema-2 locks
 include the observed vision flag and retain each profile's sampling settings.
 Earlier locks keep their fingerprints. Start fresh sessions for the new locks.
 
+## SpacewarsV1 live scene cue, voiced dialogue, and multi-event wait pass-throughs (2027-01-02)
+
+`ToolProfile::SpacewarsV1` (38 tools) and `prompts/playtime-spacewars-v1.txt` add
+app-control-gated `spacewars_scene_cue` (`spacewars-cli scene cue`), multi-event
+OR wait (`any`), `speech_idle`, `actor_absent`, `human_takeover`, `lease_terminal`,
+and `ticks` on read-only `spacewars_scene_wait`, and live TTS flags (`voice`,
+`rate_wpm`, `interrupt`) on `spacewars_scene_say`. Requires a Space Wars
+`spacewars-cli` and `engine-client` build supporting `scene cue`, `scene wait --any-json`,
+and `scene say --voice`. `playtime-engine` adds quota-aware result fitting for
+`spacewars_scene_*` responses and `pending_confirmation` proposals, and retains
+actor `detail` across both director-summary compactors. `playtime-chat-ui`
+exposes complete, untruncated gated cue previews (`ProposalCard.detail`) so
+`interrupt_speech` and all beats remain inspectable before approval. Verified
+against the documented 64K Space Wars settings (`--tokens-per-call 2048 --summary-tokens 2048 --output-bytes 8192`) with >4,096 B startup headroom. Because
+the Space Wars prompt and tool schema participate in saved-session fingerprints,
+start a fresh Space Wars session rather than reopening older saved sessions.
+Coding, Mouse, and Devbot profiles, conversation schema versions, model locks,
+and goldens are unchanged.
+
 ## SpacewarsV1 stage director and headless film pass-throughs (2026-12-28)
 
 `ToolProfile::SpacewarsV1` and `prompts/playtime-spacewars-v1.txt` add

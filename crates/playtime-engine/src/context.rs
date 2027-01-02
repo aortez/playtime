@@ -446,8 +446,23 @@ pub(crate) fn fit_tool_result_with_notice(
     if encoded_size(&tool_message(name, &result)) <= maximum {
         return result;
     }
+    if result.get("pending_confirmation").and_then(Value::as_bool) == Some(true) {
+        return fit_pending_confirmation_result(name, result, maximum, notice);
+    }
     if name == "spacewars_stage_session" {
         return fit_stage_session_result(name, result, maximum, notice);
+    }
+    if matches!(
+        name,
+        "spacewars_scene_wait"
+            | "spacewars_scene_cue"
+            | "spacewars_scene_state"
+            | "spacewars_scene_direct"
+            | "spacewars_scene_say"
+            | "spacewars_scene_brain"
+            | "spacewars_scene_clear"
+    ) {
+        return fit_spacewars_scene_result(name, result, maximum, notice);
     }
     let mut limited = json!({
         "context_truncated": true,
@@ -649,6 +664,13 @@ fn round_stage_f64_exact_len_1(val: &Value, expected_len: usize) -> Option<Value
 }
 
 fn compact_stage_scene_director_summary(scene: &serde_json::Map<String, Value>) -> Value {
+    compact_stage_scene_director_summary_limited(scene, 12)
+}
+
+fn compact_stage_scene_director_summary_limited(
+    scene: &serde_json::Map<String, Value>,
+    max_actors: usize,
+) -> Value {
     let mut slim = serde_json::Map::new();
     for key in ["scenario", "phase", "lifecycle", "event"] {
         if let Some(s) = scene.get(key).and_then(Value::as_str) {
@@ -683,14 +705,14 @@ fn compact_stage_scene_director_summary(scene: &serde_json::Map<String, Value>) 
             .get("actors_omitted")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let keep = actors.len().min(12);
+        let keep = actors.len().min(max_actors);
         let mut compact_actors = Vec::with_capacity(keep);
         for actor in actors.iter().take(keep) {
             if let Some(aobj) = actor.as_object() {
                 let mut item = serde_json::Map::new();
-                for key in ["id", "posture", "facing"] {
+                for key in ["id", "posture", "facing", "detail"] {
                     if let Some(s) = aobj.get(key).and_then(Value::as_str) {
-                        item.insert(key.into(), json!(truncate_chars_owned(s, 40)));
+                        item.insert(key.into(), json!(truncate_chars_owned(s, 48)));
                     }
                 }
                 if let Some(pos) = aobj
@@ -776,6 +798,302 @@ fn compact_stage_snapshot_image(img: &serde_json::Map<String, Value>) -> Value {
         slim.insert("sha256".into(), json!(truncate_chars_owned(sha, 64)));
     }
     Value::Object(slim)
+}
+
+/// Quota-aware compaction for gated `pending_confirmation: true` proposals so
+/// bulky `args` / `cli_args` never cause generic truncation to hide confirmation
+/// status, target tool, or summary from the model.
+fn fit_pending_confirmation_result(name: &str, result: Value, maximum: u64, notice: &str) -> Value {
+    let fits = |v: &Value| encoded_size(&tool_message(name, v)) <= maximum;
+    let Some(orig) = result.as_object() else {
+        return json!({
+            "ok": false,
+            "pending_confirmation": true,
+            "context_truncated": true,
+        });
+    };
+
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "ok".into(),
+        json!(orig.get("ok").and_then(Value::as_bool).unwrap_or(false)),
+    );
+    out.insert("pending_confirmation".into(), json!(true));
+    if let Some(vetoed) = orig.get("vetoed").and_then(Value::as_bool) {
+        out.insert("vetoed".into(), json!(vetoed));
+    }
+    for key in [
+        "category",
+        "reason",
+        "tool",
+        "action",
+        "cli_program",
+        "training_remote",
+    ] {
+        if let Some(s) = orig.get(key).and_then(Value::as_str) {
+            out.insert(key.into(), json!(truncate_chars_owned(s, 64)));
+        }
+    }
+    out.insert("context_truncated".into(), json!(true));
+    let mut val = Value::Object(out);
+
+    if let Some(summary) = orig.get("summary").and_then(Value::as_str) {
+        fit_string_field_to_budget(name, &mut val, "summary", summary, maximum);
+    }
+    if let Some(rationale) = orig.get("rationale").and_then(Value::as_str) {
+        fit_string_field_to_budget(name, &mut val, "rationale", rationale, maximum);
+    }
+    if let Some(cmd) = orig.get("display_command").and_then(Value::as_str) {
+        let preview = truncate_chars_owned(cmd, 240);
+        fit_string_field_to_budget(name, &mut val, "display_command", &preview, maximum);
+    }
+    val.as_object_mut()
+        .unwrap()
+        .insert("notice".into(), json!(notice));
+    if !fits(&val) {
+        val.as_object_mut().unwrap().remove("notice");
+    }
+
+    for drop_key in [
+        "notice",
+        "display_command",
+        "rationale",
+        "training_remote",
+        "cli_program",
+        "category",
+        "vetoed",
+        "context_truncated",
+    ] {
+        if fits(&val) {
+            break;
+        }
+        val.as_object_mut().unwrap().remove(drop_key);
+    }
+    val
+}
+
+fn compact_scene_leases_map(leases: &serde_json::Map<String, Value>) -> Value {
+    let mut out = serde_json::Map::new();
+    for (alias, binding) in leases.iter().take(16) {
+        if let Some(obj) = binding.as_object() {
+            let mut item = serde_json::Map::new();
+            if let Some(actor) = obj.get("actor").and_then(Value::as_str) {
+                item.insert("actor".into(), json!(truncate_chars_owned(actor, 48)));
+            }
+            if let Some(id) = obj.get("lease_id").and_then(Value::as_u64) {
+                item.insert("lease_id".into(), json!(id));
+            }
+            if !item.is_empty() {
+                out.insert(truncate_chars_owned(alias, 40), Value::Object(item));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Quota-aware compaction for live `spacewars_scene_*` responses so winning wait
+/// metadata (`matched_index`, `matched_name`, `matched_description`), lease IDs,
+/// applied beat counts, and errors survive multi-call exchange quotas before
+/// retaining optional scene state.
+fn fit_spacewars_scene_result(name: &str, result: Value, maximum: u64, notice: &str) -> Value {
+    let fits = |v: &Value| encoded_size(&tool_message(name, v)) <= maximum;
+    let Some(orig) = result.as_object() else {
+        return json!({
+            "ok": false,
+            "context_truncated": true,
+        });
+    };
+
+    let mut out = serde_json::Map::new();
+    if let Some(ok) = orig.get("ok").and_then(Value::as_bool) {
+        out.insert("ok".into(), json!(ok));
+    }
+    if let Some(src) = orig.get("source").and_then(Value::as_str) {
+        out.insert("source".into(), json!(truncate_chars_owned(src, 24)));
+    }
+    for bool_key in ["authoritative", "matched", "timed_out"] {
+        if let Some(b) = orig.get(bool_key).and_then(Value::as_bool) {
+            out.insert(bool_key.into(), json!(b));
+        }
+    }
+    if let Some(code) = orig.get("exit_code").and_then(Value::as_i64) {
+        out.insert("exit_code".into(), json!(code));
+    }
+    out.insert("context_truncated".into(), json!(true));
+
+    let mut data_out = serde_json::Map::new();
+    let orig_data = orig.get("data").and_then(Value::as_object);
+    if let Some(data) = orig_data {
+        for u64_key in [
+            "schema_version",
+            "matched_index",
+            "elapsed_ms",
+            "applied_beats",
+            "ttl_ms",
+        ] {
+            if let Some(n) = data.get(u64_key).and_then(Value::as_u64) {
+                data_out.insert(u64_key.into(), json!(n));
+            }
+        }
+        for str_key in [
+            "matched_name",
+            "matched_description",
+            "actor",
+            "controller",
+            "brain",
+            "style",
+            "note",
+        ] {
+            if let Some(s) = data.get(str_key).and_then(Value::as_str) {
+                data_out.insert(str_key.into(), json!(truncate_chars_owned(s, 96)));
+            }
+        }
+        if let Some(voiced) = data.get("voiced").and_then(Value::as_bool) {
+            data_out.insert("voiced".into(), json!(voiced));
+        }
+        if let Some(lease) = data.get("lease").and_then(Value::as_object) {
+            let mut l = serde_json::Map::new();
+            if let Some(id) = lease.get("lease_id").and_then(Value::as_u64) {
+                l.insert("lease_id".into(), json!(id));
+            }
+            for k in ["directive", "target", "status"] {
+                if let Some(s) = lease.get(k).and_then(Value::as_str) {
+                    l.insert(k.into(), json!(truncate_chars_owned(s, 48)));
+                }
+            }
+            if !l.is_empty() {
+                data_out.insert("lease".into(), Value::Object(l));
+            }
+        }
+        if let Some(leases) = data.get("leases").and_then(Value::as_object)
+            && !leases.is_empty()
+        {
+            data_out.insert("leases".into(), compact_scene_leases_map(leases));
+        }
+        if let Some(cleared) = data.get("cleared").and_then(Value::as_array) {
+            let ids: Vec<Value> = cleared
+                .iter()
+                .take(16)
+                .filter_map(|v| v.as_str().map(|s| json!(truncate_chars_owned(s, 48))))
+                .collect();
+            data_out.insert("cleared".into(), Value::Array(ids));
+        }
+    }
+    if !data_out.is_empty() {
+        out.insert("data".into(), Value::Object(data_out));
+    }
+    let mut val = Value::Object(out);
+
+    // Reserve error diagnostics before optional scene state.
+    if let Some(err) = orig.get("error").and_then(Value::as_str) {
+        fit_string_field_to_budget(name, &mut val, "error", err, maximum);
+    }
+    if let Some(stderr) = orig.get("stderr").and_then(Value::as_str)
+        && !stderr.is_empty()
+    {
+        fit_string_field_to_budget(name, &mut val, "stderr", stderr, maximum);
+    }
+
+    // Attach compacted scene state opportunistically (prefer director summary with detail).
+    let state_obj = orig_data.and_then(|d| {
+        d.get("state")
+            .and_then(Value::as_object)
+            .or_else(|| d.get("actors").is_some().then_some(d))
+    });
+    if let Some(scene) = state_obj {
+        let is_nested = orig_data.is_some_and(|d| d.get("state").is_some());
+        let minimal = compact_stage_scene_summary(scene);
+        let try_attach = |target: &mut Value, candidate: Value| -> bool {
+            if is_nested {
+                let data_map = target
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("data")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                    .as_object_mut()
+                    .unwrap();
+                data_map.insert("state".into(), candidate);
+                if fits(target) {
+                    true
+                } else {
+                    target
+                        .as_object_mut()
+                        .unwrap()
+                        .get_mut("data")
+                        .and_then(Value::as_object_mut)
+                        .unwrap()
+                        .remove("state");
+                    false
+                }
+            } else {
+                target
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("data".into(), candidate);
+                if fits(target) {
+                    true
+                } else {
+                    target.as_object_mut().unwrap().remove("data");
+                    false
+                }
+            }
+        };
+        let mut attached = false;
+        for limit in [12usize, 6, 3] {
+            if try_attach(
+                &mut val,
+                compact_stage_scene_director_summary_limited(scene, limit),
+            ) {
+                attached = true;
+                break;
+            }
+        }
+        if !attached {
+            let _ = try_attach(&mut val, minimal);
+        }
+    }
+
+    val.as_object_mut()
+        .unwrap()
+        .insert("notice".into(), json!(notice));
+    if !fits(&val) {
+        val.as_object_mut().unwrap().remove("notice");
+    }
+
+    // Hard-bound drop order preserves `ok`, `matched_index`, `matched_name`,
+    // `applied_beats`, `leases`, `lease`, and `error`.
+    for key in [
+        "state",
+        "note",
+        "matched_description",
+        "elapsed_ms",
+        "schema_version",
+        "style",
+        "ttl_ms",
+    ] {
+        if fits(&val) {
+            break;
+        }
+        if let Some(data_map) = val.get_mut("data").and_then(Value::as_object_mut) {
+            data_map.remove(key);
+        }
+    }
+    for drop_key in [
+        "notice",
+        "stderr",
+        "source",
+        "authoritative",
+        "matched",
+        "exit_code",
+        "timed_out",
+        "context_truncated",
+    ] {
+        if fits(&val) {
+            break;
+        }
+        val.as_object_mut().unwrap().remove(drop_key);
+    }
+    val
 }
 
 /// Quota-aware compaction for `spacewars_stage_session` responses (including
@@ -1668,5 +1986,129 @@ mod tests {
         assert_eq!(fitted["export_outcome"], "uncertain");
         assert_eq!(fitted["cleanup_uncertain"], true);
         assert!(fitted.get("sim_tick").is_none());
+    }
+
+    #[test]
+    fn live_scene_and_pending_confirmation_fitting_preserves_outcomes_and_actor_detail() {
+        // B2a: Oversized `spacewars_scene_wait(any)` under 2,048 B quota retains
+        // `matched_index`, `matched_name`, and actor `detail` (N4).
+        let wait_resp = json!({
+            "ok": true,
+            "data": {
+                "schema_version": 1,
+                "matched_index": 2,
+                "matched_name": "duck_human_takeover",
+                "matched_description": "actor=clock.duck, human-takeover",
+                "elapsed_ms": 345,
+                "state": {
+                    "scenario": "clock",
+                    "scenario_revision": 4,
+                    "tick": 880,
+                    "actors": (0..10).map(|i| json!({
+                        "id": format!("clock.tank:{i}"),
+                        "posture": "aiming",
+                        "facing": "right",
+                        "brain": "scripted",
+                        "detail": "reload=0.4s turret=+25deg",
+                        "pos": [-20.0 + i as f64, -32.0],
+                        "vel": [0.12345678, -0.98765432],
+                        "lease": {
+                            "lease_id": 10 + i,
+                            "directive": "engage",
+                            "target": "actor(clock.duck)",
+                            "status": "active",
+                            "remaining_ms": 4200
+                        }
+                    })).collect::<Vec<_>>()
+                }
+            }
+        });
+        assert!(tool_message_encoded_size("spacewars_scene_wait", &wait_resp) > 2048);
+        let fitted_wait = fit_tool_result_with_notice(
+            "spacewars_scene_wait",
+            wait_resp,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_scene_wait", &fitted_wait) <= 2048);
+        assert_eq!(fitted_wait["ok"], true);
+        assert_eq!(fitted_wait["data"]["matched_index"], 2);
+        assert_eq!(fitted_wait["data"]["matched_name"], "duck_human_takeover");
+        assert_eq!(
+            fitted_wait["data"]["state"]["actors"][0]["detail"],
+            "reload=0.4s turret=+25deg"
+        );
+        assert_eq!(
+            fitted_wait["data"]["state"]["actors"][0]["lease"]["directive"],
+            "engage"
+        );
+
+        // B2b: Oversized gated `spacewars_scene_cue` proposal under 4,096 B and 1,024 B
+        // quotas preserves `pending_confirmation`, `tool`, `reason`, and `summary`.
+        let gated_cue = json!({
+            "ok": false,
+            "pending_confirmation": true,
+            "vetoed": true,
+            "category": "app_control",
+            "reason": "app_control_disabled",
+            "tool": "spacewars_scene_cue",
+            "summary": "Apply live scene cue (7 beats: say, say, say...) [INTERRUPT SPEECH]",
+            "cli_program": "spacewars-cli",
+            "cli_args": ["scene", "cue", "--json", "--json-input", "x".repeat(5000)],
+            "display_command": format!("spacewars-cli scene cue --json-input {}", "x".repeat(5000)),
+            "args": {"cue": {"beats": (0..7).map(|_| json!({"type": "say", "actor": "clock.duck", "text": "a".repeat(120)})).collect::<Vec<_>>()}}
+        });
+        assert!(tool_message_encoded_size("spacewars_scene_cue", &gated_cue) > 4096);
+        for quota in [4096u64, 1024u64] {
+            let fitted = fit_tool_result_with_notice(
+                "spacewars_scene_cue",
+                gated_cue.clone(),
+                quota,
+                "Tool output shortened to fit the exchange allowance.",
+            );
+            assert!(tool_message_encoded_size("spacewars_scene_cue", &fitted) <= quota);
+            assert_eq!(fitted["ok"], false);
+            assert_eq!(fitted["pending_confirmation"], true);
+            assert_eq!(fitted["tool"], "spacewars_scene_cue");
+            assert_eq!(fitted["reason"], "app_control_disabled");
+            assert!(
+                fitted["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("INTERRUPT SPEECH"))
+            );
+        }
+
+        // N4: `spacewars_stage_session` engine-side director summary also preserves `detail`.
+        let stage_tank = json!({
+            "ok": true,
+            "op": "state",
+            "sim_tick": 120,
+            "history": (0..80).map(|i| json!({"tick": i, "label": "step"})).collect::<Vec<_>>(),
+            "scene": {
+                "scenario": "clock",
+                "tick": 120,
+                "actors": [
+                    {
+                        "id": "clock.tank:0",
+                        "posture": "aiming",
+                        "facing": "right",
+                        "brain": "scripted",
+                        "detail": "reload=0.4s turret=+25deg",
+                        "pos": [-20.0, -32.0]
+                    }
+                ]
+            }
+        });
+        let fitted_stage = fit_tool_result_with_notice(
+            "spacewars_stage_session",
+            stage_tank,
+            2048,
+            "Tool output shortened to fit the exchange allowance.",
+        );
+        assert!(tool_message_encoded_size("spacewars_stage_session", &fitted_stage) <= 2048);
+        assert_eq!(
+            fitted_stage["scene"]["actors"][0]["detail"],
+            "reload=0.4s turret=+25deg"
+        );
     }
 }

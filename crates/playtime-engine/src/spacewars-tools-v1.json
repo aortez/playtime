@@ -39,7 +39,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_ui_wait",
-      "description": "Poll the Space Wars UI until all supplied conditions match (at least one of screen, scenario, or revision_after is required). Note: screen is a UI screen ID like 'gameplay' or 'launcher.main', NOT a scenario name — pass scenario names like 'clock' in the `scenario` parameter.",
+      "description": "Poll Space Wars UI until all supplied conditions match (requires screen, scenario, or revision_after). Note: `screen` is a UI screen ID (e.g. 'gameplay', 'launcher.main'); pass scenario names in `scenario`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -173,7 +173,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_state",
-      "description": "Inspect the live scenario's actors, brains, planets, scores, and active director leases in canonical Space Wars meters (supports clock, spacewars, spacewars-terrain-combat, spacewars-terrain-duel, spacewars-surface, spacewars-terrain, and spaceling-lab). Always read-only.",
+      "description": "Inspect the live scenario's actors, brains, planets, scores, audio/camera, and director leases in canonical meters. Read-only.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -185,72 +185,101 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_wait",
-      "description": "Poll live scene state until all supplied conditions match (at least one condition is required). Use this between choreography beats to synchronize on director lease arrival (actor + lease_id + lease_status='arrived'), posture changes (e.g. landed/on_foot/aboard), planet ownership, or Clock event idle.",
+      "description": "Poll live scene state until all supplied conditions match, or pass `any` to return on the first match (`matched_index`, `matched_name`, `state`).",
       "parameters": {
         "type": "object",
         "properties": {
+          "any": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": { "type": "object" },
+            "description": "OR race of 1..=16 SceneStatePredicate objects (exclusive with single-condition fields; optional `name`, `actor`, `actor_absent`, `human_takeover`, `speech_idle`, `lease_id`, `lease_terminal`, `lease_status`, `tick_delta`, `event_kind`, `event_idle`)."
+          },
           "scenario": {
             "type": "string",
-            "description": "Match this active scenario ID (e.g. clock, spacewars, spacewars-terrain-combat, spaceling-lab)."
+            "description": "Active scenario ID."
           },
           "actor": {
             "type": "string",
-            "description": "Match an actor by exact ID or family prefix (e.g. clock.duck, clock.crow, clock.crow:0, clock.tank:0, spacewars.ship:0, spacewars.pilot:0, spaceling_lab.spaceling)."
+            "description": "Actor ID or family prefix (e.g. clock.duck, clock.crow:0, spacewars.ship:0)."
+          },
+          "actor_absent": {
+            "type": "string",
+            "description": "Match when no live actor matches this ID or prefix."
           },
           "posture": {
             "type": "string",
-            "description": "Match actor posture (e.g. grounded, airborne, landed, flying, perched, aboard, destroyed)."
+            "description": "Actor posture (grounded, airborne, landed, flying, perched, aboard, destroyed)."
           },
           "controller": {
             "type": "string",
             "enum": ["human", "c3", "scripted"],
-            "description": "Match who currently drives the actor's 60 Hz controls."
+            "description": "Actor controller."
+          },
+          "human_takeover": {
+            "type": "boolean",
+            "description": "Match live human control or `lease.status='human_override'`."
           },
           "brain": {
             "type": "string",
-            "description": "Match the actor's active brain label or C3 slug."
+            "description": "Active brain label or C3 slug."
           },
           "event": {
             "type": "string",
-            "description": "Match active Clock event kind or visitor (e.g. duck, crow, tanks)."
+            "description": "Active Clock event kind or visitor."
           },
           "event_idle": {
             "type": "boolean",
-            "description": "When true, wait until Clock lifecycle is idle with no active timed event."
+            "description": "Wait for Clock idle with no active event."
+          },
+          "speech_idle": {
+            "type": "boolean",
+            "description": "Wait until live speech queue drains."
           },
           "planet_owner": {
             "type": "string",
-            "description": "Match Space Wars planet ownership formatted as '<planet_id>:<seat|neutral>' (e.g. '1:0' or '1:neutral')."
+            "description": "Planet ownership `<planet_id>:<seat|neutral>`."
           },
           "match_over": {
             "type": "boolean",
-            "description": "Match Space Wars match_over status."
+            "description": "Space Wars match_over flag."
           },
           "lease_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Match a specific monotonic director lease ID returned by spacewars_scene_direct."
+            "description": "Director lease ID."
           },
           "lease_status": {
             "type": "string",
             "enum": ["active", "arrived", "blocked", "target_lost", "human_override"],
-            "description": "Match the actor's active director lease status."
+            "description": "Active director lease status."
+          },
+          "lease_terminal": {
+            "type": "boolean",
+            "description": "Match any non-active outcome for `lease_id` (excludes `lease_status`)."
           },
           "tick_after": {
             "type": "integer",
             "minimum": 0,
-            "description": "Wait until scene simulation tick strictly exceeds this value."
+            "description": "Wait for tick > value."
+          },
+          "ticks": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 36000,
+            "description": "Wait N unpaused ticks from first poll (60 = 1s)."
           },
           "expect_scenario_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Fail with stale-revision if the active scenario instance changes while waiting."
+            "description": "Stale-revision guard."
           },
           "timeout_secs": {
             "type": "integer",
             "minimum": 1,
             "maximum": 60,
-            "description": "Maximum seconds to wait (default 10)."
+            "description": "Timeout seconds (default 10)."
           }
         },
         "additionalProperties": false
@@ -261,28 +290,28 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_brain",
-      "description": "Hot-swap a live actor's 60 Hz brain without restarting the scenario (supports C3 slugs, file paths, builtin[:<slug>], roster, mix, scripted, or human). App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Hot-swap a live actor's 60 Hz brain without restarting (C3 slug, path, builtin[:<slug>], roster, mix, scripted, or human). App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
           "actor": {
             "type": "string",
-            "description": "Stable actor ID (e.g. clock.duck, clock.crow, clock.crow:0, clock.tank:0, spacewars.ship:1, spacewars.pilot:0, spaceling_lab.spaceling)."
+            "description": "Actor ID (e.g. clock.duck, clock.crow:0, clock.tank:0, spacewars.ship:1)."
           },
           "brain": {
             "type": "string",
-            "description": "Brain specifier: C3 slug, file path, builtin[:<slug>], roster, mix, scripted, or human."
+            "description": "Brain specifier."
           },
           "expect_scenario_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Reject the swap if the active scenario instance changed."
+            "description": "Scenario revision guard."
           },
           "timeout_secs": {
             "type": "integer",
             "minimum": 1,
             "maximum": 30,
-            "description": "Maximum seconds to wait for the host to apply the swap (default 3)."
+            "description": "Timeout seconds (default 3)."
           }
         },
         "required": ["actor", "brain"],
@@ -294,13 +323,13 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_direct",
-      "description": "Issue or renew a bounded-TTL high-level DirectorGoal lease on a live actor (both 60 Hz C3 neural brains and scripted controllers) without altering game rules or physics. Enforces Human > active lease > autonomous fallback; human input latches human_override until a new directive, clear, or expiry. Returns monotonic lease_id for spacewars_scene_wait synchronization. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Issue or renew a bounded-TTL DirectorGoal lease on a live actor (Human > lease > autonomy). Returns `lease_id` for `spacewars_scene_wait`. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
           "actor": {
             "type": "string",
-            "description": "Stable actor ID (e.g. clock.duck, clock.crow, clock.crow:0, clock.tank:0, clock.lamp:left, clock.lamp:right, spacewars.ship:0, spacewars.pilot:0, spaceling_lab.spaceling)."
+            "description": "Actor ID (e.g. clock.duck, clock.crow:0, clock.lamp:left, spacewars.ship:0)."
           },
           "directive": {
             "type": "string",
@@ -308,65 +337,65 @@
               "go_to", "follow", "hold", "engage", "land_on", "escort",
               "perch", "peck", "exit", "dwell", "grip", "board_ship", "exit_ship", "emote"
             ],
-            "description": "High-level executive directive supported by the target actor."
+            "description": "Executive directive."
           },
           "target": {
             "type": "string",
-            "description": "Dynamic semantic or world-meter target: point(x,y), floor(x), actor(<id>), planet(<id>), nearest_unowned, digit(<0..3>), exit(left|right|auto), or self. Optional when directive has a default target (hold/board_ship/exit_ship/emote -> self, land_on -> nearest_unowned, exit -> exit(auto))."
+            "description": "Target: point(x,y), floor(x), actor(<id>), planet(<id>), nearest_unowned, digit(0..3), exit(left|right|auto), or self (optional if directive has a default)."
           },
           "ttl_ms": {
             "type": "integer",
             "minimum": 100,
             "maximum": 300000,
-            "description": "Bounded lease TTL in milliseconds (100..=300000, default 5000)."
+            "description": "Lease TTL ms (default 5000)."
           },
           "weapons_free": {
             "type": "boolean",
-            "description": "Explicit weapon posture: true passes --weapons-free, false passes --weapons-hold; omit for directive default (true on engage/escort, false otherwise)."
+            "description": "Override weapon posture (default true on engage/escort)."
           },
           "arrival_radius": {
             "type": "number",
             "minimum": 0.05,
             "maximum": 500,
-            "description": "Arrival tolerance in canonical Space Wars meters."
+            "description": "Arrival tolerance (meters)."
           },
           "stand_off": {
             "type": "number",
             "minimum": 0,
             "maximum": 500,
-            "description": "Standoff distance in canonical Space Wars meters (for follow/escort/perch)."
+            "description": "Standoff distance (meters)."
           },
           "face": {
             "type": "string",
-            "description": "Optional target to turn/face toward while holding, dwelling, perching, pecking, or emoting (e.g. actor(clock.crow:0), point(0,0), floor(0))."
+            "description": "Target to face while holding/emoting."
           },
           "emote": {
             "type": "string",
             "enum": ["hop", "dive", "flap", "look"],
-            "description": "Optional physical emote beat used with directive='emote'."
+            "description": "Physical emote for directive='emote'."
           },
           "narrow": {
             "type": "number",
             "minimum": 0,
             "maximum": 1,
-            "description": "Optional spotlight beam narrow factor (0.0..=1.0, for clock.lamp:left|right)."
+            "description": "Lamp beam narrow (0..1)."
           },
           "brightness": {
             "type": "number",
             "minimum": 0,
             "maximum": 1.2,
-            "description": "Optional spotlight brightness factor (0.0..=1.2, for clock.lamp:left|right)."
+            "description": "Lamp brightness (0..1.2)."
           },
           "expect_scenario_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Reject the directive if the active scenario instance changed."
+            "description": "Scenario revision guard."
           },
           "timeout_secs": {
             "type": "integer",
             "minimum": 1,
             "maximum": 30,
-            "description": "Maximum seconds to wait for the host to apply the directive (default 3)."
+            "description": "Timeout seconds (default 3)."
           }
         },
         "required": ["actor", "directive"],
@@ -378,46 +407,89 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_say",
-      "description": "Attach (or clear) an ephemeral in-world comic speech, thought, or shout bubble anchored above a live actor. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Show/clear a comic speech, thought, or shout bubble on a live actor, optionally with spoken TTS voice playback. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
           "actor": {
             "type": "string",
-            "description": "Stable actor ID (e.g. clock.duck, clock.crow:0, spacewars.ship:0, spacewars.pilot:0)."
+            "description": "Actor ID."
           },
           "text": {
             "type": "string",
-            "description": "Speech bubble text (1-120 characters). Omit when clear=true."
+            "description": "Bubble text (1-120 chars; omit with clear=true)."
           },
           "ttl_ms": {
             "type": "integer",
             "minimum": 300,
             "maximum": 30000,
-            "description": "Bubble display duration in milliseconds (300..=30000, default 4000)."
+            "description": "Display TTL ms (default 4000)."
           },
           "style": {
             "type": "string",
             "enum": ["speech", "thought", "shout"],
-            "description": "Visual bubble style (default speech)."
+            "description": "Bubble style (default speech)."
+          },
+          "voice": {
+            "type": "string",
+            "description": "Piper or espeak: voice for spoken TTS."
+          },
+          "rate_wpm": {
+            "type": "integer",
+            "minimum": 80,
+            "maximum": 300,
+            "description": "TTS rate WPM (requires voice)."
+          },
+          "interrupt": {
+            "type": "boolean",
+            "description": "Flush active/queued speech first."
           },
           "clear": {
             "type": "boolean",
-            "description": "When true, immediately dismiss any active speech bubble on this actor."
+            "description": "Dismiss active speech bubble."
           },
           "expect_scenario_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Reject the speech request if the active scenario instance changed."
+            "description": "Scenario revision guard."
           },
           "timeout_secs": {
             "type": "integer",
             "minimum": 1,
             "maximum": 30,
-            "description": "Maximum seconds to wait for the host to apply the bubble (default 3)."
+            "description": "Timeout seconds (default 3)."
           }
         },
         "required": ["actor"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "spacewars_scene_cue",
+      "description": "Atomically apply instant live stage beats (`trigger`, `direct`, `say`, `clear`, `brain`, `camera`, `sfx`, `caption` with `wait:false`, `parallel`) on one tick via `spacewars-cli scene cue`. Supports `interrupt_speech`. App-control gated.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cue": {
+            "type": "object",
+            "description": "SceneCueRequest JSON (`beat` or `beats`, optional `camera_ttl_ms`, `speech_pad_ms`, `interrupt_speech`)."
+          },
+          "expect_scenario_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Scenario revision guard."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "Timeout seconds (default 3)."
+          }
+        },
+        "required": ["cue"],
         "additionalProperties": false
       }
     }
@@ -485,7 +557,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_scene_clear",
-      "description": "Cancel one actor's active director lease (or family prefix such as clock.crow / spacewars.ship), or omit actor to clear all active leases so actors return immediately to native autonomy. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Cancel one actor's active director lease (or family prefix), or omit `actor` to clear all leases so actors return to native autonomy. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -513,7 +585,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_ui_activate",
-      "description": "Activate one visible Space Wars UI control by its stable control_id from spacewars_ui_state. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Activate one visible Space Wars UI control by `control_id` from `spacewars_ui_state`. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -540,7 +612,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_ui_press",
-      "description": "Send one menu navigation action to the Space Wars UI. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Send one menu navigation action to the Space Wars UI. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -568,7 +640,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_trigger",
-      "description": "Trigger a named Clock event preview (supports all 26 Clock events including duck, crow, santa, new-year, counting-sheep, calendar, night-sky, tanks, chess, marquee, rain, snow, cocoa, evergreen, life, meltdown, falling). Most timed events start from idle, while `duck` and `crow` support co-staging beside each other (wait for actor presence via `spacewars_scene_wait` rather than `lifecycle='idle'` when co-staging). Works on clock, clock-launch, and clock-crewed-launch. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Trigger a Clock event preview (`clock`, `clock-launch`, `clock-crewed-launch`). `duck` and `crow` can co-stage beside each other (wait via `spacewars_scene_wait`). App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -624,7 +696,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_message",
-      "description": "Save custom marquee text (1-32 ASCII chars; requires a paused Clock). App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Save custom marquee text (1-32 ASCII chars; requires paused Clock). App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -651,7 +723,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_clock_presents",
-      "description": "On-demand preview control for Clock Christmas presents (seed, unwrap, decay). App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Preview control for Clock Christmas presents (seed, unwrap, decay). App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -679,7 +751,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_host_training",
-      "description": "Open the live Space Wars Training Viewer (launcher.training) on screen from any screen (including active gameplay like Clock) and optionally choose the replay view (current, best, or split), panel (replay, brain-current, brain-best, insights, runs, or steer), or watched run ('live' for the active job, or a run label like 'smb-v3'). Use this whenever the operator asks to show, watch, or switch the display to training (e.g. 'show me active training in split view' or 'show me smb-v3 best replay'). App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Open the live Training Viewer (`launcher.training`) from any screen with optional replay `view`, `panel`, and `run`. Use when asked to display training on screen. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -706,7 +778,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_host_launch",
-      "description": "Directly launch a named scenario (e.g. clock, spacewars, pizza, clock-launch) from any screen and wait until gameplay is active. Preferred over navigating launcher menus. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Launch a named scenario (e.g. clock, spacewars, pizza) from any screen and wait for gameplay. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -730,7 +802,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_host_pause",
-      "description": "Pause active Space Wars gameplay and wait for the pause menu. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Pause active gameplay and wait for the pause menu. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -752,7 +824,7 @@
     "type": "function",
     "function": {
       "name": "spacewars_input_press",
-      "description": "Simulate one bounded virtual controller button press through application routing. App-control gated (queues Confirm & Run when App is Read-only).",
+      "description": "Simulate one bounded virtual controller button press. App-control gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -938,7 +1010,7 @@
     "type": "function",
     "function": {
       "name": "training_queue_enqueue",
-      "description": "Append a new training run (kind=train) or resume/extension job (kind=resume) to the remote trainer queue. Training-mutation gated (queues Confirm & Run by default).",
+      "description": "Append a new training run (kind=train) or resume/extension job (kind=resume) to the remote trainer queue. Training-mutation gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1036,7 +1108,7 @@
     "type": "function",
     "function": {
       "name": "training_queue_move",
-      "description": "Reorder an active or queued training job earlier (up) or later (down) in the remote trainer queue. Training-mutation gated (queues Confirm & Run by default).",
+      "description": "Reorder an active or queued training job earlier (up) or later (down) in the remote trainer queue. Training-mutation gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1066,7 +1138,7 @@
     "type": "function",
     "function": {
       "name": "training_queue_job_control",
-      "description": "Pause, resume, or remove an individual job by numeric queue ID. Training-mutation gated (queues Confirm & Run by default).",
+      "description": "Pause, resume, or remove an individual job by numeric queue ID. Training-mutation gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1090,7 +1162,7 @@
     "type": "function",
     "function": {
       "name": "training_queue_flow",
-      "description": "Control active queue flow or cleanup: skip active job after current generation, switch-now, cancel-switch, pause-after-on/off, prune finished history, or clear pending queue. Training-mutation gated (queues Confirm & Run by default).",
+      "description": "Control active queue flow or cleanup: skip active job after current generation, switch-now, cancel-switch, pause-after-on/off, prune finished history, or clear pending queue. Training-mutation gated.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1112,7 +1184,7 @@
     "type": "function",
     "function": {
       "name": "training_queue_schedule",
-      "description": "Configure the remote trainer's top-N active window (slots), wall-clock slice length, and equal vs priority time sharing. Training-mutation gated (queues Confirm & Run by default).",
+      "description": "Configure the remote trainer's top-N active window (slots), wall-clock slice length, and equal vs priority time sharing. Training-mutation gated.",
       "parameters": {
         "type": "object",
         "properties": {

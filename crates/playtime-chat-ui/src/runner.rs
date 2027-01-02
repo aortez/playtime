@@ -1036,6 +1036,7 @@ impl PlaytimeRunner {
                             ("Command".into(), "engine-agent queue move --remote framework.local:7878 --steps 1 20 up".into()),
                         ],
                         effects: vec!["Runs engine-agent against the configured training remote".into()],
+                        detail: None,
                         status: ProposalStatus::Pending,
                         progress_phase: None,
                         error: None,
@@ -1057,6 +1058,7 @@ impl PlaytimeRunner {
                             ("Command".into(), "spacewars-cli clock trigger --json duck".into()),
                         ],
                         effects: vec!["Sends spacewars-cli command to the live Space Wars control socket".into()],
+                        detail: None,
                         status: ProposalStatus::Pending,
                         progress_phase: None,
                         error: None,
@@ -1144,6 +1146,7 @@ impl PlaytimeRunner {
                         "Arms pmttmd safety and sends POST /api/v1/print/start".into(),
                         "pmttmd automatically records telemetry, layer frames, and timelapse.mp4".into(),
                     ],
+                    detail: None,
                     status: ProposalStatus::Pending,
                     progress_phase: None,
                     error: None,
@@ -1227,6 +1230,7 @@ impl PlaytimeRunner {
                     "Sends POST /roam to live moused".into(),
                     "Press STOP Rover at any time to halt immediately".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3614,6 +3618,7 @@ pub fn build_mouse_memory_proposal(
                     "Saves to durable memory.json and auto-injects into future turns".into(),
                     "Pin, edit, wipe, or switch fixtures any time in the Memory drawer".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3643,6 +3648,7 @@ pub fn build_mouse_memory_proposal(
                 rationale: "Mouse proposed removing an entry from durable memory.".into(),
                 fields,
                 effects: vec!["Deletes this key from durable memory.json".into()],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3673,6 +3679,7 @@ pub fn build_mouse_power_off_proposal(
                 .into(),
             "Wait ~10s until the Pi LED turns solid red before flipping the main switch".into(),
         ],
+        detail: None,
         status: ProposalStatus::Pending,
         progress_phase: None,
         error: None,
@@ -3734,6 +3741,7 @@ pub fn build_mouse_motion_proposal(
                     format!("Sends POST /step {{\"move\":\"{spec}\"}} to live moused"),
                     "Blocked automatically by moused if tethered, charging, or obstructed".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3769,6 +3777,7 @@ pub fn build_mouse_motion_proposal(
                     "Sends POST /roam to live moused".into(),
                     "Reflex soft-wall and hard-stop protections stay active; STOP Rover halts immediately".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3786,6 +3795,7 @@ pub fn build_mouse_motion_proposal(
                 truncate_chars(&args.to_string(), 240),
             )],
             effects: vec!["Requires live motion arming for full trajectory planning".into()],
+            detail: None,
             status: ProposalStatus::Blocked,
             progress_phase: None,
             error: Some("Switch Read-only -> Motion armed in header to let Mouse plan and run full paths.".into()),
@@ -3824,6 +3834,7 @@ fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<Prop
                     "Arms pmttmd safety and sends POST /api/v1/inspect-bed".into(),
                     "Homes X/Y and parks rear-right without heating or recording a run".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3846,6 +3857,7 @@ fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<Prop
                     "Arms pmttmd safety and starts print on CORE One+".into(),
                     "Automatically records telemetry, layer frames, and timelapse.mp4".into(),
                 ],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -3867,6 +3879,7 @@ fn build_pmttm_proposal(turn_id: &str, index: usize, val: &Value) -> Option<Prop
                 rationale,
                 fields: vec![("Endpoint".into(), endpoint.to_owned())],
                 effects: vec![format!("Sends POST {endpoint} to pmttmd")],
+                detail: None,
                 status: ProposalStatus::Pending,
                 progress_phase: None,
                 error: None,
@@ -4048,16 +4061,60 @@ pub fn build_spacewars_proposal(
         ("Tool".into(), tool_name.to_owned()),
         ("Command".into(), truncate_chars(&display_cmd, 240)),
     ];
+    let mut effects = vec![effect_line.to_owned()];
+    let mut label = summary.to_owned();
+    let mut detail = (display_cmd.chars().count() > 240).then(|| display_cmd.clone());
+
+    if tool_name == "spacewars_scene_cue"
+        && let Some(cue_json) = extract_cli_flag_value(cli_args, "--json-input")
+        && let Ok(parsed_cue) = serde_json::from_str::<Value>(cue_json)
+    {
+        let interrupt = parsed_cue
+            .get("interrupt_speech")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        fields.push((
+            "Speech".into(),
+            if interrupt {
+                "INTERRUPTS active & queued live speech".into()
+            } else {
+                "Preserves queued speech".into()
+            },
+        ));
+        if interrupt && !label.contains("INTERRUPT SPEECH") {
+            label = format!("{label} [INTERRUPT SPEECH]");
+        }
+        if let Some(cam_ttl) = parsed_cue.get("camera_ttl_ms").and_then(Value::as_u64) {
+            fields.push(("Camera TTL".into(), format!("{cam_ttl}ms")));
+        }
+        if let Some(pad_ms) = parsed_cue.get("speech_pad_ms").and_then(Value::as_u64) {
+            fields.push(("Speech Pad".into(), format!("{pad_ms}ms")));
+        }
+        if interrupt {
+            effects.push("Interrupts active & queued live speech before applying beats".into());
+        }
+        for (idx, line) in describe_scene_cue_beats(&parsed_cue)
+            .into_iter()
+            .enumerate()
+        {
+            effects.push(format!("Beat {}: {line}", idx + 1));
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(&parsed_cue) {
+            detail = Some(pretty);
+        }
+    }
+
     if let Some(remote) = val["training_remote"].as_str() {
         fields.push(("Trainer".into(), remote.to_owned()));
     }
     Some(ProposalCard {
         id: format!("{turn_id}-sw-{index}"),
         action: action.into(),
-        label: summary.to_owned(),
+        label,
         rationale: rationale.into(),
         fields,
-        effects: vec![effect_line.into()],
+        effects,
+        detail,
         status: ProposalStatus::Pending,
         progress_phase: None,
         error: None,
@@ -4070,6 +4127,99 @@ pub fn build_spacewars_proposal(
             "display_command": display_cmd,
         }),
     })
+}
+
+fn extract_cli_flag_value<'a>(cli_args: &'a [Value], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    for (i, arg) in cli_args.iter().enumerate() {
+        let Some(s) = arg.as_str() else {
+            continue;
+        };
+        if s == flag {
+            return cli_args.get(i + 1).and_then(Value::as_str);
+        }
+        if let Some(rest) = s.strip_prefix(&prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn describe_scene_cue_beat(beat: &Value) -> String {
+    let kind = beat
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match kind {
+        "trigger" => {
+            let ev = beat.get("event").and_then(Value::as_str).unwrap_or("?");
+            match beat.get("crow_count").and_then(Value::as_u64) {
+                Some(n) => format!("trigger {ev} (crow_count={n})"),
+                None => format!("trigger {ev}"),
+            }
+        }
+        "direct" => {
+            let actor = beat.get("actor").and_then(Value::as_str).unwrap_or("?");
+            let dir = beat
+                .get("goal")
+                .and_then(|g| g.get("directive"))
+                .and_then(Value::as_str)
+                .or_else(|| beat.get("directive").and_then(Value::as_str))
+                .unwrap_or("?");
+            format!("direct {actor} -> {dir}")
+        }
+        "say" => {
+            let actor = beat.get("actor").and_then(Value::as_str).unwrap_or("?");
+            let text = beat.get("text").and_then(Value::as_str).unwrap_or("");
+            match beat.get("voice").and_then(Value::as_str) {
+                Some(v) => format!("say {actor} [voice={v}]: \"{text}\""),
+                None => format!("say {actor}: \"{text}\""),
+            }
+        }
+        "caption" => {
+            let text = beat.get("text").and_then(Value::as_str).unwrap_or("");
+            match beat.get("voice").and_then(Value::as_str) {
+                Some(v) => format!("caption [voice={v}]: \"{text}\""),
+                None => format!("caption: \"{text}\""),
+            }
+        }
+        "sfx" => {
+            let sound = beat.get("sound").and_then(Value::as_str).unwrap_or("?");
+            format!("sfx {sound}")
+        }
+        "camera" => {
+            let mode = beat.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            format!("camera {mode}")
+        }
+        "brain" => {
+            let actor = beat.get("actor").and_then(Value::as_str).unwrap_or("?");
+            let brain = beat.get("brain").and_then(Value::as_str).unwrap_or("?");
+            format!("brain {actor} = {brain}")
+        }
+        "clear" => match beat.get("actor").and_then(Value::as_str) {
+            Some(a) => format!("clear {a}"),
+            None => "clear all leases".into(),
+        },
+        "parallel" => {
+            let inner: Vec<String> = beat
+                .get("beats")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(describe_scene_cue_beat).collect())
+                .unwrap_or_default();
+            format!("parallel [{}]", inner.join("; "))
+        }
+        other => format!("{other} ({})", beat),
+    }
+}
+
+fn describe_scene_cue_beats(cue: &Value) -> Vec<String> {
+    if let Some(beat) = cue.get("beat").filter(|v| v.is_object()) {
+        return vec![describe_scene_cue_beat(beat)];
+    }
+    if let Some(beats) = cue.get("beats").and_then(Value::as_array) {
+        return beats.iter().map(describe_scene_cue_beat).collect();
+    }
+    Vec::new()
 }
 
 fn resolve_spacewars_helper_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> PathBuf {
@@ -9093,5 +9243,81 @@ time.sleep(30)
             args.get(pos + 1).map(String::as_str),
             Some("http://127.0.0.1:41234")
         );
+    }
+
+    #[test]
+    fn spacewars_scene_cue_proposal_distinguishes_interrupt_speech_and_exposes_all_beats() {
+        let make_beats = |last_line: &str| -> Vec<Value> {
+            (0..8)
+                .map(|i| {
+                    json!({
+                        "type": "say",
+                        "actor": "clock.duck",
+                        "text": if i == 7 {
+                            last_line.to_owned()
+                        } else {
+                            format!("Beat {i} dramatic stage narration line padded cleanly so the complete serialized JSON cue easily exceeds the 1,600-character detail clipping threshold.")
+                        },
+                        "voice": "espeak:en-us"
+                    })
+                })
+                .collect()
+        };
+        let cue_keep = json!({
+            "beats": make_beats("Final beat alpha"),
+            "interrupt_speech": false
+        });
+        let cue_interrupt = json!({
+            "beats": make_beats("Final beat alpha"),
+            "interrupt_speech": true
+        });
+        let cue_diff_last = json!({
+            "beats": make_beats("Final beat OMEGA"),
+            "interrupt_speech": false
+        });
+        let make_card = |cue: &Value| {
+            let cue_json = serde_json::to_string(cue).unwrap();
+            assert!(cue_json.len() > 1600);
+            build_spacewars_proposal(
+                "t-cue",
+                1,
+                "spacewars_scene_cue",
+                &json!({
+                    "category": "app_control",
+                    "summary": "Apply live scene cue (8 beats)",
+                    "cli_program": "spacewars-cli",
+                    "cli_args": ["scene", "cue", "--json", "--json-input", cue_json],
+                }),
+            )
+            .unwrap()
+        };
+        let card_keep = make_card(&cue_keep);
+        let card_interrupt = make_card(&cue_interrupt);
+        let card_diff_last = make_card(&cue_diff_last);
+
+        // B3: Two 8-beat cues differing ONLY in `interrupt_speech` are visibly distinct
+        // across label, fields, effects, and complete untruncated detail payload!
+        assert_ne!(card_keep.label, card_interrupt.label);
+        assert!(card_interrupt.label.contains("INTERRUPT SPEECH"));
+        assert_ne!(card_keep.fields, card_interrupt.fields);
+        assert_ne!(card_keep.effects, card_interrupt.effects);
+        assert!(
+            card_interrupt
+                .effects
+                .iter()
+                .any(|e| e.contains("Interrupts active"))
+        );
+        assert_eq!(card_keep.effects.len(), 9); // 1 generic + 8 beats
+        assert_ne!(card_keep.effects, card_diff_last.effects);
+        assert!(
+            card_diff_last
+                .effects
+                .last()
+                .unwrap()
+                .contains("Final beat OMEGA")
+        );
+        assert!(card_interrupt.detail.as_deref().is_some_and(|d| {
+            d.contains("\"interrupt_speech\": true") && d.contains("Final beat alpha")
+        }));
     }
 }

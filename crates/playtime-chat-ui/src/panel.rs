@@ -2838,6 +2838,31 @@ fn draw_proposal_card(
             for eff in &card.effects {
                 ui.add(egui::Label::new(RichText::new(format!("• {eff}")).small()).wrap());
             }
+            if let Some(detail) = card.detail.as_deref().filter(|s| !s.is_empty()) {
+                egui::CollapsingHeader::new(
+                    RichText::new("Inspect full payload")
+                        .small()
+                        .color(theme.ink_secondary),
+                )
+                .id_salt(("proposal_detail", session_id, turn_id, &card.id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .id_salt(("proposal_detail_scroll", session_id, turn_id, &card.id))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.ink_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            }
             if let Some(err) = card.error.as_deref() {
                 ui.add(egui::Label::new(RichText::new(err).color(theme.coral)).wrap());
             }
